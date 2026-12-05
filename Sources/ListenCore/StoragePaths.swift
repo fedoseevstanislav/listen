@@ -41,7 +41,7 @@ public struct StoragePaths: Sendable {
             : exportRoot.appendingPathComponent("meetings", isDirectory: true)
     }
 
-    func validatedDirectory(_ url: URL) throws -> URL {
+    public func validatedDirectory(_ url: URL) throws -> URL {
         let currentExport = try Self.resolve(exportRoot)
         let currentPrivate = try Self.resolve(privateRoot)
         try Self.validateOverlap(exportRoot: currentExport, privateRoot: currentPrivate)

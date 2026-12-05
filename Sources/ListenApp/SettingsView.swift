@@ -1,4 +1,5 @@
 import AppKit
+import ListenCore
 import SwiftUI
 
 struct SettingsView: View {
@@ -98,6 +99,42 @@ struct SettingsView: View {
                 if let message = model.calendar.error { Text(message).foregroundStyle(.secondary) }
             }
             .tabItem { Label("Calendars", systemImage: "calendar") }
+
+            Form {
+                LabeledContent("Voiceprint Match Threshold") {
+                    HStack {
+                        Slider(value: $settings.voiceprintMatchThreshold, in: VoiceprintStore.thresholdRange, step: 0.01)
+                            .accessibilityLabel("Voiceprint Match Threshold")
+                        Text(settings.voiceprintMatchThreshold.formatted(.number.precision(.fractionLength(2))))
+                            .monospacedDigit()
+                    }
+                }
+                if model.people.isEmpty {
+                    Text("Assign a speaker in a transcript to add a person.").foregroundStyle(.secondary)
+                }
+                ForEach(model.people) { person in
+                    Section {
+                        ForEach(model.voiceSamples[person.id] ?? []) { sample in
+                            HStack {
+                                Text(sample.createdAt, format: .dateTime.month().day().hour().minute())
+                                Text(sample.durationSec.formatted(.number.precision(.fractionLength(1))) + " s")
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Button("Delete Sample", role: .destructive) {
+                                    Task { await model.deleteSample(sample) }
+                                }
+                            }
+                        }
+                        Button("Delete Profile", role: .destructive) {
+                            Task { await model.deleteProfile(person) }
+                        }
+                    } header: {
+                        Text("\(person.displayName) (\(person.sampleCount))")
+                    }
+                }
+                if let message = draft.voiceprintMessage { Text(message).foregroundStyle(.secondary) }
+            }
+            .tabItem { Label("People & Voiceprints", systemImage: "person.wave.2") }
 
             Form {
                 Picker("Keep Raw Audio", selection: $settings.retention) {

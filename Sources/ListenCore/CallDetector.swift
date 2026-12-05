@@ -31,11 +31,11 @@ public struct MeetingTriggerCoordinator: Sendable {
         }
         guard machine.state == .idle else { return prompt }
         let event = events.filter {
-            !$0.isAllDay && $0.startsAt.timeIntervalSince(date) <= leadWindow && $0.endsAt > date
+            handledEvents[$0.id] == nil && !$0.isAllDay
+                && $0.startsAt.timeIntervalSince(date) <= leadWindow && $0.endsAt > date
                 && ($0.startsAt >= date.addingTimeInterval(-leadWindow) || callActive)
         }.min { $0.startsAt < $1.startsAt }
         if let event {
-            guard handledEvents[event.id] == nil else { return nil }
             prompt = MeetingPrompt(event: event, expiresAt: event.endsAt)
         } else if callActive, !handledCall {
             prompt = MeetingPrompt(event: nil, expiresAt: date.addingTimeInterval(60))

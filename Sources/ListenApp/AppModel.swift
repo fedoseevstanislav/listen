@@ -11,6 +11,7 @@ final class SettingsDraft {
     var googleSecret = ""
     var googleLabel = ""
     var credentialMessage: String?
+    var voiceprintMessage: String?
 }
 
 @MainActor @Observable
@@ -22,6 +23,11 @@ final class MeetingDocument {
     var chatQuestion = ""
     var asking = false
     var enhancing = false
+    var editingSpeaker = false
+    var newPersonCluster: String?
+    var newPersonName = ""
+    var attendeeNames: [String] = []
+    var clusterEmbeddings: [String: DiarizationResult.Embedding] = [:]
 
     init(manifest: MeetingManifest, notes: String = "", turns: [TranscriptTurn] = []) {
         self.manifest = manifest
@@ -30,7 +36,8 @@ final class MeetingDocument {
     }
 
     var transcript: String {
-        turns.sorted { $0.startSec < $1.startSec }.map { "\($0.speaker): \($0.text)" }.joined(separator: "\n")
+        turns.filter(\.isFinal).sorted { $0.startSec < $1.startSec }
+            .map { "\($0.speaker): \($0.text)" }.joined(separator: "\n")
     }
 }
 
@@ -51,6 +58,12 @@ final class AppModel {
     private(set) var exportError: String?
     private(set) var changingRecording = false
 
+    private(set) var people: [SpeakerProfile] = []
+    private(set) var voiceSamples: [String: [VoiceEmbeddingSample]] = [:]
+    private var voiceprints: VoiceprintStore?
+    private var sweeper: AudioArchiveSweeper?
+    private var speakerResolver: HybridSpeakerResolver?
+    private let zoom = ZoomAccessibilityHintProvider()
     private var paths: StoragePaths?
     private var store: MeetingStore?
     private var engine: AudioCaptureEngine?
@@ -95,9 +108,9 @@ final class AppModel {
         self.detector = detector
         do { try detector.start() } catch { self.error = "Microphone activity monitoring is unavailable." }
         calendar.start { [weak self] in self?.scheduleTriggers() }
-        retentionTask = Task { [weak self] in
+        retentionTask = Task(priority: .background) { [weak self] in
             while !Task.isCancelled {
-                await self?.applyRetention()
+                await self?.sweepArchives()
                 do { try await Task.sleep(for: .seconds(21_600)) } catch { break }
             }
         }
@@ -123,7 +136,7 @@ final class AppModel {
             settings.exportFolder = updated.exportRoot.path
             exportError = nil
             scheduleTriggers()
-            await applyRetention()
+            await sweepArchives()
         } catch {
             exportError = exportMessage(error)
         }
@@ -146,12 +159,40 @@ final class AppModel {
         self.store = store
         if let engine { await engine.configureStorage(paths) }
         else { engine = AudioCaptureEngine(paths: paths) }
+        voiceprints = nil
+        sweeper = nil
+        speakerResolver = nil
+        people = []
+        voiceSamples = [:]
+        do {
+            let voiceprints = try VoiceprintStore(paths: paths)
+            self.voiceprints = voiceprints
+            sweeper = AudioArchiveSweeper(paths: paths, store: voiceprints)
+            speakerResolver = HybridSpeakerResolver(diarizer: FluidAudioDiarizer(), voiceprints: voiceprints,
+                                                    meetings: store, zoom: zoom)
+            try await reloadPeople()
+        } catch {
+            settingsDraft.voiceprintMessage = "The voiceprint store could not be opened."
+        }
         documents.removeAll()
         meetings.removeAll()
         selectedID = nil
         do { try await store.recoverInterruptedMeetings() }
         catch { self.error = "An interrupted meeting could not be recovered." }
         await refreshMeetings()
+        if let sweeper {
+            for meeting in meetings {
+                guard let endedAt = meeting.endedAt, meeting.status == .final || meeting.status == .failed else { continue }
+                do {
+                    try await sweeper.registerExistingArchive(meetingID: meeting.meetingID, retention: settings.retention,
+                                                             createdAt: endedAt)
+                } catch {
+                    self.error = "Listen could not register a raw audio archive."
+                }
+            }
+            do { try await sweeper.updateRetention(settings.retention) }
+            catch { self.error = "Listen could not update audio retention." }
+        }
     }
 
     func select(_ id: MeetingID?) async {
@@ -172,7 +213,9 @@ final class AppModel {
         changingRecording = true
         defer { changingRecording = false }
         error = nil
-        let title = prompt?.event?.title ?? Date().formatted(date: .abbreviated, time: .shortened)
+        let now = Date()
+        let event = prompt?.event ?? calendar.events.first { !$0.isAllDay && $0.startsAt <= now && $0.endsAt > now }
+        let title = prompt?.event?.title ?? now.formatted(date: .abbreviated, time: .shortened)
         let mode = captureMode
         let local = privacy || settings.speechEngine == .parakeet
         let key: String?
@@ -198,6 +241,7 @@ final class AppModel {
                 throw error
             }
             let document = MeetingDocument(manifest: manifest)
+            document.attendeeNames = event?.attendeeNames ?? []
             activeID = id
             documents[id] = document
             selectedID = id
@@ -208,7 +252,7 @@ final class AppModel {
             transcriber = Task {
                 let provider: any STTProvider
                 if let key { provider = AssemblyAIProvider(apiKey: key) }
-                else { provider = try await FluidAudioParakeetProvider() }
+                else { provider = try await FluidAudioParakeetProvider(diarizeChunks: false) }
                 return ArchiveTranscriber(paths: paths, meeting: manifest,
                                           dispatcher: STTDispatcher(provider: provider), store: store)
             }
@@ -235,11 +279,22 @@ final class AppModel {
             scheduleTriggers()
         }
         pipeline?.cancel()
+        let stoppedAt = Date()
+        let captureMode = document.manifest.captureMode
+        let zoom = self.zoom
+        async let zoomHints: [String] = captureMode == .offlineRoom ? [] : zoom.hints()
         var status: MeetingStatus = .final
         do { status = try await engine.stop() }
         catch {
             status = .failed
             self.error = "Audio capture stopped unexpectedly. Listen saved the available audio."
+        }
+        if let sweeper {
+            do {
+                try await sweeper.registerExistingArchive(meetingID: id, retention: settings.retention, createdAt: stoppedAt)
+            } catch {
+                self.error = "Listen could not register the raw audio archive."
+            }
         }
         await pipeline?.value
         do {
@@ -251,6 +306,8 @@ final class AppModel {
             status = .failed
             self.error = "Transcription could not finish. The available audio and notes were kept."
         }
+        let hints = await zoomHints
+        await resolveSpeakers(in: document, store: store, zoomHints: hints)
         noteWrites.removeValue(forKey: id)?.cancel()
         do {
             document.manifest = try await store.finalizeMeeting(id, notes: document.notes, status: status)
@@ -320,10 +377,132 @@ final class AppModel {
         }
     }
 
+    var canLabelSpeakers: Bool { speakerResolver != nil }
+
     func applyRetention() async {
-        guard let seconds = settings.retention.seconds, let store else { return }
-        do { try await store.purgeAudio(olderThan: Date().addingTimeInterval(-seconds)) }
+        guard let sweeper else { return }
+        do {
+            try await sweeper.updateRetention(settings.retention)
+            await sweepArchives()
+        } catch {
+            self.error = "Listen could not update audio retention."
+        }
+    }
+
+    private func sweepArchives() async {
+        guard let sweeper else { return }
+        do { try await sweeper.sweepExpired() }
         catch { self.error = "Listen could not remove an expired audio archive." }
+    }
+
+    private func resolveSpeakers(in document: MeetingDocument, store: MeetingStore, zoomHints: [String]) async {
+        guard let speakerResolver, let paths else { return }
+        let manifest = document.manifest
+        do {
+            guard let details = try await store.details(for: manifest.meetingID, privacyMode: manifest.privacyMode),
+                  !details.turns.isEmpty else { return }
+            let resolved = try await speakerResolver.resolve(
+                mode: manifest.captureMode, tracks: archiveTracks(for: manifest.meetingID, paths: paths),
+                turns: details.turns, attendeeHints: document.attendeeNames, zoomHints: zoomHints,
+                threshold: settings.voiceprintMatchThreshold
+            )
+            let updated = try await store.applyResolvedSpeakers(resolved.turns, to: manifest.meetingID,
+                                                               privacyMode: manifest.privacyMode)
+            document.manifest = updated.manifest
+            document.turns = updated.turns
+            document.clusterEmbeddings = resolved.clusterEmbeddings
+        } catch {
+            self.error = "Speaker identification could not finish. Listen kept the available transcript."
+        }
+    }
+
+    private func archiveTracks(for id: MeetingID, paths: StoragePaths) throws -> [AudioTrack: URL] {
+        let directory = try paths.validatedDirectory(paths.audioDirectory(id: id))
+        var urls: [AudioTrack: URL] = [:]
+        for (track, filename) in [(AudioTrack.mic, WavChunkWriter.Track.mic), (.system, .system)] {
+            let url = try paths.validatedDirectory(directory.appendingPathComponent(filename.rawValue))
+            if FileManager.default.fileExists(atPath: url.path) { urls[track] = url }
+        }
+        return urls
+    }
+
+    func labelSpeaker(_ cluster: String, in document: MeetingDocument, person: SpeakerProfile? = nil,
+                      newName: String? = nil) async {
+        guard !document.editingSpeaker, !(changingRecording && activeID == document.manifest.meetingID),
+              let voiceprints, let speakerResolver, let store else { return }
+        document.editingSpeaker = true
+        defer { document.editingSpeaker = false }
+        let manifest = document.manifest
+        do {
+            let profile: SpeakerProfile
+            if let person { profile = person }
+            else if let newName { profile = try await voiceprints.createProfile(displayName: newName) }
+            else { profile = try await voiceprints.selfProfile() }
+            let current = try await speakerResolver.relabelSpeaker(meetingID: manifest.meetingID, clusterLabel: cluster,
+                targetProfile: profile, embedding: document.clusterEmbeddings[cluster]?.vector,
+                durationSec: document.clusterEmbeddings[cluster]?.durationSec ?? 0, privacyMode: manifest.privacyMode)
+            document.manifest = current.manifest
+            document.turns = current.turns
+            document.newPersonCluster = nil
+            try await reloadPeople()
+            await refreshMeetings()
+
+            // Reopened meetings can recover an embedding while the local archive still exists.
+            if document.clusterEmbeddings[cluster] == nil, manifest.endedAt != nil,
+               let track = current.turns.first(where: { $0.speakerGroup == cluster })?.track,
+               cluster.hasPrefix("\(track.rawValue):cluster:"), let paths,
+               let url = try archiveTracks(for: manifest.meetingID, paths: paths)[track] {
+                do {
+                    let resolution = try await speakerResolver.resolve(mode: manifest.captureMode, tracks: [track: url],
+                        turns: current.turns, zoomHints: [], threshold: settings.voiceprintMatchThreshold)
+                    document.clusterEmbeddings.merge(resolution.clusterEmbeddings) { first, _ in first }
+                    if let embedding = document.clusterEmbeddings[cluster] {
+                        _ = try await speakerResolver.relabelSpeaker(meetingID: manifest.meetingID, clusterLabel: cluster,
+                            targetProfile: profile, embedding: embedding.vector, durationSec: embedding.durationSec,
+                            privacyMode: manifest.privacyMode)
+                        try await reloadPeople()
+                    }
+                } catch {
+                    self.error = "The speaker label was saved. Its voice sample could not be enrolled."
+                }
+            }
+        } catch {
+            if let updated = try? await store.details(for: manifest.meetingID, privacyMode: manifest.privacyMode) {
+                document.manifest = updated.manifest
+                document.turns = updated.turns
+            }
+            self.error = "Listen could not complete the speaker assignment."
+        }
+    }
+
+    func deleteProfile(_ profile: SpeakerProfile) async {
+        do {
+            try await voiceprints?.deleteProfile(id: profile.id)
+            try await reloadPeople()
+            settingsDraft.voiceprintMessage = nil
+        } catch {
+            settingsDraft.voiceprintMessage = "The profile could not be deleted."
+        }
+    }
+
+    func deleteSample(_ sample: VoiceEmbeddingSample) async {
+        do {
+            try await voiceprints?.deleteSample(id: sample.id)
+            try await reloadPeople()
+            settingsDraft.voiceprintMessage = nil
+        } catch {
+            settingsDraft.voiceprintMessage = "The voice sample could not be deleted."
+        }
+    }
+
+    private func reloadPeople() async throws {
+        guard let voiceprints else { return }
+        let profiles = try await voiceprints.listProfiles()
+        var samples: [String: [VoiceEmbeddingSample]] = [:]
+        for profile in profiles { samples[profile.id] = try await voiceprints.listSamples(profileID: profile.id) }
+        guard self.voiceprints === voiceprints else { return }
+        people = profiles
+        voiceSamples = samples
     }
 
     private func persistNotes(_ document: MeetingDocument) async {
@@ -366,6 +545,8 @@ final class AppModel {
             case .executableNotFound: return "Set the Codex executable path in Settings."
             case .localChatUnavailable: return "Transcript chat requires an AI engine."
             case .insecureEndpoint: return "The API endpoint requires HTTPS."
+            case .processTimedOut: return "The Codex request timed out."
+            case .processOutputLimit: return "The Codex response exceeded the output limit."
             default: break
             }
         }

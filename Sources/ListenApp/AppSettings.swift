@@ -15,22 +15,6 @@ enum NotesEngine: String, CaseIterable, Identifiable {
     var id: Self { self }
 }
 
-enum AudioTTL: String, CaseIterable, Identifiable {
-    case week = "7 days", month = "30 days", quarter = "90 days", year = "365 days", forever = "Forever"
-    var id: Self { self }
-    var seconds: TimeInterval? {
-        let days: Double
-        switch self {
-        case .week: days = 7
-        case .month: days = 30
-        case .quarter: days = 90
-        case .year: days = 365
-        case .forever: return nil
-        }
-        return days * 86_400
-    }
-}
-
 @MainActor @Observable
 final class AppSettings {
     private let defaults: UserDefaults
@@ -41,6 +25,9 @@ final class AppSettings {
     var defaultPrivacy: Bool { didSet { defaults.set(defaultPrivacy, forKey: "defaultPrivacy") } }
     var exportFolder: String { didSet { defaults.set(exportFolder, forKey: "exportFolder") } }
     var retention: AudioTTL { didSet { defaults.set(retention.rawValue, forKey: "retention") } }
+    var voiceprintMatchThreshold: Double {
+        didSet { defaults.set(voiceprintMatchThreshold, forKey: "voiceprint_match_threshold") }
+    }
     var codexPath: String { didSet { defaults.set(codexPath, forKey: "codexPath") } }
     var compatibleEndpoint: String { didSet { defaults.set(compatibleEndpoint, forKey: "compatibleEndpoint") } }
     var compatibleModel: String { didSet { defaults.set(compatibleModel, forKey: "compatibleModel") } }
@@ -59,6 +46,10 @@ final class AppSettings {
         defaultPrivacy = defaults.bool(forKey: "defaultPrivacy")
         exportFolder = defaults.string(forKey: "exportFolder") ?? Self.defaultExport.path
         retention = defaults.string(forKey: "retention").flatMap(AudioTTL.init(rawValue:)) ?? .quarter
+        let threshold = defaults.object(forKey: "voiceprint_match_threshold") as? Double
+            ?? VoiceprintStore.defaultMatchThreshold
+        voiceprintMatchThreshold = VoiceprintStore.thresholdRange.contains(threshold)
+            ? threshold : VoiceprintStore.defaultMatchThreshold
         codexPath = defaults.string(forKey: "codexPath") ?? ""
         compatibleEndpoint = defaults.string(forKey: "compatibleEndpoint") ?? "https://api.openai.com/v1/chat/completions"
         compatibleModel = defaults.string(forKey: "compatibleModel") ?? ""

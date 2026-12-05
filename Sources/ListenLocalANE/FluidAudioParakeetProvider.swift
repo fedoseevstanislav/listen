@@ -10,8 +10,10 @@ public struct FluidAudioParakeetProvider: STTProvider {
     private let manager: AsrManager
     private let vad: FluidAudioVAD
     private let voiceprints: (any SpeakerVoiceprintMatching)?
+    private let diarizeChunks: Bool
 
-    public init(voiceprints: (any SpeakerVoiceprintMatching)? = nil) async throws {
+    public init(voiceprints: (any SpeakerVoiceprintMatching)? = nil, diarizeChunks: Bool = true) async throws {
+        self.diarizeChunks = diarizeChunks
         let configuration = MLModelConfiguration()
         configuration.computeUnits = .cpuAndNeuralEngine
         // Model preparation may fetch weights. Audio is passed only to local inference.
@@ -39,9 +41,37 @@ public struct FluidAudioParakeetProvider: STTProvider {
             return [TranscriptTurn(startSec: 0, endSec: duration, track: track,
                                    speaker: "Me", speakerSource: .trackDefault, text: result.text)]
         }
+        if !diarizeChunks { return Self.provisionalTurns(result, track: track, duration: duration) }
         let segments = try await Self.diarize(samples)
         let turns = Self.align(result, to: segments, track: track, duration: duration)
         if let voiceprints { return try await voiceprints.match(wavURL: wavURL, turns: turns) }
+        return turns
+    }
+
+    private static func provisionalTurns(_ result: ASRResult, track: AudioTrack, duration: Double) -> [TranscriptTurn] {
+        let words = buildWordTimings(from: result.tokenTimings ?? [])
+        guard !words.isEmpty else {
+            return [TranscriptTurn(startSec: 0, endSec: duration, track: track, speaker: "Unknown",
+                                   speakerSource: .trackDefault, text: result.text)]
+        }
+        var turns: [TranscriptTurn] = []
+        var start = words[0].startTime
+        var end = start
+        var line: [String] = []
+        for word in words {
+            if !line.isEmpty && (word.startTime - end > 0.6 || word.endTime - start > 3) {
+                turns.append(TranscriptTurn(startSec: min(duration, start), endSec: min(duration, end),
+                                            track: track, speaker: "Unknown", speakerSource: .trackDefault,
+                                            text: line.joined(separator: " ")))
+                start = word.startTime
+                line.removeAll(keepingCapacity: true)
+            }
+            line.append(word.word)
+            end = word.endTime
+        }
+        turns.append(TranscriptTurn(startSec: min(duration, start), endSec: min(duration, end),
+                                    track: track, speaker: "Unknown", speakerSource: .trackDefault,
+                                    text: line.joined(separator: " ")))
         return turns
     }
 
