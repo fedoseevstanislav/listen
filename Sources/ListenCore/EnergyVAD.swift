@@ -19,3 +19,24 @@ public struct EnergyVAD: Sendable {
         }
     }
 }
+
+// Buffer one frame so the speech decision is independent of the writer's drain boundaries.
+struct PCM16SpeechGate {
+    private let vad = EnergyVAD()
+    private var frame: [Float] = []
+    private var detected = false
+
+    var hasSpeech: Bool { detected || vad.isSpeech(frame[...]) }
+
+    mutating func append(_ samples: [Int16]) {
+        guard !detected else { return }
+        for sample in samples {
+            frame.append(Float(sample) / 32_768)
+            if frame.count == EnergyVAD.frameSamples {
+                detected = vad.isSpeech(frame[...])
+                frame.removeAll(keepingCapacity: true)
+                if detected { return }
+            }
+        }
+    }
+}

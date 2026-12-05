@@ -61,6 +61,37 @@ struct SettingsView: View {
             .tabItem { Label("Engines & Codex", systemImage: "cpu") }
 
             Form {
+                Toggle("Enable Global Hotkey", isOn: $settings.dictationHotkeyEnabled)
+                    .onChange(of: settings.dictationHotkeyEnabled) { model.configureDictationHotkey() }
+                Picker("Shortcut", selection: $settings.dictationShortcut) {
+                    Text("Option + Space").tag(DictationShortcut.optionSpace)
+                    Text("Control + Space").tag(DictationShortcut.controlSpace)
+                    Text("Option + D").tag(DictationShortcut.optionD)
+                }
+                .disabled(!settings.dictationHotkeyEnabled)
+                .onChange(of: settings.dictationShortcut) { model.configureDictationHotkey() }
+                Picker("Hotkey Behavior", selection: $settings.dictationMode) {
+                    ForEach(DictationMode.allCases) { Text($0.rawValue).tag($0) }
+                }
+                .disabled(!settings.dictationHotkeyEnabled)
+                if let error = model.hotkeyError { Text(error).foregroundStyle(.secondary) }
+
+                LabeledContent("Accessibility") {
+                    Text(model.dictationAccessibility ? "Allowed" : "Permission needed to paste")
+                }
+                if !model.dictationAccessibility {
+                    Text("Allow Listen in System Settings → Privacy & Security → Accessibility.")
+                        .foregroundStyle(.secondary)
+                    Button("Check Permission", action: model.refreshDictationAccessibility)
+                }
+            }
+            .tabItem { Label("Dictation", systemImage: "mic") }
+            .onAppear { model.refreshDictationAccessibility() }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                model.refreshDictationAccessibility()
+            }
+
+            Form {
                 Toggle("Read Apple Calendar", isOn: Binding(get: { settings.appleCalendar }, set: { value in
                     Task { await model.calendar.setAppleEnabled(value) }
                 }))

@@ -33,6 +33,17 @@ final class AppSettings {
     var compatibleModel: String { didSet { defaults.set(compatibleModel, forKey: "compatibleModel") } }
     var googleClientID: String { didSet { defaults.set(googleClientID, forKey: "googleClientID") } }
     var appleCalendar: Bool { didSet { defaults.set(appleCalendar, forKey: "appleCalendar") } }
+    let screenshotInterval: TimeInterval
+    let screenshotThreshold: Int
+    var dictationHotkeyEnabled: Bool {
+        didSet { defaults.set(dictationHotkeyEnabled, forKey: "dictationHotkeyEnabled") }
+    }
+    var dictationShortcut: DictationShortcut {
+        didSet { defaults.set(try? JSONEncoder().encode(dictationShortcut), forKey: "dictationShortcut") }
+    }
+    var dictationMode: DictationMode {
+        didSet { defaults.set(dictationMode.rawValue, forKey: "dictationMode") }
+    }
     var googleAccounts: [CalendarAccount] {
         didSet { defaults.set(try? JSONEncoder().encode(googleAccounts), forKey: "googleAccounts") }
     }
@@ -55,6 +66,14 @@ final class AppSettings {
         compatibleModel = defaults.string(forKey: "compatibleModel") ?? ""
         googleClientID = defaults.string(forKey: "googleClientID") ?? ""
         appleCalendar = defaults.bool(forKey: "appleCalendar")
+        screenshotInterval = defaults.object(forKey: "screenshot_interval_sec") as? Double
+            ?? ScreenShareMonitor.defaultInterval
+        screenshotThreshold = defaults.object(forKey: "dhash_threshold") as? Int ?? ScreenShareMonitor.defaultThreshold
+        dictationHotkeyEnabled = defaults.object(forKey: "dictationHotkeyEnabled") as? Bool ?? true
+        dictationShortcut = defaults.data(forKey: "dictationShortcut").flatMap {
+            try? JSONDecoder().decode(DictationShortcut.self, from: $0)
+        } ?? .optionSpace
+        dictationMode = defaults.string(forKey: "dictationMode").flatMap(DictationMode.init(rawValue:)) ?? .toggle
         googleAccounts = defaults.data(forKey: "googleAccounts").flatMap {
             try? JSONDecoder().decode([CalendarAccount].self, from: $0)
         } ?? []

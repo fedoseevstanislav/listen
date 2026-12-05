@@ -1,0 +1,235 @@
+@preconcurrency import AVFoundation
+import Darwin
+import Foundation
+
+public enum DictationMode: String, CaseIterable, Codable, Identifiable, Sendable {
+    case toggle = "Press to Toggle"
+    case pushToTalk = "Hold to Dictate"
+
+    public var id: Self { self }
+}
+
+public struct DictationRecording: Sendable {
+    public let wavURL: URL
+    public let hasSpeech: Bool
+
+    public init(wavURL: URL, hasSpeech: Bool) {
+        self.wavURL = wavURL
+        self.hasSpeech = hasSpeech
+    }
+
+    fileprivate static func remove(_ url: URL) throws {
+        while unlink(url.path) != 0 {
+            if errno == EINTR { continue }
+            if errno == ENOENT { return }
+            throw DurableFile.error()
+        }
+    }
+}
+
+public protocol DictationAudioCapturer: Sendable {
+    func start() async throws
+    /// Transfers ownership of the temporary WAV to the caller on success.
+    func stop() async throws -> DictationRecording
+}
+
+public actor AudioEngineDictationCapturer: DictationAudioCapturer {
+    private var paths: StoragePaths
+    private var microphone: MicrophoneSource?
+    private var drain: AudioArchiveDrain?
+    private var wavURL: URL?
+    private var starting = false
+
+    public init(paths: StoragePaths) { self.paths = paths }
+
+    public func configureStorage(_ paths: StoragePaths) { self.paths = paths }
+
+    public func start() async throws {
+        guard !starting, drain == nil else { throw AudioCaptureError.alreadyRecording }
+        starting = true
+        defer { starting = false }
+        guard await AVCaptureDevice.requestAccess(for: .audio) else { throw AudioCaptureError.microphoneDenied }
+        try Task.checkCancellation()
+        let source = try MicrophoneSource()
+        let directory = try paths.validatedDirectory(paths.privateRoot.appendingPathComponent("dictation-tmp"))
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        let url = try paths.validatedDirectory(directory.appendingPathComponent("\(UUID().uuidString).wav"))
+        let writer = try WavChunkWriter(url: url)
+        do {
+            try source.start()
+        } catch {
+            try? writer.close()
+            try DictationRecording.remove(url)
+            throw error
+        }
+        microphone = source
+        wavURL = url
+        drain = AudioArchiveDrain(micWriter: writer, micFeed: source.feed, detectSpeech: true)
+    }
+
+    public func stop() throws -> DictationRecording {
+        guard let drain, let wavURL else { throw AudioCaptureError.microphoneStopped }
+        // Releasing the microphone removes its tap before draining the final samples.
+        microphone = nil
+        self.drain = nil
+        self.wavURL = nil
+        do {
+            let hasSpeech = try drain.stop()
+            return DictationRecording(wavURL: wavURL, hasSpeech: hasSpeech)
+        } catch {
+            try DictationRecording.remove(wavURL)
+            throw error
+        }
+    }
+}
+
+public actor DictationController {
+    public enum State: Equatable, Sendable {
+        case idle, listening, transcribing, error(String)
+    }
+
+    public enum Action: Equatable, Sendable {
+        case hotkeyPressed, hotkeyReleased, menuToggle
+    }
+
+    public enum ConfigurationError: Error, Sendable {
+        case missingSpeechCredential
+    }
+
+    public nonisolated let states: AsyncStream<State>
+    private let updates: AsyncStream<State>.Continuation
+    public private(set) var state: State = .idle {
+        didSet { updates.yield(state) }
+    }
+
+    private let audio: any DictationAudioCapturer
+    private let textInserter: any TextInserting
+    private let dispatcher: @Sendable (Bool) async throws -> STTDispatcher
+    private let isPrivacyEnabled: @Sendable () async -> Bool
+    private var mode: DictationMode = .toggle
+    private var startedPrivate = false
+    private var transcribingCloud = false
+    private var startup: Task<Void, any Error>?
+    private var completion: Task<Void, Never>?
+
+    public init(audio: any DictationAudioCapturer, textInserter: any TextInserting,
+                isPrivacyEnabled: @escaping @Sendable () async -> Bool = { false },
+                dispatcher: @escaping @Sendable (Bool) async throws -> STTDispatcher) {
+        self.audio = audio
+        self.textInserter = textInserter
+        self.dispatcher = dispatcher
+        self.isPrivacyEnabled = isPrivacyEnabled
+        let stream = AsyncStream<State>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        states = stream.stream
+        updates = stream.continuation
+    }
+
+    deinit { updates.finish() }
+
+    public func handle(_ action: Action, mode: DictationMode = .toggle, privacyMode: Bool) {
+        switch (state, action) {
+        case (.idle, .hotkeyPressed), (.error, .hotkeyPressed),
+             (.idle, .menuToggle), (.error, .menuToggle):
+            begin(mode: action == .menuToggle ? .toggle : mode, privacyMode: privacyMode)
+        case (.listening, .hotkeyReleased) where self.mode == .pushToTalk:
+            finish(privacyMode: privacyMode)
+        case (.listening, .hotkeyPressed) where self.mode == .toggle:
+            finish(privacyMode: privacyMode)
+        case (.listening, .menuToggle):
+            finish(privacyMode: privacyMode)
+        default:
+            break
+        }
+    }
+
+    public func privacyModeEnabled() {
+        if state == .listening { startedPrivate = true }
+        if transcribingCloud { completion?.cancel() }
+    }
+
+    private func begin(mode: DictationMode, privacyMode: Bool) {
+        self.mode = mode
+        startedPrivate = privacyMode
+        state = .listening
+        startup = Task { [weak self, audio] in
+            do {
+                try await audio.start()
+            } catch {
+                await self?.handleStartupFailure(error)
+                throw error
+            }
+        }
+    }
+
+    private func handleStartupFailure(_ error: any Error) {
+        if state == .listening {
+            startup = nil
+            state = .error(Self.message(for: error))
+        }
+    }
+
+    private func finish(privacyMode: Bool) {
+        guard let startup else { return }
+        self.startup = nil
+        let privateSession = startedPrivate || privacyMode
+        state = .transcribing
+        completion = Task {
+            do {
+                try await startup.value
+                let recording = try await audio.stop()
+                let text = try await transcribe(recording, privacyMode: privateSession)
+                if !text.isEmpty { try await textInserter.insert(text) }
+                state = .idle
+            } catch {
+                state = Task.isCancelled
+                    ? .error("Privacy Mode stopped cloud dictation. Dictate again to use Parakeet Ultra.")
+                    : .error(Self.message(for: error))
+            }
+            completion = nil
+        }
+    }
+
+    func waitForCompletion() async { await completion?.value }
+
+    private func transcribe(_ recording: DictationRecording, privacyMode: Bool) async throws -> String {
+        let result: Result<String, any Error>
+        do {
+            if recording.hasSpeech {
+                let currentlyPrivate = await isPrivacyEnabled()
+                var usePrivacyMode = privacyMode || currentlyPrivate
+                var selected = try await dispatcher(usePrivacyMode)
+                if !usePrivacyMode, await isPrivacyEnabled() {
+                    usePrivacyMode = true
+                    selected = try await dispatcher(true)
+                }
+                transcribingCloud = selected.isCloud && !usePrivacyMode
+                defer { transcribingCloud = false }
+                let response = try await selected.transcribe(wavURL: recording.wavURL, captureMode: .onlineSolo,
+                                                             privacyMode: usePrivacyMode)
+                try Task.checkCancellation()
+                let text = response.turns.filter(\.isFinal).sorted { $0.startSec < $1.startSec }
+                    .map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty }.joined(separator: " ")
+                result = .success(text)
+            } else {
+                result = .success("")
+            }
+        } catch {
+            result = .failure(error)
+        }
+        try DictationRecording.remove(recording.wavURL)
+        return try result.get()
+    }
+
+    private static func message(for error: any Error) -> String {
+        if error is PrivacyModeBlockedError { return "Privacy Mode requires Parakeet Ultra for dictation." }
+        if error as? AudioCaptureError == .microphoneDenied { return "Allow microphone access to dictate." }
+        if error as? TextInsertionError == .accessibilityRequired {
+            return "Allow Accessibility access in System Settings to paste dictation."
+        }
+        if error is ConfigurationError { return "Add an AssemblyAI key or select Parakeet Ultra in Settings." }
+        if error is TextInsertionError { return "Listen could not paste the dictated text." }
+        return "Dictation could not finish. Check the microphone and speech engine."
+    }
+}

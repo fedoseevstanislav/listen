@@ -17,12 +17,20 @@ struct ListenApp: App {
             ListenMenu(model: model)
                 .task { await model.startup() }
         } label: {
-            Image(systemName: model.isRecording ? "record.circle.fill" : "waveform.circle")
-                .accessibilityLabel(model.isRecording ? "Listen is recording" : "Listen")
+            Image(systemName: menuIcon)
+                .accessibilityLabel(model.dictationStatus ?? (model.isRecording ? "Listen is recording" : "Listen"))
         }
 
         Settings {
             SettingsView(model: model)
+        }
+    }
+
+    private var menuIcon: String {
+        switch model.dictationState {
+        case .listening: return "mic.circle.fill"
+        case .transcribing: return "ellipsis.circle.fill"
+        default: return model.isRecording ? "record.circle.fill" : "waveform.circle"
         }
     }
 }
@@ -49,6 +57,12 @@ private struct ListenMenu: View {
                 Button("Dismiss") { Task { await model.dismissPrompt() } }
             }
         }
+        Divider()
+        Button(model.dictationState == .listening ? "Stop Dictation" : "Dictate") {
+            model.sendDictation(.menuToggle)
+        }
+        .disabled(model.dictationState == .transcribing)
+        if let status = model.dictationStatus { Text(status) }
         Divider()
         Button("Open Listen") {
             openWindow(id: "workspace")

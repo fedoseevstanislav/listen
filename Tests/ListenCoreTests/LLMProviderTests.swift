@@ -118,6 +118,27 @@ struct LLMProviderTests {
     }
 
     @Test
+    func timeoutKillsGroupWhenExitedLeaderLeavesDescendantHoldingStdout() async throws {
+        let fixture = TestPaths()
+        defer { fixture.remove() }
+        _ = try fixture.make()
+        let heartbeat = fixture.root.appendingPathComponent("heartbeat")
+        let script = """
+            (trap '' TERM; while :; do printf . >> "$1" || exit; /bin/sleep 0.02; done) &
+            exit 0
+            """
+        let runner = FoundationProcessRunner(timeout: 0.5)
+        await #expect(throws: LLMError.processTimedOut) {
+            try await runner.run(executable: URL(fileURLWithPath: "/bin/sh"),
+                                 arguments: ["-c", script, "fixture", heartbeat.path], stdin: Data())
+        }
+        let final = try Data(contentsOf: heartbeat)
+        #expect(!final.isEmpty)
+        try await Task.sleep(for: .milliseconds(150))
+        #expect(try Data(contentsOf: heartbeat) == final)
+    }
+
+    @Test
     func compatibleChatAndLocalNotesWorkOffline() async throws {
         let transport = Transport()
         let cloud = LLMDispatcher(provider: OpenAICompatibleLLMProvider(

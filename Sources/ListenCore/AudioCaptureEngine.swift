@@ -18,7 +18,7 @@ private final class MicrophoneConfiguration: Sendable {
     let changed = Atomic<Bool>(false)
 }
 
-private final class MicrophoneSource {
+final class MicrophoneSource {
     private let engine = AVAudioEngine()
     private let configuration = MicrophoneConfiguration()
     private var observer: (any NSObjectProtocol)?

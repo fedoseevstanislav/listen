@@ -1,5 +1,7 @@
 import Darwin
+import Dispatch
 import Foundation
+import Synchronization
 
 public struct ProcessOutput: Sendable {
     public let stdout: Data
@@ -17,6 +19,16 @@ public protocol ProcessRunner: Sendable {
 
 public struct FoundationProcessRunner: ProcessRunner {
     public static let stdoutLimit = 2_097_152
+    private static let queue = DispatchQueue(label: "Listen Codex process I/O", qos: .utility,
+                                             attributes: .concurrent)
+    private final class Cancellation: Sendable {
+        let requested = Atomic<Bool>(false)
+
+        func check() throws {
+            if requested.load(ordering: .acquiring) { throw CancellationError() }
+        }
+    }
+
     private let timeout: TimeInterval
 
     public init(timeout: TimeInterval = 120) {
@@ -24,28 +36,29 @@ public struct FoundationProcessRunner: ProcessRunner {
     }
 
     public func run(executable: URL, arguments: [String], stdin: Data) async throws -> ProcessOutput {
-        let worker = Task.detached(priority: .utility) {
-            try Self.runProcess(executable: executable, arguments: arguments, stdin: stdin, timeout: timeout)
-        }
-        return try await withTaskCancellationHandler {
-            try await worker.value
+        let cancellation = Cancellation()
+        let result: ProcessOutput = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                Self.queue.async {
+                    continuation.resume(with: Result {
+                        try Self.runProcess(executable: executable, arguments: arguments, stdin: stdin,
+                                            timeout: timeout, cancellation: cancellation)
+                    })
+                }
+            }
         } onCancel: {
-            worker.cancel()
+            cancellation.requested.store(true, ordering: .releasing)
         }
+        try Task.checkCancellation()
+        return result
     }
 
     private static func runProcess(executable: URL, arguments: [String], stdin: Data,
-                                   timeout: TimeInterval) throws -> ProcessOutput {
-        try Task.checkCancellation()
-        let process = Process()
-        process.executableURL = executable
-        process.arguments = arguments
-        process.currentDirectoryURL = FileManager.default.temporaryDirectory
+                                   timeout: TimeInterval, cancellation: Cancellation) throws -> ProcessOutput {
+        dispatchPrecondition(condition: .onQueue(queue))
+        try cancellation.check()
         let input = Pipe()
         let output = Pipe()
-        process.standardInput = input
-        process.standardOutput = output
-        process.standardError = FileHandle.nullDevice
         let writer = input.fileHandleForWriting
         let reader = output.fileHandleForReading
         guard fcntl(writer.fileDescriptor, F_SETNOSIGPIPE, 1) == 0,
@@ -53,20 +66,20 @@ public struct FoundationProcessRunner: ProcessRunner {
               fcntl(reader.fileDescriptor, F_SETFL, O_NONBLOCK) == 0 else {
             throw DurableFile.error()
         }
-        try process.run()
+        let pid = try spawn(executable: executable, arguments: arguments,
+                            input: input.fileHandleForReading.fileDescriptor,
+                            output: output.fileHandleForWriting.fileDescriptor)
+        var reaped = false
         defer {
-            try? writer.close()
-            try? reader.close()
-            if process.isRunning {
-                process.terminate()
-                let grace = ContinuousClock.now.advanced(by: .milliseconds(200))
-                while process.isRunning && ContinuousClock.now < grace {
-                    Thread.sleep(forTimeInterval: 0.01)
-                }
-                if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+            if !reaped {
+                // The leader may have exited while its descendants still hold stdout open.
+                // Keep its PID reserved until after signaling the group.
+                killpg(pid, SIGKILL)
+                while waitpid(pid, nil, 0) < 0 && errno == EINTR {}
             }
-            process.waitUntilExit()
         }
+        try input.fileHandleForReading.close()
+        try output.fileHandleForWriting.close()
 
         let deadline = ContinuousClock.now.advanced(by: .seconds(timeout))
         var descriptors = [
@@ -77,14 +90,25 @@ public struct FoundationProcessRunner: ProcessRunner {
         var buffer = [UInt8](repeating: 0, count: 16_384)
         var sent = 0
         var writeError: POSIXError?
+        var waitStatus: Int32 = 0
         while true {
-            try Task.checkCancellation()
+            try cancellation.check()
             guard ContinuousClock.now < deadline else { throw LLMError.processTimedOut }
             if descriptors[0].fd != -1 && (sent == stdin.count || writeError != nil) {
                 try writer.close()
                 descriptors[0].fd = -1
             }
-            if descriptors[1].fd == -1 && !process.isRunning { break }
+            if descriptors[1].fd == -1 {
+                let waited = waitpid(pid, &waitStatus, WNOHANG)
+                if waited == pid {
+                    reaped = true
+                    break
+                }
+                if waited < 0 && errno != EINTR {
+                    if errno == ECHILD { reaped = true }
+                    throw DurableFile.error()
+                }
+            }
             let ready = descriptors.withUnsafeMutableBufferPointer { poll($0.baseAddress, nfds_t($0.count), 25) }
             if ready < 0, errno == EINTR { continue }
             guard ready >= 0 else { throw DurableFile.error() }
@@ -112,8 +136,55 @@ public struct FoundationProcessRunner: ProcessRunner {
                 }
             }
         }
-        if process.terminationStatus == 0, let writeError { throw writeError }
-        return ProcessOutput(stdout: stdout, status: process.terminationStatus)
+        let signal = waitStatus & 0x7f
+        let status = signal == 0 ? (waitStatus >> 8) & 0xff : signal
+        if status == 0, let writeError { throw writeError }
+        return ProcessOutput(stdout: stdout, status: status)
+    }
+
+    private static func spawn(executable: URL, arguments: [String], input: Int32, output: Int32) throws -> pid_t {
+        var actions: posix_spawn_file_actions_t?
+        var attributes: posix_spawnattr_t?
+        try check(posix_spawn_file_actions_init(&actions))
+        defer { posix_spawn_file_actions_destroy(&actions) }
+        try check(posix_spawnattr_init(&attributes))
+        defer { posix_spawnattr_destroy(&attributes) }
+
+        try check(posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT)))
+        try check(posix_spawnattr_setpgroup(&attributes, 0))
+        try check(posix_spawn_file_actions_adddup2(&actions, input, STDIN_FILENO))
+        try check(posix_spawn_file_actions_adddup2(&actions, output, STDOUT_FILENO))
+        try check(posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0))
+        let directory = FileManager.default.temporaryDirectory.path
+        if #available(macOS 26, *) {
+            try check(posix_spawn_file_actions_addchdir(&actions, directory))
+        } else {
+            try check(posix_spawn_file_actions_addchdir_np(&actions, directory))
+        }
+
+        let path = executable.path
+        let command = [path] + arguments
+        guard executable.isFileURL, !command.contains(where: { $0.utf8.contains(0) }) else {
+            throw POSIXError(.EINVAL)
+        }
+        var argv = command.map { strdup($0) }
+        defer { for entry in argv { free(entry) } }
+        guard argv.allSatisfy({ $0 != nil }) else { throw POSIXError(.ENOMEM) }
+        argv.append(nil)
+
+        let environment = ProcessInfo.processInfo.environment.map { "\($0.key)=\($0.value)" }
+        var envp = environment.map { strdup($0) }
+        defer { for entry in envp { free(entry) } }
+        guard envp.allSatisfy({ $0 != nil }) else { throw POSIXError(.ENOMEM) }
+        envp.append(nil)
+
+        var pid: pid_t = 0
+        try check(posix_spawn(&pid, path, &actions, &attributes, &argv, &envp))
+        return pid
+    }
+
+    private static func check(_ code: Int32) throws {
+        if code != 0 { throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO) }
     }
 }
 
