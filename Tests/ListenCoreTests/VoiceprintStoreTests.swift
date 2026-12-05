@@ -57,6 +57,30 @@ struct VoiceprintStoreTests {
     }
 
     @Test
+    func duplicateNamesReuseProfilesAcrossStoreConnections() async throws {
+        let fixture = TestPaths()
+        defer { fixture.remove() }
+        let paths = try fixture.make()
+        let store = try VoiceprintStore(paths: paths)
+        let other = try VoiceprintStore(paths: paths)
+        async let first = store.createProfile(displayName: " Guest ")
+        async let second = other.createProfile(displayName: "gUeSt")
+        let (original, same) = try await (first, second)
+        #expect(original == same)
+        try await store.enrollSample(profileID: original.id, vector: vector(1), durationSec: 2)
+        let existing = try await other.createProfile(displayName: "GUEST")
+        #expect(existing.id == original.id)
+        #expect(existing.sampleCount == 1)
+        #expect(try await store.listProfiles().count == 1)
+
+        let own = try await store.selfProfile()
+        #expect(try await other.selfProfile() == own)
+        await #expect(throws: VoiceprintStoreError.duplicateProfile) {
+            try await other.createProfile(displayName: " me ")
+        }
+    }
+
+    @Test
     func matchesModelCentroidAndReflectsDeletionImmediately() async throws {
         let fixture = TestPaths()
         defer { fixture.remove() }
@@ -158,6 +182,29 @@ struct VoiceprintStoreTests {
             #expect(sqlite3_column_int(statement, 0) == 2)
             #expect(sqlite3_column_int(statement, 1) == 1)
         }
+    }
+
+    @Test
+    func oneSweepRemovesAllFilesAcrossMultipleDirectoryPages() async throws {
+        let fixture = TestPaths()
+        defer { fixture.remove() }
+        let paths = try fixture.make()
+        let store = try VoiceprintStore(paths: paths)
+        let sweeper = AudioArchiveSweeper(paths: paths, store: store)
+        let id = MeetingID()
+        let archive = paths.audioDirectory(id: id)
+        let nested = archive.appendingPathComponent("nested")
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        for directory in [archive, nested] {
+            for number in 0..<300 {
+                let name = "\(number)-" + String(repeating: "sample", count: 20)
+                try Data().write(to: directory.appendingPathComponent(name))
+            }
+        }
+        let createdAt = Date(timeIntervalSince1970: 1_700_000_000)
+        try await sweeper.registerArchive(meetingID: id, dirPath: archive, bytes: 0, retention: .week, now: createdAt)
+        try await sweeper.sweepExpired(now: createdAt.addingTimeInterval(7 * 86_400))
+        #expect(!FileManager.default.fileExists(atPath: archive.path))
     }
 
     private func withDatabase(_ url: URL, _ check: (OpaquePointer) throws -> Void) throws {

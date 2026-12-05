@@ -103,6 +103,7 @@ public struct AssemblyAIProvider: STTProvider {
     }
 
     private func send<Response: Decodable>(_ request: URLRequest, uploading: URL? = nil) async throws -> Response {
+        try Task.checkCancellation()
         let (data, response) = try await transport.send(request, uploadingFile: uploading)
         guard (200..<300).contains(response.statusCode) else { throw AssemblyAIError.httpStatus(response.statusCode) }
         return try JSONDecoder().decode(Response.self, from: data)

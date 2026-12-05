@@ -21,12 +21,16 @@ public final class WavChunkWriter {
     private var flushedBytes: UInt32 = 0
     private var lastFlush: ContinuousClock.Instant
 
-    public init(paths: StoragePaths, id: MeetingID, track: Track,
+    public convenience init(paths: StoragePaths, id: MeetingID, track: Track,
                 now: ContinuousClock.Instant = ContinuousClock.now) throws {
         let directory = try paths.validatedDirectory(paths.audioDirectory(id: id))
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
-        url = directory.appendingPathComponent(track.rawValue)
+        try self.init(url: directory.appendingPathComponent(track.rawValue), now: now)
+    }
+
+    init(url: URL, now: ContinuousClock.Instant = .now) throws {
+        self.url = url
         descriptor = try DurableFile.openExclusive(url)
         lastFlush = now
         do {

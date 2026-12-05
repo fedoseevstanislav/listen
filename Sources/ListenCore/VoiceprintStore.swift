@@ -7,6 +7,7 @@ public enum VoiceprintStoreError: Error, Equatable, Sendable {
     case insufficientSpeech
     case invalidThreshold
     case invalidName
+    case duplicateProfile
     case database(Int32)
 }
 
@@ -82,16 +83,29 @@ public actor VoiceprintStore {
     public func createProfile(displayName: String, isSelf: Bool = false) throws -> SpeakerProfile {
         let name = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty, !name.utf8.contains(0) else { throw VoiceprintStoreError.invalidName }
-        let id = UUID().uuidString.lowercased()
-        let timestamp = Self.timestamp(Date())
-        try db.change("INSERT INTO speaker_profiles VALUES (?, ?, ?, ?, ?)",
-                      [.text(id), .text(name), .integer(isSelf ? 1 : 0), .text(timestamp), .text(timestamp)])
-        return SpeakerProfile(id: id, displayName: name, isSelf: isSelf, sampleCount: 0)
+        return try db.transaction {
+            let profiles = try listProfiles()
+            let matched: SpeakerProfile?
+            if isSelf, let own = profiles.first(where: \.isSelf) {
+                matched = own
+            } else {
+                let key = Self.nameKey(name)
+                matched = profiles.first { Self.nameKey($0.displayName) == key }
+            }
+            if let matched {
+                guard isSelf == matched.isSelf else { throw VoiceprintStoreError.duplicateProfile }
+                return matched
+            }
+            let id = UUID().uuidString.lowercased()
+            let timestamp = Self.timestamp(Date())
+            try db.change("INSERT INTO speaker_profiles VALUES (?, ?, ?, ?, ?)",
+                          [.text(id), .text(name), .integer(isSelf ? 1 : 0), .text(timestamp), .text(timestamp)])
+            return SpeakerProfile(id: id, displayName: name, isSelf: isSelf, sampleCount: 0)
+        }
     }
 
     public func selfProfile() throws -> SpeakerProfile {
-        if let profile = try listProfiles().first(where: \.isSelf) { return profile }
-        return try createProfile(displayName: "Me", isSelf: true)
+        try createProfile(displayName: "Me", isSelf: true)
     }
 
     public func listProfiles() throws -> [SpeakerProfile] {
@@ -332,11 +346,12 @@ public actor VoiceprintStore {
             }
         }
 
-        func transaction(_ work: () throws -> Void) throws {
+        func transaction<Result>(_ work: () throws -> Result) throws -> Result {
             try execute("BEGIN IMMEDIATE")
             do {
-                try work()
+                let result = try work()
                 try execute("COMMIT")
+                return result
             } catch {
                 try? execute("ROLLBACK")
                 throw error

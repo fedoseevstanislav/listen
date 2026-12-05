@@ -1,0 +1,297 @@
+import AppKit
+import Foundation
+import Testing
+@testable import ListenCore
+
+@Suite
+struct DictationControllerTests {
+    private enum FixtureError: Error { case transcription }
+
+    private actor Audio: DictationAudioCapturer {
+        let url: URL
+        let speech: Bool
+
+        init(paths: StoragePaths, speech: Bool = true) {
+            self.speech = speech
+            url = paths.privateRoot.appendingPathComponent("dictation-tmp/fixture.wav")
+        }
+
+        func start() throws {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let writer = try WavChunkWriter(url: url)
+            if speech {
+                try Array(repeating: Int16(1_024), count: 320).withUnsafeBufferPointer { try writer.append($0) }
+            }
+            try writer.close()
+        }
+
+        func stop() -> DictationRecording { DictationRecording(wavURL: url, hasSpeech: speech) }
+    }
+
+    private actor Provider: STTProvider {
+        nonisolated let id: String
+        nonisolated let isCloud: Bool
+        private let text: String
+        private let fails: Bool
+        private(set) var reads = 0
+        private(set) var privacyModes: [Bool] = []
+
+        init(cloud: Bool = false, text: String = "Recorded decision.", fails: Bool = false) {
+            id = cloud ? "cloud-fixture" : "fluidaudio-parakeet-ultra"
+            isCloud = cloud
+            self.text = text
+            self.fails = fails
+        }
+
+        func transcribe(wavURL: URL, track: AudioTrack, captureMode: CaptureMode,
+                        privacyMode: Bool) throws -> [TranscriptTurn] {
+            privacyModes.append(privacyMode)
+            reads += 1
+            let wav = try Data(contentsOf: wavURL)
+            #expect(wav.starts(with: Data("RIFF".utf8)))
+            if fails { throw FixtureError.transcription }
+            return [TranscriptTurn(startSec: 0, endSec: 0.02, track: track, speaker: "Me",
+                                   speakerSource: .trackDefault, text: text)]
+        }
+    }
+
+    private actor WaitingCloud: STTProvider {
+        nonisolated let id = "waiting-cloud-fixture"
+        nonisolated let isCloud = true
+        nonisolated let started: AsyncStream<Void>
+        private let signal: AsyncStream<Void>.Continuation
+
+        init() {
+            let stream = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+            started = stream.stream
+            signal = stream.continuation
+        }
+
+        func transcribe(wavURL: URL, track: AudioTrack, captureMode: CaptureMode,
+                        privacyMode: Bool) async throws -> [TranscriptTurn] {
+            signal.yield(())
+            try await Task.sleep(for: .seconds(2))
+            return []
+        }
+    }
+
+    private actor Transport: HTTPTransport {
+        private(set) var requests = 0
+
+        func send(_ request: URLRequest, uploadingFile file: URL?) throws -> (Data, HTTPURLResponse) {
+            requests += 1
+            if let file { _ = try Data(contentsOf: file) }
+            throw FixtureError.transcription
+        }
+    }
+
+    private actor Inserter: TextInserting {
+        private(set) var texts: [String] = []
+        private(set) var recordingPresentDuringPaste = false
+        let wavURL: URL
+
+        init(wavURL: URL) { self.wavURL = wavURL }
+
+        func insert(_ text: String) {
+            texts.append(text)
+            recordingPresentDuringPaste = FileManager.default.fileExists(atPath: wavURL.path)
+        }
+    }
+
+    @Test
+    func privateDictationBlocksCloudBeforeProviderReadOrTransportAndDeletesAudio() async throws {
+        let fixture = TestPaths()
+        defer { fixture.remove() }
+        let paths = try fixture.make()
+        let cloud = Provider(cloud: true)
+        let transport = Transport()
+        let providers: [any STTProvider] = [cloud, AssemblyAIProvider(apiKey: "", transport: transport)]
+
+        for provider in providers {
+            let audio = Audio(paths: paths)
+            let inserter = Inserter(wavURL: audio.url)
+            let controller = DictationController(audio: audio, textInserter: inserter) { _ in
+                STTDispatcher(provider: provider)
+            }
+            await controller.handle(.hotkeyPressed, privacyMode: true)
+            await controller.handle(.hotkeyPressed, privacyMode: false)
+            await controller.waitForCompletion()
+
+            #expect(await controller.state == .error("Privacy Mode requires Parakeet Ultra for dictation."))
+            #expect(await inserter.texts.isEmpty)
+            #expect(!FileManager.default.fileExists(atPath: audio.url.path))
+        }
+        #expect(await cloud.reads == 0)
+        #expect(await transport.requests == 0)
+        #expect(!FileManager.default.fileExists(atPath: paths.exportRoot.path))
+    }
+
+    @Test
+    func pushToTalkUsesLocalANEWhenPrivacyTurnsOnAndUnlinksBeforeInserting() async throws {
+        let fixture = TestPaths()
+        defer { fixture.remove() }
+        let paths = try fixture.make()
+        let audio = Audio(paths: paths)
+        let local = Provider()
+        let cloud = Provider(cloud: true)
+        let inserter = Inserter(wavURL: audio.url)
+        let controller = DictationController(audio: audio, textInserter: inserter) { privacy in
+            if privacy { return STTDispatcher(provider: local) }
+            return STTDispatcher(provider: cloud)
+        }
+        await controller.handle(.hotkeyPressed, mode: .pushToTalk, privacyMode: false)
+        await controller.handle(.hotkeyPressed, mode: .pushToTalk, privacyMode: false)
+        #expect(await controller.state == .listening)
+        await controller.handle(.hotkeyReleased, mode: .pushToTalk, privacyMode: true)
+        await controller.waitForCompletion()
+
+        #expect(await controller.state == .idle)
+        #expect(await local.privacyModes == [true])
+        #expect(await cloud.reads == 0)
+        #expect(await inserter.texts == ["Recorded decision."])
+        #expect(await inserter.recordingPresentDuringPaste == false)
+        #expect(!FileManager.default.fileExists(atPath: audio.url.path))
+        #expect(!FileManager.default.fileExists(atPath: paths.exportRoot.path))
+    }
+
+    @Test(.timeLimit(.minutes(1)))
+    func enablingPrivacyCancelsAnInFlightCloudTranscription() async throws {
+        let fixture = TestPaths()
+        defer { fixture.remove() }
+        let audio = Audio(paths: try fixture.make())
+        let cloud = WaitingCloud()
+        let inserter = Inserter(wavURL: audio.url)
+        let controller = DictationController(audio: audio, textInserter: inserter) { _ in
+            STTDispatcher(provider: cloud)
+        }
+        var started = cloud.started.makeAsyncIterator()
+        await controller.handle(.hotkeyPressed, privacyMode: false)
+        await controller.handle(.hotkeyPressed, privacyMode: false)
+        _ = await started.next()
+        await controller.privacyModeEnabled()
+        await controller.waitForCompletion()
+        #expect(await controller.state == .error("Privacy Mode stopped cloud dictation. Dictate again to use Parakeet Ultra."))
+        #expect(await inserter.texts.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: audio.url.path))
+    }
+
+    @Test
+    func speechGateDistinguishesSilenceAcrossDrainBoundaries() {
+        var gate = PCM16SpeechGate()
+        gate.append(Array(repeating: 0, count: 640))
+        #expect(!gate.hasSpeech)
+        gate.append(Array(repeating: 1_024, count: 160))
+        gate.append(Array(repeating: 1_024, count: 160))
+        #expect(gate.hasSpeech)
+    }
+
+    @Test
+    func removesAudioWhenTranscriptionFails() async throws {
+        let fixture = TestPaths()
+        defer { fixture.remove() }
+        let audio = Audio(paths: try fixture.make())
+        let provider = Provider(cloud: true, fails: true)
+        let inserter = Inserter(wavURL: audio.url)
+        let controller = DictationController(audio: audio, textInserter: inserter) { _ in
+            STTDispatcher(provider: provider)
+        }
+        await controller.handle(.menuToggle, privacyMode: false)
+        await controller.handle(.menuToggle, privacyMode: false)
+        await controller.waitForCompletion()
+
+        #expect(await controller.state == .error("Dictation could not finish. Check the microphone and speech engine."))
+        #expect(await provider.privacyModes == [false])
+        #expect(await provider.reads == 1)
+        #expect(await inserter.texts.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: audio.url.path))
+    }
+
+    @Test
+    func silenceSkipsTranscriptionAndWhitespaceSkipsInsertion() async throws {
+        let fixture = TestPaths()
+        defer { fixture.remove() }
+        let paths = try fixture.make()
+        for speech in [false, true] {
+            let audio = Audio(paths: paths, speech: speech)
+            let provider = Provider(text: " \n\t ")
+            let inserter = Inserter(wavURL: audio.url)
+            let controller = DictationController(audio: audio, textInserter: inserter) { _ in
+                STTDispatcher(provider: provider)
+            }
+            await controller.handle(.hotkeyPressed, privacyMode: false)
+            await controller.handle(.hotkeyReleased, privacyMode: false)
+            #expect(await controller.state == .listening)
+            await controller.handle(.hotkeyPressed, privacyMode: false)
+            await controller.waitForCompletion()
+
+            #expect(await controller.state == .idle)
+            #expect(await provider.reads == (speech ? 1 : 0))
+            #expect(await inserter.texts.isEmpty)
+            #expect(!FileManager.default.fileExists(atPath: audio.url.path))
+        }
+    }
+
+    @Test
+    @MainActor
+    func restoresAllClipboardItemsAfterPasteUnlessOwnershipChanges() async throws {
+        for userCopied in [false, true] {
+            let board = NSPasteboard.withUniqueName()
+            defer { board.releaseGlobally() }
+            let first = NSPasteboardItem()
+            let rtf = Data(#"{\rtf1\ansi Prior text}"#.utf8)
+            let firstString = first.setString("Prior text", forType: .string)
+            let firstRTF = first.setData(rtf, forType: .rtf)
+            let second = NSPasteboardItem()
+            let secondString = second.setString("Second item", forType: .string)
+            #expect(firstString && firstRTF && secondString)
+            let seeded = board.writeObjects([first, second])
+            try #require(seeded)
+            var didPaste = false
+            let inserter = PasteboardTextInserter(pasteboard: board, preparePaste: {
+                {
+                    #expect(board.string(forType: .string) == "Dictated text")
+                    didPaste = true
+                }
+            }, waitForPaste: {
+                if userCopied {
+                    board.clearContents()
+                    let replaced = board.setString("New copy", forType: .string)
+                    #expect(replaced)
+                }
+            })
+            try await inserter.insert("Dictated text")
+            #expect(didPaste)
+            let result = try #require(board.pasteboardItems)
+            if userCopied {
+                #expect(result.count == 1)
+                #expect(result.first?.string(forType: .string) == "New copy")
+            } else {
+                try #require(result.count == 2)
+                #expect(result[0].string(forType: .string) == "Prior text")
+                #expect(result[0].data(forType: .rtf) == rtf)
+                #expect(result[1].string(forType: .string) == "Second item")
+            }
+        }
+    }
+
+    @Test
+    @MainActor
+    func missingAccessibilityDoesNotTouchClipboard() async throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let seeded = board.setString("Prior text", forType: .string)
+        try #require(seeded)
+        let before = board.changeCount
+        let inserter = PasteboardTextInserter(pasteboard: board, preparePaste: {
+            throw TextInsertionError.accessibilityRequired
+        }, waitForPaste: {})
+        do {
+            try await inserter.insert("Dictated text")
+            Issue.record("Expected an Accessibility error")
+        } catch {
+            #expect(error as? TextInsertionError == .accessibilityRequired)
+        }
+        #expect(board.changeCount == before)
+        #expect(board.string(forType: .string) == "Prior text")
+    }
+}

@@ -38,6 +38,7 @@ public struct STTResult: Sendable {
 public struct STTDispatcher: Sendable {
     private let provider: any STTProvider
     public var id: String { provider.id }
+    var isCloud: Bool { provider.isCloud }
 
     public init(provider: any STTProvider) {
         self.provider = provider

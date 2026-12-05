@@ -1,3 +1,4 @@
+import AppKit
 import ListenCore
 import SwiftUI
 
@@ -183,6 +184,9 @@ struct WorkspaceView: View {
                 .labelStyle(.iconOnly)
                 .help("Chat with Transcript")
             }
+            if model.showsScreenshotControls(for: document) || !document.screenshotURLs.isEmpty {
+                screenshots(document)
+            }
             ZStack(alignment: .topLeading) {
                 if document.notes.isEmpty {
                     Text("Write a note…")
@@ -200,6 +204,43 @@ struct WorkspaceView: View {
         }
         .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    private func screenshots(_ document: MeetingDocument) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label("\(document.screenshotURLs.count) screenshots", systemImage: "photo.on.rectangle")
+                    .font(.caption)
+                Spacer()
+                if model.showsScreenshotControls(for: document) {
+                    Toggle("Force Screen Capture", isOn: Binding(get: { model.manualShareOverride },
+                                                                 set: model.setManualShareOverride))
+                        .help("Capture the main display when Listen cannot detect a shared window.")
+                    if !model.screenshotAccess {
+                        Button("Allow Screen Recording…", action: model.requestScreenshotAccess)
+                    }
+                }
+            }
+            if model.showsScreenshotControls(for: document), let error = model.screenshotError {
+                Text(error).font(.caption).foregroundStyle(.secondary)
+            }
+            if !document.screenshotURLs.isEmpty {
+                ScrollView(.horizontal) {
+                    LazyHStack(spacing: 8) {
+                        ForEach(document.screenshotURLs, id: \.self) { url in
+                            if let image = NSImage(contentsOf: url) {
+                                Image(nsImage: image)
+                                    .resizable()
+                                    .scaledToFit()
+                                    .frame(width: 96, height: 54)
+                                    .accessibilityLabel("Screenshot")
+                            }
+                        }
+                    }
+                }
+                .frame(height: 58)
+            }
+        }
     }
 
     private func transcript(_ document: MeetingDocument) -> some View {

@@ -37,6 +37,7 @@ final class AudioArchiveDrain: @unchecked Sendable {
         let writer: WavChunkWriter
         var feed: CaptureFeed?
         var resampler: Resampler?
+        var speechGate: PCM16SpeechGate?
 
         mutating func select(_ feed: CaptureFeed?) {
             self.feed = feed
@@ -55,6 +56,7 @@ final class AudioArchiveDrain: @unchecked Sendable {
                     if count == 0 { break }
                     pcm.removeAll(keepingCapacity: true)
                     resampler?.convert(samples.prefix(count), into: &pcm)
+                    speechGate?.append(pcm)
                     try pcm.withUnsafeBufferPointer { try writer.append($0, now: now) }
                     if !untilEmpty { budget -= count }
                 }
@@ -71,12 +73,17 @@ final class AudioArchiveDrain: @unchecked Sendable {
     private var samples = [Float](repeating: 0, count: 4_096)
     private var pcm: [Int16] = []
 
-    init(paths: StoragePaths, id: MeetingID, micFeed: CaptureFeed, systemEnabled: Bool) throws {
-        mic = Track(writer: try WavChunkWriter(paths: paths, id: id, track: .mic))
+    convenience init(paths: StoragePaths, id: MeetingID, micFeed: CaptureFeed, systemEnabled: Bool) throws {
+        let mic = try WavChunkWriter(paths: paths, id: id, track: .mic)
+        let system = systemEnabled ? try WavChunkWriter(paths: paths, id: id, track: .system) : nil
+        self.init(micWriter: mic, micFeed: micFeed, systemWriter: system)
+    }
+
+    init(micWriter: WavChunkWriter, micFeed: CaptureFeed, systemWriter: WavChunkWriter? = nil,
+         detectSpeech: Bool = false) {
+        mic = Track(writer: micWriter, speechGate: detectSpeech ? PCM16SpeechGate() : nil)
         mic.select(micFeed)
-        if systemEnabled {
-            system = Track(writer: try WavChunkWriter(paths: paths, id: id, track: .system))
-        }
+        if let systemWriter { system = Track(writer: systemWriter) }
         timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now(), repeating: .milliseconds(100), leeway: .milliseconds(20))
         timer.setEventHandler { [weak self] in self?.tick() }
@@ -105,9 +112,10 @@ final class AudioArchiveDrain: @unchecked Sendable {
         }
     }
 
-    func stop() throws {
+    @discardableResult
+    func stop() throws -> Bool {
         timer.cancel()
-        try queue.sync {
+        return try queue.sync {
             var firstError = failure
             do {
                 try mic.drain(samples: &samples, pcm: &pcm, now: .now, untilEmpty: true)
@@ -118,6 +126,7 @@ final class AudioArchiveDrain: @unchecked Sendable {
             do { try mic.writer.close() } catch { firstError = firstError ?? error }
             do { try system?.writer.close() } catch { firstError = firstError ?? error }
             if let firstError { throw firstError }
+            return mic.speechGate?.hasSpeech ?? false
         }
     }
 

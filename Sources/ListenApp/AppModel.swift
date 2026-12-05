@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import ListenCore
 import ListenLocalANE
@@ -19,6 +20,7 @@ final class MeetingDocument {
     var manifest: MeetingManifest
     var notes: String
     var turns: [TranscriptTurn]
+    var screenshotURLs: [URL]
     var chat: [ChatMessage] = []
     var chatQuestion = ""
     var asking = false
@@ -29,10 +31,11 @@ final class MeetingDocument {
     var attendeeNames: [String] = []
     var clusterEmbeddings: [String: DiarizationResult.Embedding] = [:]
 
-    init(manifest: MeetingManifest, notes: String = "", turns: [TranscriptTurn] = []) {
+    init(manifest: MeetingManifest, notes: String = "", turns: [TranscriptTurn] = [], screenshotURLs: [URL] = []) {
         self.manifest = manifest
         self.notes = notes
         self.turns = turns
+        self.screenshotURLs = screenshotURLs
     }
 
     var transcript: String {
@@ -53,10 +56,31 @@ final class AppModel {
     private(set) var captureState: CaptureStateMachine.State = .idle
     var selectedID: MeetingID?
     var captureMode = CaptureMode.onlineSolo
-    var privacyMode: Bool
+    var privacyMode: Bool {
+        didSet {
+            if privacyMode, !oldValue, let dictation {
+                Task { await dictation.privacyModeEnabled() }
+            }
+        }
+    }
     var error: String?
     private(set) var exportError: String?
     private(set) var changingRecording = false
+
+    private(set) var manualShareOverride = false
+    private(set) var screenshotAccess = false
+    private(set) var screenshotError: String?
+    private(set) var dictationState: DictationController.State = .idle
+    private(set) var hotkeyError: String?
+    private(set) var dictationAccessibility = false
+
+    @ObservationIgnored private var screenshotMonitor: ScreenShareMonitor?
+    private let hotkey = GlobalHotkeyManager()
+    @ObservationIgnored private var dictationAudio: AudioEngineDictationCapturer?
+    @ObservationIgnored private var dictation: DictationController?
+    @ObservationIgnored private var dictationUpdates: Task<Void, Never>?
+    @ObservationIgnored private var dictationCommand: Task<Void, Never>?
+    @ObservationIgnored private var dictationParakeet: Task<FluidAudioParakeetProvider, any Error>?
 
     private(set) var people: [SpeakerProfile] = []
     private(set) var voiceSamples: [String: [VoiceEmbeddingSample]] = [:]
@@ -88,6 +112,104 @@ final class AppModel {
     var currentDocument: MeetingDocument? { selectedID.flatMap { documents[$0] } }
     var isRecording: Bool { activeID != nil }
     var nextEvent: CalendarEvent? { calendar.events.first { !$0.isAllDay && $0.startsAt >= Date() } }
+
+    var dictationStatus: String? {
+        switch dictationState {
+        case .idle: return nil
+        case .listening: return "Listening for dictation"
+        case .transcribing: return "Transcribing dictation…"
+        case .error(let message): return message
+        }
+    }
+
+    func showsScreenshotControls(for document: MeetingDocument) -> Bool {
+        activeID == document.manifest.meetingID && captureState != .finalizing
+    }
+
+    func setManualShareOverride(_ enabled: Bool) {
+        guard let screenshotMonitor else { return }
+        manualShareOverride = enabled
+        Task { await screenshotMonitor.setManualShareOverride(enabled) }
+    }
+
+    func requestScreenshotAccess() {
+        screenshotAccess = CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess()
+        if screenshotAccess { screenshotError = nil }
+    }
+
+    func refreshDictationAccessibility() {
+        dictationAccessibility = PasteboardTextInserter.hasAccessibilityAccess
+    }
+
+    func configureDictationHotkey() {
+        hotkeyError = nil
+        guard settings.dictationHotkeyEnabled, dictation != nil else {
+            hotkey.unregister()
+            return
+        }
+        do {
+            try hotkey.register(settings.dictationShortcut) { [weak self] down in
+                self?.sendDictation(down ? .hotkeyPressed : .hotkeyReleased)
+            }
+        } catch {
+            hotkeyError = "This shortcut is unavailable. Choose another shortcut."
+        }
+    }
+
+    func sendDictation(_ action: DictationController.Action) {
+        guard let dictation else { return }
+        let previous = dictationCommand
+        let mode = settings.dictationMode
+        let privacy = privacyMode
+        dictationCommand = Task {
+            await previous?.value
+            await dictation.handle(action, mode: mode, privacyMode: privacy)
+        }
+    }
+
+    private func configureDictationStorage(_ paths: StoragePaths) async {
+        if let dictationAudio {
+            await dictationAudio.configureStorage(paths)
+            return
+        }
+        let audio = AudioEngineDictationCapturer(paths: paths)
+        let controller = DictationController(audio: audio, textInserter: PasteboardTextInserter(),
+                                             isPrivacyEnabled: { [weak self] in
+            await self?.privacyMode ?? true
+        }) { [weak self] privacy in
+            guard let self else { throw CancellationError() }
+            return try await self.dictationDispatcher(privateSession: privacy)
+        }
+        dictationAudio = audio
+        dictation = controller
+        dictationUpdates = Task { [weak self, states = controller.states] in
+            for await state in states {
+                guard let self else { return }
+                dictationState = state
+                refreshDictationAccessibility()
+            }
+        }
+        refreshDictationAccessibility()
+        configureDictationHotkey()
+    }
+
+    private func dictationDispatcher(privateSession: Bool) async throws -> STTDispatcher {
+        if privateSession || privacyMode || settings.speechEngine == .parakeet {
+            if dictationParakeet == nil {
+                dictationParakeet = Task { try await FluidAudioParakeetProvider(diarizeChunks: false) }
+            }
+            do {
+                guard let provider = try await dictationParakeet?.value else { throw CancellationError() }
+                return STTDispatcher(provider: provider)
+            } catch {
+                dictationParakeet = nil
+                throw error
+            }
+        }
+        guard let key = try settings.secret("assemblyai") ?? ProcessInfo.processInfo.environment["ASSEMBLYAI_API_KEY"],
+              !key.isEmpty else { throw DictationController.ConfigurationError.missingSpeechCredential }
+        return STTDispatcher(provider: AssemblyAIProvider(apiKey: key))
+    }
 
     func startup() async {
         guard !started else { return }
@@ -159,6 +281,7 @@ final class AppModel {
         self.store = store
         if let engine { await engine.configureStorage(paths) }
         else { engine = AudioCaptureEngine(paths: paths) }
+        await configureDictationStorage(paths)
         voiceprints = nil
         sweeper = nil
         speakerResolver = nil
@@ -202,7 +325,8 @@ final class AppModel {
         do {
             guard let details = try await store.details(for: id, privacyMode: manifest.privacyMode) else { return }
             guard self.store === store else { return }
-            documents[id] = MeetingDocument(manifest: details.manifest, notes: details.notes, turns: details.turns)
+            documents[id] = MeetingDocument(manifest: details.manifest, notes: details.notes, turns: details.turns,
+                                            screenshotURLs: details.screenshotURLs)
         } catch {
             self.error = "The meeting could not be opened."
         }
@@ -248,6 +372,7 @@ final class AppModel {
             prompt = nil
             privacyMode = privacy
             captureState = await engine.machine.state
+            await startScreenshots(for: document, store: store)
             await refreshMeetings()
             transcriber = Task {
                 let provider: any STTProvider
@@ -266,6 +391,46 @@ final class AppModel {
         }
     }
 
+    private func startScreenshots(for document: MeetingDocument, store: MeetingStore) async {
+        let id = document.manifest.meetingID
+        manualShareOverride = false
+        screenshotAccess = CGPreflightScreenCaptureAccess()
+        screenshotError = nil
+        let monitor = ScreenShareMonitor(meetingID: id, store: store, interval: settings.screenshotInterval,
+                                         threshold: settings.screenshotThreshold)
+        screenshotMonitor = monitor
+        await monitor.start { [weak self, weak document] in
+            guard let self, let document else { return }
+            await self.refreshScreenshots(for: document, store: store)
+        } onError: { [weak self] error in
+            await self?.reportScreenshotError(error, meetingID: id)
+        }
+    }
+
+    private func refreshScreenshots(for document: MeetingDocument, store: MeetingStore) async {
+        let manifest = document.manifest
+        guard let details = try? await store.details(for: manifest.meetingID, privacyMode: manifest.privacyMode)
+        else { return }
+        document.screenshotURLs = details.screenshotURLs
+        if activeID == manifest.meetingID {
+            screenshotAccess = true
+            screenshotError = nil
+        }
+    }
+
+    private func reportScreenshotError(_ error: any Error, meetingID: MeetingID) {
+        guard activeID == meetingID, captureState != .finalizing else { return }
+        screenshotAccess = CGPreflightScreenCaptureAccess()
+        if screenshotAccess {
+            // A share window can disappear between detection and capture.
+            if (error as? ScreenCaptureKitFrameCapturer.CaptureError) != .unavailable {
+                screenshotError = "Listen could not save the screenshot."
+            }
+        } else {
+            screenshotError = nil
+        }
+    }
+
     func stop() async {
         guard !changingRecording, let id = activeID, let document = documents[id], let engine, let store else { return }
         changingRecording = true
@@ -279,6 +444,11 @@ final class AppModel {
             scheduleTriggers()
         }
         pipeline?.cancel()
+        let monitor = screenshotMonitor
+        screenshotMonitor = nil
+        manualShareOverride = false
+        screenshotError = nil
+        async let stoppedScreenshots: Void = monitor?.stop() ?? ()
         let stoppedAt = Date()
         let captureMode = document.manifest.captureMode
         let zoom = self.zoom
@@ -296,6 +466,7 @@ final class AppModel {
                 self.error = "Listen could not register the raw audio archive."
             }
         }
+        await stoppedScreenshots
         await pipeline?.value
         do {
             if let transcriber {
@@ -466,6 +637,8 @@ final class AppModel {
                     self.error = "The speaker label was saved. Its voice sample could not be enrolled."
                 }
             }
+        } catch VoiceprintStoreError.duplicateProfile {
+            self.error = "This name is already in People. Select the existing profile."
         } catch {
             if let updated = try? await store.details(for: manifest.meetingID, privacyMode: manifest.privacyMode) {
                 document.manifest = updated.manifest

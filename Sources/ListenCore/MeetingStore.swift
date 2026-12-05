@@ -68,6 +68,7 @@ public struct MeetingDetails: Sendable {
     public let manifest: MeetingManifest
     public let notes: String
     public let turns: [TranscriptTurn]
+    public let screenshotURLs: [URL]
 }
 
 public actor MeetingStore {
@@ -160,11 +161,12 @@ public actor MeetingStore {
 
     @discardableResult
     public func appendScreenshot(to id: MeetingID, screenShareActive: Bool, at date: Date = Date(),
-                                 threshold: Int = 4,
+                                 threshold: Int = ScreenShareMonitor.defaultThreshold,
+                                 interval: TimeInterval = ScreenShareMonitor.defaultInterval,
                                  capture: @Sendable () throws -> ScreenshotFrame) throws -> Bool {
         var meeting = try recording(id)
         guard screenShareActive else { return false }
-        if let lastSample = meeting.lastScreenshotSampleAt, date.timeIntervalSince(lastSample) < 5 {
+        if let lastSample = meeting.lastScreenshotSampleAt, date.timeIntervalSince(lastSample) < interval {
             return false
         }
         meeting.lastScreenshotSampleAt = date
@@ -183,7 +185,7 @@ public actor MeetingStore {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
         let number = meeting.journal.screenshots.count + 1
-        let name = String(format: "shot_%04d.png", number)
+        let name = Self.screenshotName(number)
         let url = folder.appendingPathComponent(name)
         try DurableFile.replace(url, with: frame.png)
         let hex = String(frame.differenceHash, radix: 16)
@@ -241,32 +243,32 @@ public actor MeetingStore {
         }.sorted { $0.startedAt > $1.startedAt }
     }
 
-    public func purgeAudio(olderThan cutoff: Date) throws {
-        for manifest in try listMeetings() {
-            guard let endedAt = manifest.endedAt, endedAt <= cutoff,
-                  manifest.status == .final || manifest.status == .failed else { continue }
-            let id = manifest.meetingID
-            let meeting = try paths.validatedDirectory(paths.meetingDirectory(id: id, privacyMode: manifest.privacyMode))
-            guard let lock = try MeetingLock.acquire(in: meeting) else { continue }
-            try withExtendedLifetime(lock) {
-                let archive = try paths.validatedDirectory(paths.audioDirectory(id: id))
-                if FileManager.default.fileExists(atPath: archive.path) {
-                    try FileManager.default.removeItem(at: archive)
-                }
-            }
-        }
-    }
-
     public func details(for id: MeetingID, privacyMode: Bool) throws -> MeetingDetails? {
         if let meeting = active[id], meeting.manifest.privacyMode == privacyMode {
             return try MeetingDetails(manifest: meeting.manifest, notes: savedNotes(meeting),
-                                      turns: meeting.journal.turns)
+                                      turns: meeting.journal.turns, screenshotURLs: screenshotURLs(in: meeting))
         }
         guard let meeting = try completedMeeting(id, privacyMode: privacyMode) else { return nil }
         return try withExtendedLifetime(meeting.lock) {
             try MeetingDetails(manifest: meeting.manifest, notes: savedNotes(meeting),
-                               turns: meeting.journal.turns)
+                               turns: meeting.journal.turns, screenshotURLs: screenshotURLs(in: meeting))
         }
+    }
+
+    private func screenshotURLs(in meeting: Meeting) -> [URL] {
+        guard !meeting.journal.screenshots.isEmpty,
+              let folder = try? paths.validatedDirectory(meeting.directory.appendingPathComponent("screenshots"))
+        else { return [] }
+        return meeting.journal.screenshots.enumerated().compactMap { index, screenshot in
+            let name = Self.screenshotName(index + 1)
+            guard screenshot.path == "screenshots/\(name)" else { return nil }
+            let url = folder.appendingPathComponent(name)
+            return (try? DurableFile.existsWithoutFollowingSymlink(url)) == true ? url : nil
+        }
+    }
+
+    private static func screenshotName(_ number: Int) -> String {
+        String(format: "shot_%04d.png", number)
     }
 
     @discardableResult
@@ -364,7 +366,8 @@ public actor MeetingStore {
             }
             let notes = try savedNotes(meeting)
             if isActive && publishWhileRecording { try writeMarkdown(meeting, notes: notes) }
-            return MeetingDetails(manifest: meeting.manifest, notes: notes, turns: meeting.journal.turns)
+            return MeetingDetails(manifest: meeting.manifest, notes: notes, turns: meeting.journal.turns,
+                                  screenshotURLs: screenshotURLs(in: meeting))
         }
     }
 
@@ -517,6 +520,10 @@ public actor MeetingStore {
             try? FileManager.default.removeItem(at: draft)
         }
         return meeting.manifest
+    }
+
+    func isRecording(_ id: MeetingID) -> Bool {
+        active[id]?.manifest.status == .recording
     }
 
     private func recording(_ id: MeetingID) throws -> Meeting {

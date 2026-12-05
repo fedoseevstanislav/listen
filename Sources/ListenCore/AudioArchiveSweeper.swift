@@ -100,6 +100,8 @@ public struct AudioArchiveSweeper: Sendable {
             throw error
         }
         defer { closedir(directory) }
+        // APFS directory cursors can skip entries when names are removed during enumeration.
+        var names: [[CChar]] = []
         while true {
             errno = 0
             guard let entry = readdir(directory) else {
@@ -107,19 +109,25 @@ public struct AudioArchiveSweeper: Sendable {
                 break
             }
             let length = Int(entry.pointee.d_namlen)
-            try withUnsafePointer(to: &entry.pointee.d_name) { tuple in
-                try tuple.withMemoryRebound(to: CChar.self, capacity: length + 1) { child in
+            withUnsafePointer(to: &entry.pointee.d_name) { tuple in
+                tuple.withMemoryRebound(to: CChar.self, capacity: length + 1) { child in
                     if child[0] == 46 && (length == 1 || (length == 2 && child[1] == 46)) { return }
-                    var info = stat()
-                    guard fstatat(descriptor, child, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
-                        if errno == ENOENT { return }
-                        throw DurableFile.error()
-                    }
-                    if info.st_mode & S_IFMT == S_IFDIR {
-                        try removeDirectory(child, in: descriptor)
-                    } else if unlinkat(descriptor, child, 0) != 0 && errno != ENOENT {
-                        throw DurableFile.error()
-                    }
+                    names.append(Array(UnsafeBufferPointer(start: child, count: length + 1)))
+                }
+            }
+        }
+        for name in names {
+            try name.withUnsafeBufferPointer { name in
+                let child = name.baseAddress!
+                var info = stat()
+                guard fstatat(descriptor, child, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
+                    if errno == ENOENT { return }
+                    throw DurableFile.error()
+                }
+                if info.st_mode & S_IFMT == S_IFDIR {
+                    try removeDirectory(child, in: descriptor)
+                } else if unlinkat(descriptor, child, 0) != 0 && errno != ENOENT {
+                    throw DurableFile.error()
                 }
             }
         }
