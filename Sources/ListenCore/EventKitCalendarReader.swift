@@ -19,7 +19,8 @@ public final class EventKitCalendarReader {
                   let identifier = event.calendarItemExternalIdentifier ?? event.eventIdentifier else { return nil }
             let id = CalendarEvent.occurrenceID(uid: identifier, start: event.occurrenceDate ?? start)
             return CalendarEvent(id: id, title: event.title ?? "Calendar event", startsAt: start,
-                                 endsAt: end, isAllDay: event.isAllDay, meetingURL: event.url)
+                                 endsAt: end, isAllDay: event.isAllDay, meetingURL: event.url,
+                                 attendeeNames: event.attendees?.compactMap(\.name) ?? [])
         }
     }
 }

@@ -18,15 +18,17 @@ public struct CalendarEvent: Equatable, Identifiable, Sendable {
     public let endsAt: Date
     public let isAllDay: Bool
     public let meetingURL: URL?
+    public let attendeeNames: [String]
 
     public init(id: String, title: String, startsAt: Date, endsAt: Date, isAllDay: Bool = false,
-                meetingURL: URL? = nil) {
+                meetingURL: URL? = nil, attendeeNames: [String] = []) {
         self.id = id
         self.title = title
         self.startsAt = startsAt
         self.endsAt = endsAt
         self.isAllDay = isAllDay
         self.meetingURL = meetingURL
+        self.attendeeNames = attendeeNames
     }
 
     public static func occurrenceID(uid: String, start: Date) -> String {
@@ -36,10 +38,15 @@ public struct CalendarEvent: Equatable, Identifiable, Sendable {
     public static func merge(_ events: [CalendarEvent]) -> [CalendarEvent] {
         var byID: [String: CalendarEvent] = [:]
         for event in events {
-            if let existing = byID[event.id], existing.meetingURL != nil || event.meetingURL == nil {
+            guard let existing = byID[event.id] else {
+                byID[event.id] = event
                 continue
             }
-            byID[event.id] = event
+            let preferred = existing.meetingURL != nil || event.meetingURL == nil ? existing : event
+            byID[event.id] = CalendarEvent(id: preferred.id, title: preferred.title, startsAt: preferred.startsAt,
+                                         endsAt: preferred.endsAt, isAllDay: preferred.isAllDay,
+                                         meetingURL: preferred.meetingURL,
+                                         attendeeNames: Array(Set(existing.attendeeNames + event.attendeeNames)).sorted())
         }
         return byID.values.sorted {
             $0.startsAt == $1.startsAt ? $0.id < $1.id : $0.startsAt < $1.startsAt
@@ -347,7 +354,9 @@ public actor GoogleCalendarClient {
         let start: DateValue?
         let end: DateValue?
         let originalStartTime: DateValue?
+        struct Attendee: Decodable { let displayName: String? }
         let hangoutLink: URL?
+        let attendees: [Attendee]?
 
         func event(timeZone: String?) -> CalendarEvent? {
             guard status != "cancelled", let start, let startsAt = start.value(defaultZone: timeZone),
@@ -355,7 +364,8 @@ public actor GoogleCalendarClient {
             let occurrence = originalStartTime?.value(defaultZone: timeZone) ?? startsAt
             return CalendarEvent(id: CalendarEvent.occurrenceID(uid: iCalUID ?? id, start: occurrence),
                                  title: summary ?? "Calendar event", startsAt: startsAt, endsAt: endsAt,
-                                 isAllDay: start.date != nil, meetingURL: hangoutLink)
+                                 isAllDay: start.date != nil, meetingURL: hangoutLink,
+                                 attendeeNames: attendees?.compactMap(\.displayName) ?? [])
         }
     }
 }

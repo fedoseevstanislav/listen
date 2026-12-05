@@ -71,7 +71,8 @@ public struct MeetingManifest: Codable, Sendable {
     public let captureMode: CaptureMode
     public let sttEngine: String
     public internal(set) var speechModelUsed: String?
-    public let participants: [String]
+    public internal(set) var participants: [String]
+    var speakerRevisionThrough: Int?
     public internal(set) var revision: Int
     public internal(set) var heartbeatAt: Date
 
@@ -102,6 +103,7 @@ public struct MeetingManifest: Codable, Sendable {
         case sttEngine = "stt_engine"
         case speechModelUsed = "speech_model_used"
         case participants, revision
+        case speakerRevisionThrough = "speaker_revision_through"
         case heartbeatAt = "heartbeat_at"
     }
 
@@ -118,6 +120,7 @@ public struct MeetingManifest: Codable, Sendable {
         try container.encode(sttEngine, forKey: .sttEngine)
         try container.encodeIfPresent(speechModelUsed, forKey: .speechModelUsed)
         try container.encode(participants, forKey: .participants)
+        try container.encodeIfPresent(speakerRevisionThrough, forKey: .speakerRevisionThrough)
         try container.encode(revision, forKey: .revision)
         try container.encode(heartbeatAt, forKey: .heartbeatAt)
     }
@@ -131,11 +134,12 @@ public struct TranscriptTurn: Codable, Equatable, Sendable {
     public let track: AudioTrack
     public let speaker: String
     public let speakerSource: SpeakerSource
+    public let speakerCluster: String?
     public let text: String
 
     public init(turnID: String = UUID().uuidString.lowercased(), isFinal: Bool = true,
                 startSec: Double, endSec: Double, track: AudioTrack, speaker: String,
-                speakerSource: SpeakerSource, text: String) {
+                speakerSource: SpeakerSource, text: String, speakerCluster: String? = nil) {
         self.turnID = turnID
         self.isFinal = isFinal
         self.startSec = startSec
@@ -143,7 +147,15 @@ public struct TranscriptTurn: Codable, Equatable, Sendable {
         self.track = track
         self.speaker = speaker
         self.speakerSource = speakerSource
+        self.speakerCluster = speakerCluster
         self.text = text
+    }
+
+    public var speakerGroup: String { speakerCluster ?? "\(track.rawValue):\(speaker)" }
+
+    func assigningSpeaker(_ name: String, source: SpeakerSource, cluster: String) -> Self {
+        Self(turnID: turnID, isFinal: isFinal, startSec: startSec, endSec: endSec, track: track,
+             speaker: name, speakerSource: source, text: text, speakerCluster: cluster)
     }
 
     enum CodingKeys: String, CodingKey {
@@ -153,6 +165,7 @@ public struct TranscriptTurn: Codable, Equatable, Sendable {
         case endSec = "end_sec"
         case track, speaker
         case speakerSource = "speaker_source"
+        case speakerCluster = "speaker_cluster"
         case text
     }
 }

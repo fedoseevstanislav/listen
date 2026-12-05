@@ -36,7 +36,8 @@ Standard Mode meetings write to `<export_root>/meetings/<meeting_id>/` (UUID v4 
      - `turn`: `{"turn_id": string, "is_final": bool, "start_sec": float, "end_sec": float, "track": "mic"|"system"|"mixed", "speaker": string, "speaker_source": "track_default"|"diarizer"|"voiceprint"|"zoom_ax"|"manual", "text": string}`
      - `screenshot`: `{"path": "screenshots/shot_0001.png", "captured_at": "RFC3339", "dhash": "16-hex", "app_bundle": string}`
      - `end`: `{"ended_at": "RFC3339", "total_turns": int, "status": "final"|"failed"}`
-3. **`meeting.md`** — written atomically on meeting finalization (and re-written atomically on post-call speaker re-labeling or AI note regeneration):
+   - A `turn` may include a meeting-local `speaker_cluster`, which identifies the same cluster across label edits. Post-call edits append replacement turns for existing `turn_id` values after `end`. The optional manifest field `speaker_revision_through` records the last amendment published to Markdown.
+3. **`meeting.md`** — written atomically on meeting finalization, speaker re-labeling, and AI note regeneration. Live snapshots include finalized turns.
    - YAML frontmatter: `source: listen`, `document_id: '<uuid>'`, `meeting_date: 'YYYY-MM-DD'`, `started_at: '<RFC3339>'`, `stt_engine: '<id>'`, `participants: [...]`, `privacy_mode: <bool>` (`false` in `<export_root>`, `true` in `private-meetings/`).
    - Body sections in fixed order: `## Notes` (optional user/enhanced notes), `## Screenshots` (optional relative Markdown image links), `## Transcript` followed by one turn per line formatted strictly as `<Speaker Label>: <utterance text>` (no inline timestamps breaking speaker-turn parsers).
 4. **`screenshots/`** — PNG images (`shot_0001.png`, ...) saved **only** while an active screen share is detected and 64-bit perceptual dHash Hamming distance vs previous saved frame exceeds `dhash_threshold` (default `4`, sampled at `screenshot_interval_sec`, default `5`).

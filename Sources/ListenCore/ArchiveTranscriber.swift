@@ -29,7 +29,9 @@ public actor ArchiveTranscriber {
                         let shifted = TranscriptTurn(
                             turnID: turn.turnID, isFinal: turn.isFinal, startSec: turn.startSec + chunk.start,
                             endSec: turn.endSec + chunk.start, track: turn.track,
-                            speaker: turn.speaker, speakerSource: turn.speakerSource, text: turn.text
+                            speaker: turn.speaker, speakerSource: turn.speakerSource, text: turn.text,
+                            speakerCluster: meeting.captureMode.needsDiarization(on: track)
+                                ? "\(track.rawValue):live:\(chunk.start):\(turn.speaker)" : "mic:me"
                         )
                         try await store.appendTurn(shifted, to: meeting.meetingID)
                         turns.append(shifted)

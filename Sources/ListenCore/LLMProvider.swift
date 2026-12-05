@@ -67,6 +67,8 @@ public enum LLMError: Error, Equatable, Sendable {
     case localChatUnavailable
     case executableNotFound
     case processFailed(Int32)
+    case processTimedOut
+    case processOutputLimit
     case emptyResponse
     case insecureEndpoint
     case httpStatus(Int)

@@ -79,6 +79,15 @@ struct LLMProviderTests {
         try #require(calls.count == 2)
         #expect(calls.allSatisfy { $0.arguments.last == "-" && $0.arguments.contains("read-only")
             && $0.arguments.contains("--json") && $0.arguments.contains("--ephemeral") })
+        for call in calls {
+            let options = Array(zip(call.arguments, call.arguments.dropFirst()))
+            for feature in ["shell_tool", "unified_exec", "apps", "sleep_tool"] {
+                #expect(options.contains { $0.0 == "--disable" && $0.1 == feature })
+            }
+            for config in ["agents.enabled=false", "mcp_servers={}"] {
+                #expect(options.contains { $0.0 == "-c" && $0.1 == config })
+            }
+        }
         #expect(calls.allSatisfy { !$0.arguments.contains(where: { $0.contains("Ada") }) })
         #expect(calls[0].prompt.contains("bullet structure"))
         #expect(calls[0].prompt.contains("<title>\nPlanning\n</title>"))
@@ -86,6 +95,26 @@ struct LLMProviderTests {
         #expect(calls[0].prompt.contains("<transcript>\nAda: I own the draft.\n</transcript>"))
         #expect(calls[1].prompt.contains("user: What was discussed?\nassistant: A draft."))
         #expect(calls[1].prompt.contains("<question>\nWho owns it?\n</question>"))
+    }
+
+    @Test
+    func foundationRunnerTimesOutAndBoundsStdout() async throws {
+        let start = ContinuousClock.now
+        let runner = FoundationProcessRunner(timeout: 0.15)
+        await #expect(throws: LLMError.processTimedOut) {
+            try await runner.run(executable: URL(fileURLWithPath: "/bin/sleep"), arguments: ["8"], stdin: Data())
+        }
+        #expect(start.duration(to: .now) < .seconds(3))
+
+        let normalRunner = FoundationProcessRunner(timeout: 5)
+        let input = Data(repeating: 65, count: 2_097_152)
+        let result = try await normalRunner.run(executable: URL(fileURLWithPath: "/bin/cat"), arguments: [], stdin: input)
+        #expect(result.status == 0)
+        #expect(result.stdout == input)
+
+        await #expect(throws: LLMError.processOutputLimit) {
+            try await normalRunner.run(executable: URL(fileURLWithPath: "/usr/bin/yes"), arguments: [], stdin: Data())
+        }
     }
 
     @Test

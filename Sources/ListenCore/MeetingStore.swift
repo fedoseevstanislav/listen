@@ -37,7 +37,11 @@ private final class MeetingLock: Sendable {
     private let descriptor: Int32
 
     private init(descriptor: Int32) { self.descriptor = descriptor }
-    deinit { close(descriptor) }
+    deinit {
+        // Explicitly unlock before closing so transient posix_spawn children (between fdcopy and fdexec) cannot delay lock release.
+        _ = flock(descriptor, LOCK_UN)
+        close(descriptor)
+    }
 
     static func acquire(in directory: URL) throws -> MeetingLock? {
         let url = directory.appendingPathComponent(".active.lock")
@@ -73,6 +77,7 @@ public actor MeetingStore {
         var turnIndices: [String: Int] = [:]
         var screenshots: [LiveEvent.Screenshot] = []
         var end: LiveEvent.End?
+        var endSequence: Int?
         var revision = 1
 
         mutating func apply(_ event: LiveEvent) {
@@ -89,7 +94,9 @@ public actor MeetingStore {
                 }
                 revision += 1
             case .screenshot(let shot): screenshots.append(shot)
-            case .end(let event): end = event
+            case .end(let event):
+                end = event
+                endSequence = seq
             }
         }
     }
@@ -139,7 +146,13 @@ public actor MeetingStore {
     public func appendTurn(_ turn: TranscriptTurn, to id: MeetingID, at date: Date = Date()) throws {
         var meeting = try recording(id)
         let previousRevision = meeting.journal.revision
-        try append(.turn(turn), at: date, to: &meeting)
+        let assignment = meeting.journal.turns.last {
+            $0.speakerSource == .manual && $0.speakerGroup == turn.speakerGroup
+        }
+        let effective = assignment.map {
+            turn.assigningSpeaker($0.speaker, source: .manual, cluster: turn.speakerGroup)
+        } ?? turn
+        try append(.turn(effective), at: date, to: &meeting)
         meeting.manifest.revision += meeting.journal.revision - previousRevision
         active[id] = meeting
         try writeManifest(meeting)
@@ -283,6 +296,96 @@ public actor MeetingStore {
         }
     }
 
+    public func relabelSpeaker(in id: MeetingID, privacyMode: Bool, clusterLabel: String, name: String)
+        throws -> MeetingDetails {
+        try updateSpeakers(in: id, privacyMode: privacyMode, publishWhileRecording: true) { turns in
+            turns.filter { $0.speakerGroup == clusterLabel }.map {
+                $0.assigningSpeaker(name, source: .manual, cluster: clusterLabel)
+            }
+        }
+    }
+
+    public func applyResolvedSpeakers(_ turns: [TranscriptTurn], to id: MeetingID, privacyMode: Bool)
+        throws -> MeetingDetails {
+        let byID = Dictionary(turns.map { ($0.turnID, $0) }, uniquingKeysWith: { first, _ in first })
+        return try updateSpeakers(in: id, privacyMode: privacyMode) { current in
+            var manualNames: [String: Set<String>] = [:]
+            for turn in current where turn.speakerSource == .manual {
+                if let cluster = byID[turn.turnID]?.speakerCluster {
+                    manualNames[cluster, default: []].insert(turn.speaker)
+                }
+            }
+            return current.compactMap { turn in
+                guard let resolved = byID[turn.turnID], let cluster = resolved.speakerCluster else { return nil }
+                if turn.speakerSource == .manual {
+                    return turn.assigningSpeaker(turn.speaker, source: .manual, cluster: cluster)
+                }
+                if let names = manualNames[cluster], names.count == 1, let name = names.first {
+                    return turn.assigningSpeaker(name, source: .manual, cluster: cluster)
+                }
+                return turn.assigningSpeaker(resolved.speaker, source: resolved.speakerSource, cluster: cluster)
+            }
+        }
+    }
+
+    private func updateSpeakers(in id: MeetingID, privacyMode: Bool, publishWhileRecording: Bool = false,
+                                updates: ([TranscriptTurn]) -> [TranscriptTurn]) throws -> MeetingDetails {
+        let isActive = active[id]?.manifest.privacyMode == privacyMode
+        guard var meeting = try (isActive ? active[id] : completedMeeting(id, privacyMode: privacyMode)) else {
+            throw MeetingStoreError.notRecording
+        }
+        _ = try paths.validatedDirectory(meeting.directory)
+        let lock = meeting.lock
+        return try withExtendedLifetime(lock) {
+            let changed = updates(meeting.journal.turns).filter { turn in
+                guard let index = meeting.journal.turnIndices[turn.turnID] else { return false }
+                return meeting.journal.turns[index] != turn
+            }
+            if !changed.isEmpty {
+                if isActive {
+                    for turn in changed { try append(.turn(turn), at: Date(), to: &meeting) }
+                    meeting.manifest.revision += changed.count
+                    updateParticipants(&meeting)
+                    active[id] = meeting
+                    try writeManifest(meeting)
+                } else {
+                    // Publish the complete amendment batch at once, keeping the existing journal prefix intact.
+                    var data = try DurableFile.readIfPresent(meeting.journalURL) ?? Data()
+                    let date = Date()
+                    for turn in changed {
+                        let event = LiveEvent(seq: meeting.journal.seq + 1, ts: date, payload: .turn(turn))
+                        data.append(try Self.encoder().encode(event))
+                        data.append(10)
+                        meeting.journal.apply(event)
+                    }
+                    try DurableFile.replace(meeting.journalURL, with: data)
+                    try publishSpeakerAmendments(&meeting)
+                }
+            }
+            let notes = try savedNotes(meeting)
+            if isActive && publishWhileRecording { try writeMarkdown(meeting, notes: notes) }
+            return MeetingDetails(manifest: meeting.manifest, notes: notes, turns: meeting.journal.turns)
+        }
+    }
+
+    private func publishSpeakerAmendments(_ meeting: inout Meeting) throws {
+        guard let end = meeting.journal.endSequence else { return }
+        let committed = meeting.manifest.speakerRevisionThrough ?? end
+        guard meeting.journal.seq > committed else { return }
+        let notes = try savedNotes(meeting)
+        updateParticipants(&meeting)
+        meeting.manifest.revision += meeting.journal.seq - committed
+        meeting.manifest.speakerRevisionThrough = meeting.journal.seq
+        try writeMarkdown(meeting, notes: notes)
+        try writeManifest(meeting)
+    }
+
+    private func updateParticipants(_ meeting: inout Meeting) {
+        var seen = Set<String>()
+        meeting.manifest.participants = meeting.journal.turns.filter(\.isFinal).map(\.speaker)
+            .filter { seen.insert($0).inserted }
+    }
+
     private func completedMeeting(_ id: MeetingID, privacyMode: Bool) throws -> Meeting? {
         let directory = try paths.validatedDirectory(paths.meetingDirectory(id: id, privacyMode: privacyMode))
         guard let lock = try MeetingLock.acquire(in: directory),
@@ -290,6 +393,7 @@ public actor MeetingStore {
               manifest.status == .final || manifest.status == .failed else { return nil }
         var meeting = Meeting(directory: directory, lock: lock, manifest: manifest)
         meeting.journal = try readJournal(meeting.journalURL)
+        try publishSpeakerAmendments(&meeting)
         return meeting
     }
 
@@ -367,7 +471,7 @@ public actor MeetingStore {
         try writeManifest(meeting)
         let status = meeting.journal.end?.status ?? (meeting.journal.turns.isEmpty ? .failed : .final)
         return try withExtendedLifetime(lock) {
-            try finish(meeting, notes: nil, status: status, at: date)
+            try finish(meeting, notes: savedNotes(meeting), status: status, at: date)
         }
     }
 
@@ -390,6 +494,9 @@ public actor MeetingStore {
         guard var stateMachine = CaptureStateMachine(recovering: meeting.manifest.status),
               stateMachine.handle(.finished(end.status), at: date) else {
             throw MeetingStoreError.invalidCompletionStatus
+        }
+        if meeting.journal.turns.contains(where: { $0.speakerCluster != nil }) {
+            updateParticipants(&meeting)
         }
         if let notes {
             let trimmed = notes.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -454,7 +561,11 @@ public actor MeetingStore {
         var consumed = 0
         for line in data.split(separator: 10, omittingEmptySubsequences: false).dropLast() {
             let event = try Self.decoder().decode(LiveEvent.self, from: Data(line))
-            guard event.seq == journal.seq + 1, journal.end == nil else { throw MeetingStoreError.invalidJournal }
+            guard event.seq == journal.seq + 1 else { throw MeetingStoreError.invalidJournal }
+            if journal.end != nil {
+                guard case .turn(let correction) = event.payload, correction.speakerCluster != nil,
+                      journal.turnIndices[correction.turnID] != nil else { throw MeetingStoreError.invalidJournal }
+            }
             switch event.payload {
             case .start where event.seq == 1: break
             case .start: throw MeetingStoreError.invalidJournal

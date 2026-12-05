@@ -203,8 +203,9 @@ struct WorkspaceView: View {
     }
 
     private func transcript(_ document: MeetingDocument) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Live Transcript").font(.headline)
+        @Bindable var document = document
+        return VStack(alignment: .leading, spacing: 12) {
+            Text(document.manifest.endedAt == nil ? "Live Transcript" : "Transcript").font(.headline)
             if document.turns.isEmpty {
                 Text("Transcript will appear here.").foregroundStyle(.secondary).font(.callout)
                 Spacer()
@@ -213,7 +214,7 @@ struct WorkspaceView: View {
                     LazyVStack(alignment: .leading, spacing: 14) {
                         ForEach(document.turns.sorted { $0.startSec < $1.startSec }, id: \.turnID) { turn in
                             VStack(alignment: .leading, spacing: 4) {
-                                Text(turn.speaker).font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                                speakerMenu(for: turn, in: document)
                                 Text(turn.text)
                             }
                         }
@@ -226,6 +227,41 @@ struct WorkspaceView: View {
         .padding(18)
         .frame(maxHeight: .infinity, alignment: .topLeading)
         .background(.quaternary.opacity(0.25))
+        .alert("New Person", isPresented: Binding(
+            get: { document.newPersonCluster != nil },
+            set: { if !$0 { document.newPersonCluster = nil } }
+        )) {
+            TextField("Name", text: $document.newPersonName)
+            Button("Cancel", role: .cancel) {}
+            Button("Assign") {
+                guard let cluster = document.newPersonCluster else { return }
+                let name = document.newPersonName
+                Task { await model.labelSpeaker(cluster, in: document, newName: name) }
+            }
+            .disabled(document.newPersonName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+    }
+
+    private func speakerMenu(for turn: TranscriptTurn, in document: MeetingDocument) -> some View {
+        Menu(turn.speaker) {
+            Button("This is Me") {
+                Task { await model.labelSpeaker(turn.speakerGroup, in: document) }
+            }
+            ForEach(model.people.filter { !$0.isSelf }) { person in
+                Button(person.displayName) {
+                    Task { await model.labelSpeaker(turn.speakerGroup, in: document, person: person) }
+                }
+            }
+            Button("New Person…") {
+                document.newPersonName = ""
+                document.newPersonCluster = turn.speakerGroup
+            }
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .font(.caption.weight(.semibold))
+        .disabled(!model.canLabelSpeakers || document.editingSpeaker
+                  || (document.manifest.endedAt == nil && model.changingRecording))
     }
 }
 

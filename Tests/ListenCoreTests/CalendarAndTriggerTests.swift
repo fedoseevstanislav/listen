@@ -165,4 +165,29 @@ struct CalendarAndTriggerTests {
           "start":{"dateTime":"\(start)"},"end":{"dateTime":"\(end)"}}
         """
     }
+
+    @Test
+    func overlappingOccurrencesPromptAfterDismissalAndApproval() {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let earlier = CalendarEvent(id: "first", title: "First", startsAt: now.addingTimeInterval(-30),
+                                    endsAt: now.addingTimeInterval(300))
+        let later = CalendarEvent(id: "second", title: "Second", startsAt: now.addingTimeInterval(30),
+                                  endsAt: now.addingTimeInterval(600))
+        let events = [later, earlier]
+        var coordinator = MeetingTriggerCoordinator()
+        var machine = CaptureStateMachine()
+        #expect(coordinator.update(events: events, callActive: true, machine: &machine, at: now)?.event == earlier)
+        coordinator.dismiss(machine: &machine)
+        #expect(coordinator.update(events: events, callActive: true, machine: &machine, at: now)?.event == later)
+        coordinator.approve(.tap, machine: &machine)
+        let stopped = machine.handle(.stop, at: now)
+        #expect(stopped)
+        let finished = machine.handle(.finished(.final), at: now)
+        #expect(finished)
+        let backToBack = CalendarEvent(id: "third", title: "Third", startsAt: now.addingTimeInterval(300),
+                                       endsAt: now.addingTimeInterval(900))
+        #expect(coordinator.update(events: events + [backToBack], callActive: true, machine: &machine,
+                                   at: now.addingTimeInterval(260))?.event == backToBack)
+    }
+
 }
