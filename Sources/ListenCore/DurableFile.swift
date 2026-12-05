@@ -37,8 +37,11 @@ enum DurableFile {
 
     static func replace(_ url: URL, with bytes: Data) throws {
         _ = try existsWithoutFollowingSymlink(url)
-        let temporary = url.deletingLastPathComponent()
-            .appendingPathComponent(".listen-\(UUID().uuidString).tmp")
+        let parent = url.deletingLastPathComponent()
+        let parentDescriptor = open(parent.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard parentDescriptor >= 0 else { throw error() }
+        defer { close(parentDescriptor) }
+        let temporary = parent.appendingPathComponent(".listen-\(UUID().uuidString).tmp")
         let descriptor = try openExclusive(temporary)
         defer {
             close(descriptor)
@@ -47,6 +50,7 @@ enum DurableFile {
         try bytes.withUnsafeBytes { try write($0, to: descriptor) }
         try sync(descriptor)
         guard rename(temporary.path, url.path) == 0 else { throw error() }
+        try sync(parentDescriptor)
     }
 
     static func existsWithoutFollowingSymlink(_ url: URL) throws -> Bool {

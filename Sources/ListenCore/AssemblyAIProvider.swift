@@ -48,6 +48,12 @@ public struct AssemblyAIProvider: STTProvider {
 
     public func transcribe(wavURL: URL, track: AudioTrack, captureMode: CaptureMode,
                            privacyMode: Bool) async throws -> [TranscriptTurn] {
+        try await transcription(wavURL: wavURL, track: track, captureMode: captureMode,
+                                privacyMode: privacyMode).turns
+    }
+
+    public func transcription(wavURL: URL, track: AudioTrack, captureMode: CaptureMode,
+                              privacyMode: Bool) async throws -> STTResult {
         try PrivacyGuard.assertCloudAllowed(privacyMode: privacyMode)
         guard captureMode.permits(track) else { throw STTError.unsupportedTrack }
         try Task.checkCancellation()
@@ -83,9 +89,10 @@ public struct AssemblyAIProvider: STTProvider {
                            speakerSource: diarize ? .diarizer : .trackDefault, text: utterance.text)
         }
         if diarize, let voiceprints {
-            return try await voiceprints.match(wavURL: wavURL, turns: turns)
+            let matched = try await voiceprints.match(wavURL: wavURL, turns: turns)
+            return STTResult(turns: matched, speechModelUsed: result.speech_model_used)
         }
-        return turns
+        return STTResult(turns: turns, speechModelUsed: result.speech_model_used)
     }
 
     private func request(_ endpoint: String, method: String) -> URLRequest {
@@ -123,5 +130,6 @@ public struct AssemblyAIProvider: STTProvider {
         let id: String
         let status: Status
         let utterances: [Utterance]?
+        let speech_model_used: String?
     }
 }

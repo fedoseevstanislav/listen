@@ -82,10 +82,13 @@ private func transcribe(_ options: Options) async throws {
         captureMode: captureMode, sttEngine: provider.id, privacyMode: privacy
     )
     do {
-        let turns = try await provider.transcribe(wavURL: wav, captureMode: captureMode, privacyMode: privacy)
-        for turn in turns { try await store.appendTurn(turn, to: meeting.meetingID) }
+        let result = try await STTDispatcher(provider: provider).transcribe(
+            wavURL: wav, captureMode: captureMode, privacyMode: privacy
+        )
+        try await store.recordSpeechModel(result.speechModelUsed, for: meeting.meetingID)
+        for turn in result.turns { try await store.appendTurn(turn, to: meeting.meetingID) }
         try await store.finalizeMeeting(meeting.meetingID)
-        print("\(meeting.meetingID) final (\(turns.count) turns)")
+        print("\(meeting.meetingID) final (\(result.turns.count) turns)")
     } catch {
         _ = try? await store.finalizeMeeting(meeting.meetingID, status: .failed)
         throw error

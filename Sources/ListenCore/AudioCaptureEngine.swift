@@ -14,8 +14,14 @@ public enum AudioCaptureError: Error, Equatable, Sendable {
     case noScreen
 }
 
+private final class MicrophoneConfiguration: Sendable {
+    let changed = Atomic<Bool>(false)
+}
+
 private final class MicrophoneSource {
     private let engine = AVAudioEngine()
+    private let configuration = MicrophoneConfiguration()
+    private var observer: (any NSObjectProtocol)?
     let feed: CaptureFeed
 
     init() throws {
@@ -33,11 +39,19 @@ private final class MicrophoneSource {
         }
     }
 
-    var isRunning: Bool { engine.isRunning }
+    var needsRestart: Bool { configuration.changed.load(ordering: .acquiring) || !engine.isRunning }
 
-    func start() throws { try engine.start() }
+    func start() throws {
+        try engine.start()
+        observer = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: engine, queue: nil
+        ) { [configuration] _ in
+            configuration.changed.store(true, ordering: .releasing)
+        }
+    }
 
     deinit {
+        if let observer { NotificationCenter.default.removeObserver(observer) }
         engine.stop()
         engine.inputNode.removeTap(onBus: 0)
     }
@@ -116,7 +130,7 @@ private final class ScreenAudioSource: @unchecked Sendable {
 
 public actor AudioCaptureEngine {
     public private(set) var machine = CaptureStateMachine()
-    private let paths: StoragePaths
+    private var paths: StoragePaths
     private var session: MeetingID?
     private var mic: MicrophoneSource?
     private var tap: ProcessTap?
@@ -128,6 +142,9 @@ public actor AudioCaptureEngine {
     private var expectsSystemAudio = false
     private var systemEnabled = false
     private var starting = false
+    private var micRecoveryDeadline: ContinuousClock.Instant?
+    private var micRetryAt: ContinuousClock.Instant?
+    private var triggers = MeetingTriggerCoordinator()
 
     public init(paths: StoragePaths) {
         self.paths = paths
@@ -135,12 +152,27 @@ public actor AudioCaptureEngine {
 
     deinit { polling?.cancel() }
 
+    public func configureStorage(_ paths: StoragePaths) {
+        guard session == nil, !starting else { return }
+        self.paths = paths
+    }
+
     public func setSystemAudioExpected(_ expected: Bool) {
         expectsSystemAudio = expected
     }
 
+    public func updateTriggers(events: [CalendarEvent], callActive: Bool, at date: Date = Date()) -> MeetingPrompt? {
+        triggers.update(events: events, callActive: callActive, machine: &machine, at: date)
+    }
+
+    public func dismissPrompt() {
+        triggers.dismiss(machine: &machine)
+    }
+
     public func start(id: MeetingID, mode: CaptureMode = .onlineSolo) async throws {
-        guard machine.state == .idle, !starting else { throw AudioCaptureError.alreadyRecording }
+        guard (machine.state == .idle || machine.state == .armed), !starting else {
+            throw AudioCaptureError.alreadyRecording
+        }
         starting = true
         defer { starting = false }
         guard await AVCaptureDevice.requestAccess(for: .audio) else { throw AudioCaptureError.microphoneDenied }
@@ -151,25 +183,19 @@ public actor AudioCaptureEngine {
                                            systemEnabled: systemEnabled)
         try microphone.start()
         self.systemEnabled = systemEnabled
+        setSystemAudioExpected(systemEnabled)
         session = id
         captureFailure = nil
         mic = microphone
         drain = writer
 
-        if systemEnabled {
-            outputMonitor = try? OutputDeviceMonitor()
-            if let source = try? ProcessTap() {
-                tap = source
-                try writer.setSystemFeed(source.feed)
-                machine.handle(.manualStart(.tap))
-            } else if CGPreflightScreenCaptureAccess() {
-                machine.handle(.manualStart(.screenCaptureKit))
-                try await startScreen(for: id)
-            } else {
-                machine.handle(.manualStart(.unavailable))
-            }
-        } else {
-            machine.handle(.manualStart(.unavailable))
+        do {
+            try await startSystemAudio(enabled: systemEnabled, writer: writer, id: id)
+        } catch {
+            if machine.state == .idle || machine.state == .armed { beginCapture(using: .unavailable) }
+            machine.handle(.micFatalError)
+            _ = try? await finishCapture(error: error)
+            throw error
         }
         guard session == id else { return }
         polling = Task { [weak self] in
@@ -178,6 +204,32 @@ public actor AudioCaptureEngine {
                 guard let self else { break }
                 await self.poll(id: id)
             }
+        }
+    }
+
+    private func startSystemAudio(enabled: Bool, writer: AudioArchiveDrain, id: MeetingID) async throws {
+        if enabled {
+            outputMonitor = try? OutputDeviceMonitor()
+            if let source = try? ProcessTap() {
+                tap = source
+                try writer.setSystemFeed(source.feed)
+                beginCapture(using: .tap)
+            } else if CGPreflightScreenCaptureAccess() {
+                beginCapture(using: .screenCaptureKit)
+                try await startScreen(for: id)
+            } else {
+                beginCapture(using: .unavailable)
+            }
+        } else {
+            beginCapture(using: .unavailable)
+        }
+    }
+
+    private func beginCapture(using source: CaptureStateMachine.SystemSource) {
+        if machine.state == .armed {
+            triggers.approve(source, machine: &machine)
+        } else {
+            machine.handle(.manualStart(source))
         }
     }
 
@@ -192,7 +244,7 @@ public actor AudioCaptureEngine {
         guard session == id else { return }
         do {
             try drain?.checkFailure()
-            guard mic?.isRunning == true else { throw AudioCaptureError.microphoneStopped }
+            try repairMicrophoneIfNeeded()
             guard systemEnabled else { return }
             let outputChanged = outputMonitor?.consumeChange() ?? false
             let now = CaptureStateMachineClock.now
@@ -235,6 +287,31 @@ public actor AudioCaptureEngine {
         }
     }
 
+    private func repairMicrophoneIfNeeded() throws {
+        if let mic, !mic.needsRestart { return }
+        let now = ContinuousClock.now
+        if micRecoveryDeadline == nil {
+            micRecoveryDeadline = now.advanced(by: .seconds(5))
+            mic = nil
+            try drain?.setMicrophoneFeed(nil)
+        }
+        if let deadline = micRecoveryDeadline, now >= deadline {
+            throw AudioCaptureError.microphoneStopped
+        }
+        if let retryAt = micRetryAt, now < retryAt { return }
+        do {
+            let replacement = try MicrophoneSource()
+            try replacement.start()
+            mic = replacement
+        } catch {
+            micRetryAt = now.advanced(by: .milliseconds(500))
+            return
+        }
+        try drain?.setMicrophoneFeed(mic?.feed)
+        micRecoveryDeadline = nil
+        micRetryAt = nil
+    }
+
     private func reconnect(id: MeetingID) async throws {
         let now = CaptureStateMachineClock.now
         if machine.handle(.retryTap, at: now),
@@ -273,6 +350,9 @@ public actor AudioCaptureEngine {
         outputMonitor = nil
         tap = nil
         mic = nil
+        micRecoveryDeadline = nil
+        micRetryAt = nil
+        setSystemAudioExpected(false)
         let previous = screen
         screen = nil
         previous?.deactivate()

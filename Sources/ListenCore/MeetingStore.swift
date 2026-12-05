@@ -33,6 +33,39 @@ public struct ScreenshotFrame: Sendable {
     }
 }
 
+private final class MeetingLock: Sendable {
+    private let descriptor: Int32
+
+    private init(descriptor: Int32) { self.descriptor = descriptor }
+    deinit { close(descriptor) }
+
+    static func acquire(in directory: URL) throws -> MeetingLock? {
+        let url = directory.appendingPathComponent(".active.lock")
+        let descriptor = open(url.path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0o600)
+        guard descriptor >= 0 else { throw DurableFile.error() }
+        var information = stat()
+        guard fstat(descriptor, &information) == 0, information.st_mode & S_IFMT == S_IFREG,
+              information.st_nlink == 1 else {
+            close(descriptor)
+            throw POSIXError(.EINVAL)
+        }
+        while flock(descriptor, LOCK_EX | LOCK_NB) != 0 {
+            let failure = DurableFile.error()
+            if failure.code == .EINTR { continue }
+            close(descriptor)
+            if failure.code == .EWOULDBLOCK { return nil }
+            throw failure
+        }
+        return MeetingLock(descriptor: descriptor)
+    }
+}
+
+public struct MeetingDetails: Sendable {
+    public let manifest: MeetingManifest
+    public let notes: String
+    public let turns: [TranscriptTurn]
+}
+
 public actor MeetingStore {
     private struct Journal {
         var seq = 0
@@ -63,6 +96,7 @@ public actor MeetingStore {
 
     private struct Meeting {
         let directory: URL
+        let lock: MeetingLock
         var manifest: MeetingManifest
         var journal = Journal()
         var lastScreenshotSampleAt: Date?
@@ -88,7 +122,8 @@ public actor MeetingStore {
                                                 withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
         guard mkdir(directory.path, 0o700) == 0 else { throw DurableFile.error() }
-        var meeting = Meeting(directory: directory, manifest: MeetingManifest(
+        guard let lock = try MeetingLock.acquire(in: directory) else { throw POSIXError(.EWOULDBLOCK) }
+        var meeting = Meeting(directory: directory, lock: lock, manifest: MeetingManifest(
             id: id, title: title, startedAt: date, privacyMode: privacyMode,
             captureMode: captureMode, sttEngine: sttEngine, participants: participants
         ))
@@ -103,8 +138,9 @@ public actor MeetingStore {
 
     public func appendTurn(_ turn: TranscriptTurn, to id: MeetingID, at date: Date = Date()) throws {
         var meeting = try recording(id)
+        let previousRevision = meeting.journal.revision
         try append(.turn(turn), at: date, to: &meeting)
-        meeting.manifest.revision = meeting.journal.revision
+        meeting.manifest.revision += meeting.journal.revision - previousRevision
         active[id] = meeting
         try writeManifest(meeting)
     }
@@ -158,15 +194,126 @@ public actor MeetingStore {
         active[id] = meeting
     }
 
+    public func recordSpeechModel(_ model: String?, for id: MeetingID) throws {
+        guard let model, !model.isEmpty else { return }
+        var meeting = try recording(id)
+        guard meeting.manifest.speechModelUsed != model else { return }
+        meeting.manifest.speechModelUsed = model
+        try writeManifest(meeting)
+        active[id] = meeting
+    }
+
     @discardableResult
-    public func finalizeMeeting(_ id: MeetingID, notes: String = "", status: MeetingStatus = .final,
+    public func finalizeMeeting(_ id: MeetingID, notes: String? = nil, status: MeetingStatus = .final,
                                 at date: Date = Date()) throws -> MeetingManifest {
         guard status == .final || status == .failed else { throw MeetingStoreError.invalidCompletionStatus }
         var meeting = try recording(id)
         meeting.manifest.status = .finalizing
         try writeManifest(meeting)
         active.removeValue(forKey: id)
-        return try finish(meeting, notes: notes, status: status, at: date)
+        return try withExtendedLifetime(meeting.lock) {
+            try finish(meeting, notes: notes ?? savedNotes(meeting), status: status, at: date)
+        }
+    }
+
+    public func listMeetings() throws -> [MeetingManifest] {
+        try [false, true].flatMap { privacyMode -> [MeetingManifest] in
+            let root = try paths.validatedDirectory(paths.meetingsRoot(privacyMode: privacyMode))
+            guard FileManager.default.fileExists(atPath: root.path) else { return [] }
+            return try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
+                .compactMap { directory in
+                    guard let id = MeetingID(rawValue: directory.lastPathComponent) else { return nil }
+                    return try readManifest(paths.validatedDirectory(directory), id: id, privacyMode: privacyMode)
+                }
+        }.sorted { $0.startedAt > $1.startedAt }
+    }
+
+    public func purgeAudio(olderThan cutoff: Date) throws {
+        for manifest in try listMeetings() {
+            guard let endedAt = manifest.endedAt, endedAt <= cutoff,
+                  manifest.status == .final || manifest.status == .failed else { continue }
+            let id = manifest.meetingID
+            let meeting = try paths.validatedDirectory(paths.meetingDirectory(id: id, privacyMode: manifest.privacyMode))
+            guard let lock = try MeetingLock.acquire(in: meeting) else { continue }
+            try withExtendedLifetime(lock) {
+                let archive = try paths.validatedDirectory(paths.audioDirectory(id: id))
+                if FileManager.default.fileExists(atPath: archive.path) {
+                    try FileManager.default.removeItem(at: archive)
+                }
+            }
+        }
+    }
+
+    public func details(for id: MeetingID, privacyMode: Bool) throws -> MeetingDetails? {
+        if let meeting = active[id], meeting.manifest.privacyMode == privacyMode {
+            return try MeetingDetails(manifest: meeting.manifest, notes: savedNotes(meeting),
+                                      turns: meeting.journal.turns)
+        }
+        guard let meeting = try completedMeeting(id, privacyMode: privacyMode) else { return nil }
+        return try withExtendedLifetime(meeting.lock) {
+            try MeetingDetails(manifest: meeting.manifest, notes: savedNotes(meeting),
+                               turns: meeting.journal.turns)
+        }
+    }
+
+    @discardableResult
+    public func saveNotes(_ notes: String, for id: MeetingID, privacyMode: Bool) throws -> MeetingManifest {
+        if var meeting = active[id], meeting.manifest.privacyMode == privacyMode {
+            guard try savedNotes(meeting) != notes else { return meeting.manifest }
+            let draft = try draftURL(id)
+            try FileManager.default.createDirectory(at: draft.deletingLastPathComponent(),
+                                                    withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+            try DurableFile.replace(draft, with: Data(notes.utf8))
+            meeting.manifest.revision += 1
+            active[id] = meeting
+            try writeManifest(meeting)
+            return meeting.manifest
+        }
+        guard var meeting = try completedMeeting(id, privacyMode: privacyMode) else {
+            throw MeetingStoreError.notRecording
+        }
+        let lock = meeting.lock
+        return try withExtendedLifetime(lock) {
+            guard try savedNotes(meeting) != notes else { return meeting.manifest }
+            try writeMarkdown(meeting, notes: notes)
+            meeting.manifest.revision += 1
+            try writeManifest(meeting)
+            return meeting.manifest
+        }
+    }
+
+    private func completedMeeting(_ id: MeetingID, privacyMode: Bool) throws -> Meeting? {
+        let directory = try paths.validatedDirectory(paths.meetingDirectory(id: id, privacyMode: privacyMode))
+        guard let lock = try MeetingLock.acquire(in: directory),
+              let manifest = try readManifest(directory, id: id, privacyMode: privacyMode),
+              manifest.status == .final || manifest.status == .failed else { return nil }
+        var meeting = Meeting(directory: directory, lock: lock, manifest: manifest)
+        meeting.journal = try readJournal(meeting.journalURL)
+        return meeting
+    }
+
+    private func draftURL(_ id: MeetingID) throws -> URL {
+        try paths.validatedDirectory(paths.privateRoot.appendingPathComponent("notes-drafts"))
+            .appendingPathComponent(id.description)
+    }
+
+    private func savedNotes(_ meeting: Meeting) throws -> String {
+        if meeting.manifest.status == .recording || meeting.manifest.status == .finalizing,
+           let draft = try DurableFile.readIfPresent(draftURL(meeting.manifest.meetingID)) {
+            return String(decoding: draft, as: UTF8.self)
+        }
+        guard let data = try DurableFile.readIfPresent(meeting.markdownURL) else { return "" }
+        let markdown = String(decoding: data, as: UTF8.self)
+        guard let start = markdown.range(of: "\n---\n\n## Notes\n\n"),
+              let transcript = markdown.range(of: "\n\n## Transcript\n\n", options: .backwards),
+              start.upperBound <= transcript.lowerBound else { return "" }
+        let body = markdown[start.upperBound..<transcript.lowerBound]
+        if !meeting.journal.screenshots.isEmpty,
+           let screenshots = body.range(of: "\n\n## Screenshots\n\n", options: .backwards) {
+            return String(body[..<screenshots.lowerBound])
+        }
+        return String(body)
     }
 
     public static func recoverInterruptedMeetings(in paths: StoragePaths,
@@ -204,14 +351,12 @@ public actor MeetingStore {
     private func recover(_ candidate: URL, id: MeetingID, privacyMode: Bool,
                          at date: Date) throws -> MeetingManifest? {
         let directory = try paths.validatedDirectory(candidate)
-        let manifestURL = directory.appendingPathComponent("manifest.json")
-        guard let bytes = try DurableFile.readIfPresent(manifestURL) else { return nil }
-        let manifest = try Self.decoder().decode(MeetingManifest.self, from: bytes)
-        guard manifest.meetingID == id, manifest.privacyMode == privacyMode, manifest.schemaVersion == 1 else {
-            throw MeetingStoreError.invalidJournal
-        }
+        guard let existing = try readManifest(directory, id: id, privacyMode: privacyMode),
+              CaptureStateMachine.recoveryState(for: existing.status) == .finalizing,
+              let lock = try MeetingLock.acquire(in: directory),
+              let manifest = try readManifest(directory, id: id, privacyMode: privacyMode) else { return nil }
         guard CaptureStateMachine.recoveryState(for: manifest.status) == .finalizing else { return nil }
-        var meeting = Meeting(directory: directory, manifest: manifest)
+        var meeting = Meeting(directory: directory, lock: lock, manifest: manifest)
         meeting.journal = try readJournal(meeting.journalURL)
         meeting.manifest.revision = max(manifest.revision, meeting.journal.revision)
         if meeting.journal.seq == 0 {
@@ -221,7 +366,20 @@ public actor MeetingStore {
         meeting.manifest.status = .finalizing
         try writeManifest(meeting)
         let status = meeting.journal.end?.status ?? (meeting.journal.turns.isEmpty ? .failed : .final)
-        return try finish(meeting, notes: nil, status: status, at: date)
+        return try withExtendedLifetime(lock) {
+            try finish(meeting, notes: nil, status: status, at: date)
+        }
+    }
+
+    private func readManifest(_ directory: URL, id: MeetingID, privacyMode: Bool) throws -> MeetingManifest? {
+        guard let bytes = try DurableFile.readIfPresent(directory.appendingPathComponent("manifest.json")) else {
+            return nil
+        }
+        let manifest = try Self.decoder().decode(MeetingManifest.self, from: bytes)
+        guard manifest.meetingID == id, manifest.privacyMode == privacyMode, manifest.schemaVersion == 1 else {
+            throw MeetingStoreError.invalidJournal
+        }
+        return manifest
     }
 
     private func finish(_ initial: Meeting, notes: String?, status: MeetingStatus,
@@ -235,12 +393,12 @@ public actor MeetingStore {
         }
         if let notes {
             let trimmed = notes.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty { meeting.manifest.revision += 1 }
+            if !trimmed.isEmpty, try savedNotes(meeting) != notes { meeting.manifest.revision += 1 }
             // Persist note revision before publishing the complete Markdown file.
             try writeManifest(meeting)
             try writeMarkdown(meeting, notes: trimmed)
         } else if try !DurableFile.existsWithoutFollowingSymlink(meeting.markdownURL) {
-            try writeMarkdown(meeting, notes: "")
+            try writeMarkdown(meeting, notes: savedNotes(meeting))
         }
         if meeting.journal.end == nil {
             try append(.end(end), at: end.endedAt, to: &meeting)
@@ -248,6 +406,9 @@ public actor MeetingStore {
         meeting.manifest.endedAt = end.endedAt
         meeting.manifest.status = end.status
         try writeManifest(meeting)
+        if let draft = try? draftURL(meeting.manifest.meetingID) {
+            try? FileManager.default.removeItem(at: draft)
+        }
         return meeting.manifest
     }
 
@@ -335,7 +496,7 @@ public actor MeetingStore {
             lines += meeting.journal.screenshots.map { "![Screenshot](\($0.path))" }
         }
         lines += ["", "## Transcript", ""]
-        lines += meeting.journal.turns.sorted { $0.startSec < $1.startSec }.map { turn in
+        lines += meeting.journal.turns.filter(\.isFinal).sorted { $0.startSec < $1.startSec }.map { turn in
             let speaker = Self.singleLine(turn.speaker).replacingOccurrences(of: ":", with: "꞉")
             return "\(speaker): \(Self.singleLine(turn.text))"
         }

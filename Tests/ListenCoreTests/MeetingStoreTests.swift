@@ -120,7 +120,7 @@ struct MeetingStoreTests {
         #expect(eventEnd.totalTurns == 1)
         #expect(eventEnd.status == .final)
         let files = try FileManager.default.contentsOfDirectory(atPath: directory.path)
-        #expect(Set(files) == ["manifest.json", "live.jsonl", "meeting.md"])
+        #expect(Set(files) == [".active.lock", "manifest.json", "live.jsonl", "meeting.md"])
     }
 
     @Test
@@ -182,25 +182,29 @@ struct MeetingStoreTests {
         let temp = TestPaths()
         defer { temp.remove() }
         let paths = try temp.make()
-        let store = MeetingStore(paths: paths)
-        let withSpeech = try await store.startMeeting(title: "Interrupted", captureMode: .onlineSolo,
-                                                      sttEngine: "engine", at: epoch)
-        let withoutSpeech = try await store.startMeeting(title: "Empty", captureMode: .offlineRoom,
-                                                         sttEngine: "local", privacyMode: true, at: epoch)
-        let standard = paths.meetingDirectory(id: withSpeech.meetingID, privacyMode: false)
-        let local = paths.meetingDirectory(id: withoutSpeech.meetingID, privacyMode: true)
-        let oldManifest = try Data(contentsOf: standard.appendingPathComponent("manifest.json"))
-        try await store.appendTurn(TranscriptTurn(startSec: 0, endSec: 1, track: .mic, speaker: "Me",
-                                                  speakerSource: .trackDefault, text: "Recovered"),
-                                   to: withSpeech.meetingID, at: epoch)
-        try oldManifest.write(to: standard.appendingPathComponent("manifest.json"))
-        var finalizing = try readManifest(local)
-        finalizing.status = .finalizing
-        try MeetingStore.encoder().encode(finalizing).write(to: local.appendingPathComponent("manifest.json"))
-        let journal = try FileHandle(forWritingTo: standard.appendingPathComponent("live.jsonl"))
-        _ = try journal.seekToEnd()
-        try journal.write(contentsOf: Data("{\"seq\":".utf8))
-        try journal.close()
+        let standard: URL
+        let local: URL
+        do {
+            let store = MeetingStore(paths: paths)
+            let withSpeech = try await store.startMeeting(title: "Interrupted", captureMode: .onlineSolo,
+                                                          sttEngine: "engine", at: epoch)
+            let withoutSpeech = try await store.startMeeting(title: "Empty", captureMode: .offlineRoom,
+                                                             sttEngine: "local", privacyMode: true, at: epoch)
+            standard = paths.meetingDirectory(id: withSpeech.meetingID, privacyMode: false)
+            local = paths.meetingDirectory(id: withoutSpeech.meetingID, privacyMode: true)
+            let oldManifest = try Data(contentsOf: standard.appendingPathComponent("manifest.json"))
+            try await store.appendTurn(TranscriptTurn(startSec: 0, endSec: 1, track: .mic, speaker: "Me",
+                                                      speakerSource: .trackDefault, text: "Recovered"),
+                                       to: withSpeech.meetingID, at: epoch)
+            try oldManifest.write(to: standard.appendingPathComponent("manifest.json"))
+            var finalizing = try readManifest(local)
+            finalizing.status = .finalizing
+            try MeetingStore.encoder().encode(finalizing).write(to: local.appendingPathComponent("manifest.json"))
+            let journal = try FileHandle(forWritingTo: standard.appendingPathComponent("live.jsonl"))
+            _ = try journal.seekToEnd()
+            try journal.write(contentsOf: Data("{\"seq\":".utf8))
+            try journal.close()
+        }
 
         let recovery = MeetingStore(paths: paths)
         let localOnly = try await recovery.recoverInterruptedMeetings(at: epoch, privateOnly: true)

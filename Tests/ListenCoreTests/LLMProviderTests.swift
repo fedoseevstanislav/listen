@@ -1,0 +1,116 @@
+import Foundation
+import Testing
+@testable import ListenCore
+
+@Suite
+struct LLMProviderTests {
+    private actor Runner: ProcessRunner {
+        struct Call: Sendable {
+            let arguments: [String]
+            let prompt: String
+        }
+        private(set) var calls: [Call] = []
+        let reply: String
+
+        init(reply: String = "") { self.reply = reply }
+
+        func run(executable: URL, arguments: [String], stdin: Data) -> ProcessOutput {
+            calls.append(Call(arguments: arguments, prompt: String(decoding: stdin, as: UTF8.self)))
+            return ProcessOutput(stdout: Data(reply.utf8), status: 0)
+        }
+    }
+
+    private actor Transport: HTTPTransport {
+        private(set) var requests: [URLRequest] = []
+
+        func send(_ request: URLRequest, uploadingFile file: URL?) throws -> (Data, HTTPURLResponse) {
+            requests.append(request)
+            let url = try #require(request.url)
+            let response = try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
+            return (Data(#"{"choices":[{"message":{"content":"Recorded decision."}}]}"#.utf8), response)
+        }
+    }
+
+    @Test
+    func privacyBlocksCloudBeforeAnyProcessOrTransport() async throws {
+        let runner = Runner()
+        let transport = Transport()
+        let cloud: [any LLMProvider] = [
+            CodexCLIProvider(executable: .temporaryDirectory.appendingPathComponent("codex"), runner: runner),
+            OpenAICompatibleLLMProvider(apiKey: "fixture", model: "fixture", transport: transport),
+        ]
+        for provider in cloud {
+            let dispatcher = LLMDispatcher(provider: provider)
+            await #expect(throws: PrivacyModeBlockedError.self) {
+                try await dispatcher.enhanceNotes(rawNotes: "Draft", transcript: "Speech", title: "Meeting",
+                                                  privacyMode: true)
+            }
+            await #expect(throws: PrivacyModeBlockedError.self) {
+                try await dispatcher.chat(question: "What changed?", history: [], transcript: "Speech",
+                                          notes: "Draft", privacyMode: true)
+            }
+        }
+        #expect(await runner.calls.isEmpty)
+        #expect(await transport.requests.isEmpty)
+    }
+
+    @Test
+    func codexUsesReadOnlyStdinAndReturnsLastAgentMessage() async throws {
+        let runner = Runner(reply: """
+            {"type":"thread.started"}
+            {"type":"item.completed","item":{"type":"command_execution","text":"process output"}}
+            {"type":"item.completed","item":{"type":"agent_message","text":"Interim"}}
+            {"type":"item.completed","item":{"type":"agent_message","text":"- Ada owns the draft."}}
+            {"type":"turn.completed"}
+            """)
+        let dispatcher = LLMDispatcher(provider: CodexCLIProvider(
+            executable: .temporaryDirectory.appendingPathComponent("codex"), runner: runner
+        ))
+        let enhanced = try await dispatcher.enhanceNotes(rawNotes: "- Draft", transcript: "Ada: I own the draft.",
+                                                         title: "Planning", privacyMode: false)
+        let answer = try await dispatcher.chat(question: "Who owns it?", history: [
+            ChatMessage(role: .user, content: "What was discussed?"),
+            ChatMessage(role: .assistant, content: "A draft."),
+        ], transcript: "Ada: I own the draft.", notes: "- Draft", privacyMode: false)
+        #expect(enhanced == "- Ada owns the draft.")
+        #expect(answer == enhanced)
+
+        let calls = await runner.calls
+        try #require(calls.count == 2)
+        #expect(calls.allSatisfy { $0.arguments.last == "-" && $0.arguments.contains("read-only")
+            && $0.arguments.contains("--json") && $0.arguments.contains("--ephemeral") })
+        #expect(calls.allSatisfy { !$0.arguments.contains(where: { $0.contains("Ada") }) })
+        #expect(calls[0].prompt.contains("bullet structure"))
+        #expect(calls[0].prompt.contains("<title>\nPlanning\n</title>"))
+        #expect(calls[0].prompt.contains("<notes>\n- Draft\n</notes>"))
+        #expect(calls[0].prompt.contains("<transcript>\nAda: I own the draft.\n</transcript>"))
+        #expect(calls[1].prompt.contains("user: What was discussed?\nassistant: A draft."))
+        #expect(calls[1].prompt.contains("<question>\nWho owns it?\n</question>"))
+    }
+
+    @Test
+    func compatibleChatAndLocalNotesWorkOffline() async throws {
+        let transport = Transport()
+        let cloud = LLMDispatcher(provider: OpenAICompatibleLLMProvider(
+            apiKey: "fixture", model: "fixture-model", transport: transport
+        ))
+        let answer = try await cloud.chat(question: "What changed?", history: [], transcript: "Decision",
+                                          notes: "Draft", privacyMode: false)
+        #expect(answer == "Recorded decision.")
+        let requests = await transport.requests
+        let request = try #require(requests.first)
+        #expect(request.httpMethod == "POST")
+        #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer fixture")
+        let data = try #require(request.httpBody)
+        let body = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        #expect(body["model"] as? String == "fixture-model")
+
+        let local = LLMDispatcher(provider: LocalNotesOnlyProvider())
+        #expect(!local.isCloud)
+        #expect(try await local.enhanceNotes(rawNotes: "- Draft", transcript: "Decision",
+                                             title: "Planning", privacyMode: true) == "- Draft")
+        await #expect(throws: LLMError.localChatUnavailable) {
+            try await local.chat(question: "What changed?", history: [], transcript: "", notes: "", privacyMode: true)
+        }
+    }
+}
