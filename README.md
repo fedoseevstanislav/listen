@@ -2,7 +2,7 @@
 
 Minimal, low-power native macOS meeting recorder, transcriber, and notes app — designed in pure Swift and SwiftUI.
 
-> **Status: Pre-build validation phase.** Currently running RU+EN speech-to-text, speaker diarization, voiceprint matching, and Apple Silicon power/ANE benchmarks before Milestone 1 implementation.
+> **Status: Active pre-release build (`v0.x`).** Pre-build RU+EN STT, diarization, voiceprint, and Apple Silicon M5 ANE benchmarks are complete, and the 4 load-bearing invariants are pinned in [docs/CONTRACTS.md](docs/CONTRACTS.md). Milestone 1 implementation is underway.
 
 ## Planned Capabilities & Design Targets
 

@@ -1,7 +1,7 @@
 # Listen — Architecture Overview
 
-**Status:** Pre-build baseline (the 4 load-bearing invariants will be pinned in `docs/CONTRACTS.md` after Track A/B empirical spikes).  
-**Program tracker:** [Issue #1](https://github.com/fedoseevstanislav/listen/issues/1)
+- **Status:** Active baseline — Track A & Track B empirical spikes complete; the 4 load-bearing invariants are pinned in [docs/CONTRACTS.md](docs/CONTRACTS.md).
+- **Program tracker:** [Issue #1](https://github.com/fedoseevstanislav/listen/issues/1)
 
 ## 1. Design Principles
 
@@ -52,7 +52,7 @@ erDiagram
   MEETING ||--o{ TURN : contains
   MEETING ||--o{ SCREENSHOT : captures
   MEETING ||--o| AUDIO_ARCHIVE : retains
-  SPEAKER_PROFILE ||--|{ VOICE_EMBEDDING : has_samples
+  SPEAKER_PROFILE ||--o{ VOICE_EMBEDDING : has_samples
   SPEAKER_PROFILE ||--o{ TURN : labels
 
   MEETING {
@@ -82,7 +82,7 @@ erDiagram
   }
   AUDIO_ARCHIVE {
     uuid meeting_id PK
-    string local_path
+    string dir_path
     datetime expires_at
   }
 ```
@@ -90,16 +90,16 @@ erDiagram
 - **Exportable directory (Standard Mode only,** user-configurable local folder): `meetings/<id>/{manifest.json, live.jsonl, meeting.md, screenshots/}` — plain files readable by any external sync tool. Listen rejects any configured export path that overlaps or encloses the Mac-only private store.
 - **Mac-only private store** (macOS `Application Support/Listen/`): raw audio archives (`audio/`, cleaned automatically by user-configured TTL), `voiceprints.sqlite`, and `private-meetings/<id>/` (all Privacy Mode transcripts, notes, and screenshots). Never placed in the export folder.
 
-## 5. Key Risks & Pre-Build Validation
+## 5. Key Risks & Empirical Validation Summary
 
-1. **RU+EN code-switching & diarization accuracy (Track A):** Benchmark AssemblyAI, OpenAI, Deepgram, ElevenLabs, and local ANE models on public RU+EN meetings, exact synthetic DER, and 1/3/5-sample cross-meeting voiceprint matching before locking defaults.
-2. **Apple Silicon power & ANE residency (Track B):** Measure real hardware Watts and Joules/audio-hour for idle, VAD-gated cloud, local ANE burst (`FluidAudio`), and 5 s screenshot diffing; verify CoreML models stay on ANE rather than silently falling back to 15 W CPU.
+1. **RU+EN code-switching & voiceprints (Track A — Complete):** Benchmarked cloud STT and cross-session multi-sample voiceprints on public RU+EN meetings; locked `AssemblyAI STT-3.7` as default cloud STT and `CAM++` (192-d) + `centroid_cosine` for `voiceprints.sqlite`.
+2. **Apple Silicon power & ANE residency (Track B — Complete):** Verified native Swift idle (`8.9 MB`, `0.0%` CPU) and `FluidAudio` CoreML ANE residency (`Parakeet Ultra` at `239.6× RTF`, `OfflineDiarizerManager` at `206.5× RTF` with `0.0%` speaker confusion).
 3. **macOS Core Audio Tap reliability:** `CATapDescription` breaks on Bluetooth HFP sample-rate switches and idle output clocks unless hardened with C-function device/rate listeners, lock-free ring buffers, and `SCStream` fallback.
 4. **Zoom speaker attribution fragility:** `AXUIElement` breaks in Speaker View, Screen Share, and minimized windows; treat Zoom AX solely as an opportunistic hint atop dual-track + acoustic diarization + voiceprints + calendar attendees.
 
-## 6. Post-Spike Contract Gate
+## 6. Load-Bearing Contracts
 
-Before starting Milestone 1 implementation, four load-bearing invariants will be pinned in `docs/CONTRACTS.md` (<= 250 lines) from Track A/B empirical findings:
+The four load-bearing invariants are pinned from Track A/B empirical findings in [docs/CONTRACTS.md](docs/CONTRACTS.md):
 1. Fail-closed Privacy Mode kill-switches (STT, LLM/CLI, and physical `private-meetings/` isolation outside the export folder).
 2. Exportable meeting folder contract (`live.jsonl`, `manifest.json`, `meeting.md`, `screenshots/`).
 3. Audio capture state machine (`CATapDescription` <-> `SCStream` fallback, HFP switches, crash-safe flush).
