@@ -30,3 +30,8 @@ DerivedData/
 __pycache__/
 .venv/
 *.pyc
+
+# OAuth and signing credentials
+client_secret*.json
+credentials.json
+*.p8

@@ -1,0 +1,294 @@
+@preconcurrency import AVFoundation
+import CoreGraphics
+import CoreMedia
+import Dispatch
+import Foundation
+@preconcurrency import ScreenCaptureKit
+import Synchronization
+
+public enum AudioCaptureError: Error, Equatable, Sendable {
+    case alreadyRecording
+    case microphoneDenied
+    case microphoneStopped
+    case unsupportedFormat
+    case noScreen
+}
+
+private final class MicrophoneSource {
+    private let engine = AVAudioEngine()
+    let feed: CaptureFeed
+
+    init() throws {
+        let input = engine.inputNode
+        let format = input.outputFormat(forBus: 0)
+        guard format.commonFormat == .pcmFormatFloat32, !format.isInterleaved,
+              format.channelCount > 0, (8_000...384_000).contains(format.sampleRate) else {
+            throw AudioCaptureError.unsupportedFormat
+        }
+        let feed = CaptureFeed(rate: format.sampleRate)
+        self.feed = feed
+        input.installTap(onBus: 0, bufferSize: 1_024, format: nil) { buffer, _ in
+            guard let channels = buffer.floatChannelData else { return }
+            feed.ring.write(from: channels[0], count: Int(buffer.frameLength))
+        }
+    }
+
+    var isRunning: Bool { engine.isRunning }
+
+    func start() throws { try engine.start() }
+
+    deinit {
+        engine.stop()
+        engine.inputNode.removeTap(onBus: 0)
+    }
+}
+
+private final class ScreenAudioSink: NSObject, SCStreamOutput, SCStreamDelegate, Sendable {
+    let feed = CaptureFeed(rate: 48_000)
+    let failed = Atomic<Bool>(false)
+    let accepting = Atomic<Bool>(true)
+
+    func stream(_ stream: SCStream, didStopWithError error: any Error) {
+        failed.store(true, ordering: .releasing)
+    }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
+                of type: SCStreamOutputType) {
+        guard type == .audio, sampleBuffer.isValid, accepting.load(ordering: .acquiring) else { return }
+        do {
+            try sampleBuffer.withAudioBufferList { buffers, _ in
+                guard let buffer = buffers.first, let data = buffer.mData, buffer.mNumberChannels == 1 else {
+                    failed.store(true, ordering: .releasing)
+                    return
+                }
+                feed.ring.write(from: data.assumingMemoryBound(to: Float.self),
+                                count: Int(buffer.mDataByteSize) / MemoryLayout<Float>.stride)
+            }
+        } catch {
+            failed.store(true, ordering: .releasing)
+        }
+    }
+}
+
+private final class ScreenAudioSource: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "Listen ScreenCaptureKit audio")
+    private let stream: SCStream
+    private let sink: ScreenAudioSink
+
+    var feed: CaptureFeed { sink.feed }
+    var failed: Bool { sink.failed.load(ordering: .acquiring) }
+
+    init(display: SCDisplay) throws {
+        let sink = ScreenAudioSink()
+        self.sink = sink
+        let configuration = SCStreamConfiguration()
+        configuration.capturesAudio = true
+        configuration.sampleRate = 48_000
+        configuration.channelCount = 1
+        configuration.excludesCurrentProcessAudio = true
+        let filter = SCContentFilter(display: display, excludingWindows: [])
+        stream = SCStream(filter: filter, configuration: configuration, delegate: sink)
+        try stream.addStreamOutput(sink, type: .audio, sampleHandlerQueue: queue)
+    }
+
+    static func start() async throws -> ScreenAudioSource {
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        guard let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() })
+                ?? content.displays.first else {
+            throw AudioCaptureError.noScreen
+        }
+        let source = try ScreenAudioSource(display: display)
+        try await source.stream.startCapture()
+        return source
+    }
+
+    func deactivate() {
+        sink.accepting.store(false, ordering: .releasing)
+        queue.sync {}
+    }
+
+    func stop() async {
+        deactivate()
+        try? stream.removeStreamOutput(sink, type: .audio)
+        try? await stream.stopCapture()
+    }
+}
+
+public actor AudioCaptureEngine {
+    public private(set) var machine = CaptureStateMachine()
+    private let paths: StoragePaths
+    private var session: MeetingID?
+    private var mic: MicrophoneSource?
+    private var tap: ProcessTap?
+    private var screen: ScreenAudioSource?
+    private var outputMonitor: OutputDeviceMonitor?
+    private var drain: AudioArchiveDrain?
+    private var polling: Task<Void, Never>?
+    private var captureFailure: (any Error)?
+    private var expectsSystemAudio = false
+    private var systemEnabled = false
+    private var starting = false
+
+    public init(paths: StoragePaths) {
+        self.paths = paths
+    }
+
+    deinit { polling?.cancel() }
+
+    public func setSystemAudioExpected(_ expected: Bool) {
+        expectsSystemAudio = expected
+    }
+
+    public func start(id: MeetingID, mode: CaptureMode = .onlineSolo) async throws {
+        guard machine.state == .idle, !starting else { throw AudioCaptureError.alreadyRecording }
+        starting = true
+        defer { starting = false }
+        guard await AVCaptureDevice.requestAccess(for: .audio) else { throw AudioCaptureError.microphoneDenied }
+
+        let microphone = try MicrophoneSource()
+        let systemEnabled = mode.permits(.system)
+        let writer = try AudioArchiveDrain(paths: paths, id: id, micFeed: microphone.feed,
+                                           systemEnabled: systemEnabled)
+        try microphone.start()
+        self.systemEnabled = systemEnabled
+        session = id
+        captureFailure = nil
+        mic = microphone
+        drain = writer
+
+        if systemEnabled {
+            outputMonitor = try? OutputDeviceMonitor()
+            if let source = try? ProcessTap() {
+                tap = source
+                try writer.setSystemFeed(source.feed)
+                machine.handle(.manualStart(.tap))
+            } else if CGPreflightScreenCaptureAccess() {
+                machine.handle(.manualStart(.screenCaptureKit))
+                try await startScreen(for: id)
+            } else {
+                machine.handle(.manualStart(.unavailable))
+            }
+        } else {
+            machine.handle(.manualStart(.unavailable))
+        }
+        guard session == id else { return }
+        polling = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(100)) } catch { break }
+                guard let self else { break }
+                await self.poll(id: id)
+            }
+        }
+    }
+
+    @discardableResult
+    public func stop() async throws -> MeetingStatus {
+        if let captureFailure { throw captureFailure }
+        guard machine.handle(.stop) else { return machine.completion ?? .failed }
+        return try await finishCapture(error: nil)
+    }
+
+    private func poll(id: MeetingID) async {
+        guard session == id else { return }
+        do {
+            try drain?.checkFailure()
+            guard mic?.isRunning == true else { throw AudioCaptureError.microphoneStopped }
+            guard systemEnabled else { return }
+            let outputChanged = outputMonitor?.consumeChange() ?? false
+            let now = CaptureStateMachineClock.now
+            switch machine.state {
+            case .recordingTap:
+                if outputChanged || tap?.clockRateChanged() == true {
+                    machine.handle(.outputChanged, at: now)
+                } else if tap?.silenceWatchdogFired(expectsSystemAudio: expectsSystemAudio, now: .now) == true {
+                    machine.handle(.silenceWatchdog, at: now)
+                }
+                if machine.state == .reconnectingTap {
+                    tap = nil
+                    try drain?.setSystemFeed(nil)
+                    try await reconnect(id: id)
+                }
+            case .reconnectingTap:
+                try await reconnect(id: id)
+            case .recordingSCKit:
+                if !CGPreflightScreenCaptureAccess() || screen?.failed == true {
+                    machine.handle(CGPreflightScreenCaptureAccess() ? .screenStreamFailed : .screenPermissionRevoked)
+                    let previous = screen
+                    screen = nil
+                    previous?.deactivate()
+                    try drain?.setSystemFeed(nil)
+                    await previous?.stop()
+                } else if outputChanged, let restored = try? ProcessTap() {
+                    let previous = screen
+                    screen = nil
+                    previous?.deactivate()
+                    try drain?.setSystemFeed(restored.feed)
+                    tap = restored
+                    machine.handle(.tapRestored)
+                    await previous?.stop()
+                }
+            case .idle, .armed, .degradedMicOnly, .finalizing: break
+            }
+        } catch {
+            guard session == id, machine.handle(.micFatalError) else { return }
+            _ = try? await finishCapture(error: error)
+        }
+    }
+
+    private func reconnect(id: MeetingID) async throws {
+        let now = CaptureStateMachineClock.now
+        if machine.handle(.retryTap, at: now),
+           let restored = try? ProcessTap(),
+           machine.handle(.tapRebuilt, at: CaptureStateMachineClock.now) {
+            try drain?.setSystemFeed(restored.feed)
+            tap = restored
+            return
+        }
+        let allowed = CGPreflightScreenCaptureAccess()
+        if machine.handle(.tapFailed(screenRecordingAllowed: allowed), at: CaptureStateMachineClock.now), allowed {
+            try await startScreen(for: id)
+        }
+    }
+
+    private func startScreen(for id: MeetingID) async throws {
+        let source: ScreenAudioSource
+        do {
+            source = try await ScreenAudioSource.start()
+        } catch {
+            if session == id { machine.handle(.screenStreamFailed) }
+            return
+        }
+        guard session == id, machine.state == .recordingSCKit else {
+            await source.stop()
+            return
+        }
+        screen = source
+        try drain?.setSystemFeed(source.feed)
+    }
+
+    private func finishCapture(error: (any Error)?) async throws -> MeetingStatus {
+        session = nil
+        polling?.cancel()
+        polling = nil
+        outputMonitor = nil
+        tap = nil
+        mic = nil
+        let previous = screen
+        screen = nil
+        previous?.deactivate()
+        var failure = error
+        do { try drain?.stop() } catch { failure = failure ?? error }
+        drain = nil
+        await previous?.stop()
+        captureFailure = failure
+        let status: MeetingStatus = failure == nil ? .final : .failed
+        machine.handle(.finished(status))
+        if let failure { throw failure }
+        return status
+    }
+}
+
+private enum CaptureStateMachineClock {
+    // Reconnect deadlines use monotonic uptime so wall-clock adjustments cannot extend the budget.
+    static var now: Date { Date(timeIntervalSinceReferenceDate: ProcessInfo.processInfo.systemUptime) }
+}
