@@ -1,0 +1,249 @@
+import Foundation
+
+public struct MeetingID: Hashable, Sendable, Codable, CustomStringConvertible {
+    public let description: String
+
+    public init() {
+        description = UUID().uuidString.lowercased()
+    }
+
+    public init?(rawValue: String) {
+        guard let uuid = UUID(uuidString: rawValue),
+              rawValue == uuid.uuidString.lowercased(),
+              rawValue[rawValue.index(rawValue.startIndex, offsetBy: 14)] == "4",
+              "89ab".contains(rawValue[rawValue.index(rawValue.startIndex, offsetBy: 19)])
+        else { return nil }
+        description = rawValue
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let value = try container.decode(String.self)
+        guard let id = Self(rawValue: value) else {
+            throw DecodingError.dataCorruptedError(in: container, debugDescription: "Expected a lowercase UUID v4.")
+        }
+        self = id
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(description)
+    }
+}
+
+public enum CaptureMode: String, Codable, CaseIterable, Sendable {
+    case onlineSolo = "online_solo"
+    case onlineSharedMic = "online_shared_mic"
+    case offlineRoom = "offline_room"
+
+    public func permits(_ track: AudioTrack) -> Bool {
+        self != .offlineRoom || track == .mic
+    }
+
+    public func needsDiarization(on track: AudioTrack) -> Bool {
+        permits(track) && !(self == .onlineSolo && track == .mic)
+    }
+}
+
+public enum MeetingStatus: String, Codable, Sendable {
+    case recording, finalizing, final, failed
+}
+
+public enum SpeakerSource: String, Codable, Sendable {
+    case trackDefault = "track_default"
+    case diarizer, voiceprint
+    case zoomAX = "zoom_ax"
+    case manual
+}
+
+public enum AudioTrack: String, Codable, CaseIterable, Sendable {
+    case mic, system, mixed
+}
+
+public struct MeetingManifest: Codable, Sendable {
+    public private(set) var schemaVersion = 1
+    public let meetingID: MeetingID
+    public let title: String
+    public let startedAt: Date
+    public internal(set) var endedAt: Date?
+    public let privacyMode: Bool
+    public internal(set) var status: MeetingStatus
+    public let captureMode: CaptureMode
+    public let sttEngine: String
+    public let participants: [String]
+    public internal(set) var revision: Int
+    public internal(set) var heartbeatAt: Date
+
+    init(id: MeetingID, title: String, startedAt: Date, privacyMode: Bool, captureMode: CaptureMode,
+         sttEngine: String, participants: [String]) {
+        meetingID = id
+        self.title = title
+        self.startedAt = startedAt
+        endedAt = nil
+        self.privacyMode = privacyMode
+        status = .recording
+        self.captureMode = captureMode
+        self.sttEngine = sttEngine
+        self.participants = participants
+        revision = 1
+        heartbeatAt = startedAt
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case schemaVersion = "schema_version"
+        case meetingID = "meeting_id"
+        case title
+        case startedAt = "started_at"
+        case endedAt = "ended_at"
+        case privacyMode = "privacy_mode"
+        case status
+        case captureMode = "capture_mode"
+        case sttEngine = "stt_engine"
+        case participants, revision
+        case heartbeatAt = "heartbeat_at"
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(schemaVersion, forKey: .schemaVersion)
+        try container.encode(meetingID, forKey: .meetingID)
+        try container.encode(title, forKey: .title)
+        try container.encode(startedAt, forKey: .startedAt)
+        try container.encode(endedAt, forKey: .endedAt)
+        try container.encode(privacyMode, forKey: .privacyMode)
+        try container.encode(status, forKey: .status)
+        try container.encode(captureMode, forKey: .captureMode)
+        try container.encode(sttEngine, forKey: .sttEngine)
+        try container.encode(participants, forKey: .participants)
+        try container.encode(revision, forKey: .revision)
+        try container.encode(heartbeatAt, forKey: .heartbeatAt)
+    }
+}
+
+public struct TranscriptTurn: Codable, Equatable, Sendable {
+    public let turnID: String
+    public let isFinal: Bool
+    public let startSec: Double
+    public let endSec: Double
+    public let track: AudioTrack
+    public let speaker: String
+    public let speakerSource: SpeakerSource
+    public let text: String
+
+    public init(turnID: String = UUID().uuidString.lowercased(), isFinal: Bool = true,
+                startSec: Double, endSec: Double, track: AudioTrack, speaker: String,
+                speakerSource: SpeakerSource, text: String) {
+        self.turnID = turnID
+        self.isFinal = isFinal
+        self.startSec = startSec
+        self.endSec = endSec
+        self.track = track
+        self.speaker = speaker
+        self.speakerSource = speakerSource
+        self.text = text
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case turnID = "turn_id"
+        case isFinal = "is_final"
+        case startSec = "start_sec"
+        case endSec = "end_sec"
+        case track, speaker
+        case speakerSource = "speaker_source"
+        case text
+    }
+}
+
+public struct LiveEvent: Codable, Sendable {
+    public enum Payload: Sendable {
+        case start(Start)
+        case turn(TranscriptTurn)
+        case screenshot(Screenshot)
+        case end(End)
+    }
+
+    public struct Start: Codable, Sendable {
+        public let meetingID: MeetingID
+        public let title: String
+        public let captureMode: CaptureMode
+        public let sttEngine: String
+
+        enum CodingKeys: String, CodingKey {
+            case meetingID = "meeting_id"
+            case title
+            case captureMode = "capture_mode"
+            case sttEngine = "stt_engine"
+        }
+    }
+
+    public struct Screenshot: Codable, Sendable {
+        public let path: String
+        public let capturedAt: Date
+        public let dhash: String
+        public let appBundle: String
+
+        enum CodingKeys: String, CodingKey {
+            case path
+            case capturedAt = "captured_at"
+            case dhash
+            case appBundle = "app_bundle"
+        }
+    }
+
+    public struct End: Codable, Sendable {
+        public let endedAt: Date
+        public let totalTurns: Int
+        public let status: MeetingStatus
+
+        enum CodingKeys: String, CodingKey {
+            case endedAt = "ended_at"
+            case totalTurns = "total_turns"
+            case status
+        }
+    }
+
+    public let seq: Int
+    public let ts: Date
+    public let payload: Payload
+
+    enum CodingKeys: String, CodingKey { case seq, ts, type }
+    enum Kind: String, Codable { case start, turn, screenshot, end }
+
+    init(seq: Int, ts: Date, payload: Payload) {
+        self.seq = seq
+        self.ts = ts
+        self.payload = payload
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        seq = try container.decode(Int.self, forKey: .seq)
+        ts = try container.decode(Date.self, forKey: .ts)
+        switch try container.decode(Kind.self, forKey: .type) {
+        case .start: payload = .start(try Start(from: decoder))
+        case .turn: payload = .turn(try TranscriptTurn(from: decoder))
+        case .screenshot: payload = .screenshot(try Screenshot(from: decoder))
+        case .end: payload = .end(try End(from: decoder))
+        }
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(seq, forKey: .seq)
+        try container.encode(ts, forKey: .ts)
+        switch payload {
+        case .start(let value):
+            try container.encode(Kind.start, forKey: .type)
+            try value.encode(to: encoder)
+        case .turn(let value):
+            try container.encode(Kind.turn, forKey: .type)
+            try value.encode(to: encoder)
+        case .screenshot(let value):
+            try container.encode(Kind.screenshot, forKey: .type)
+            try value.encode(to: encoder)
+        case .end(let value):
+            try container.encode(Kind.end, forKey: .type)
+            try value.encode(to: encoder)
+        }
+    }
+}

@@ -1,0 +1,104 @@
+import Darwin
+import Foundation
+
+public struct PathOverlapError: Error, Equatable, Sendable {
+    public let exportRoot: URL
+    public let privateRoot: URL
+}
+
+public enum StoragePathError: Error, Equatable, Sendable {
+    case invalidFileURL
+    case resolutionFailed(Int32)
+    case redirectedDirectory
+}
+
+public struct StoragePaths: Sendable {
+    public let exportRoot: URL
+    public let privateRoot: URL
+
+    public init(exportRoot: URL, privateRoot: URL = Self.defaultPrivateRoot) throws {
+        self.exportRoot = try Self.resolve(exportRoot)
+        self.privateRoot = try Self.resolve(privateRoot)
+        try Self.validateOverlap(exportRoot: self.exportRoot, privateRoot: self.privateRoot)
+    }
+
+    public static var defaultPrivateRoot: URL {
+        URL.applicationSupportDirectory.appendingPathComponent("Listen", isDirectory: true)
+    }
+
+    public func meetingDirectory(id: MeetingID, privacyMode: Bool) -> URL {
+        meetingsRoot(privacyMode: privacyMode).appendingPathComponent(id.description, isDirectory: true)
+    }
+
+    public func audioDirectory(id: MeetingID) -> URL {
+        privateRoot.appendingPathComponent("audio", isDirectory: true)
+            .appendingPathComponent(id.description, isDirectory: true)
+    }
+
+    func meetingsRoot(privacyMode: Bool) -> URL {
+        privacyMode
+            ? privateRoot.appendingPathComponent("private-meetings", isDirectory: true)
+            : exportRoot.appendingPathComponent("meetings", isDirectory: true)
+    }
+
+    func validatedDirectory(_ url: URL) throws -> URL {
+        let currentExport = try Self.resolve(exportRoot)
+        let currentPrivate = try Self.resolve(privateRoot)
+        try Self.validateOverlap(exportRoot: currentExport, privateRoot: currentPrivate)
+        guard currentExport.path == exportRoot.path, currentPrivate.path == privateRoot.path,
+              try Self.resolve(url).path == url.path else {
+            throw StoragePathError.redirectedDirectory
+        }
+        return url
+    }
+
+    private static func validateOverlap(exportRoot: URL, privateRoot: URL) throws {
+        let exported = exportRoot.pathComponents
+        let local = privateRoot.pathComponents
+        if exported.starts(with: local) || local.starts(with: exported) {
+            throw PathOverlapError(exportRoot: exportRoot, privateRoot: privateRoot)
+        }
+    }
+
+    private static func resolve(_ url: URL) throws -> URL {
+        guard url.isFileURL, url.path.hasPrefix("/"), !url.path.utf8.contains(0) else {
+            throw StoragePathError.invalidFileURL
+        }
+        var path = url.path
+        var suffix: [String] = []
+        while true {
+            if let resolved = path.withCString({ realpath($0, nil) }) {
+                defer { free(resolved) }
+                var canonical = String(cString: resolved)
+                for component in suffix.reversed() {
+                    switch component {
+                    case ".": break
+                    case "..": canonical = (canonical as NSString).deletingLastPathComponent
+                    default: canonical = (canonical as NSString).appendingPathComponent(component)
+                    }
+                }
+                if suffix.contains("..") {
+                    // Collapsing a missing component may expose an existing symlink.
+                    path = canonical
+                    suffix.removeAll()
+                    continue
+                }
+                // Foundation path standardization can strip /private on macOS.
+                return URL(fileURLWithPath: canonical, isDirectory: true)
+            }
+            let failure = errno
+            guard failure == ENOENT else { throw StoragePathError.resolutionFailed(failure) }
+            var information = stat()
+            guard lstat(path, &information) != 0, errno == ENOENT else {
+                throw StoragePathError.resolutionFailed(failure)
+            }
+            let last = (path as NSString).lastPathComponent
+            let parent = (path as NSString).deletingLastPathComponent
+            guard !last.isEmpty, !parent.isEmpty, parent != path else {
+                throw StoragePathError.resolutionFailed(failure)
+            }
+            suffix.append(last)
+            path = parent
+        }
+    }
+}
