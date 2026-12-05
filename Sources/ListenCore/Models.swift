@@ -70,6 +70,7 @@ public struct MeetingManifest: Codable, Sendable {
     public internal(set) var status: MeetingStatus
     public let captureMode: CaptureMode
     public let sttEngine: String
+    public internal(set) var speechModelUsed: String?
     public let participants: [String]
     public internal(set) var revision: Int
     public internal(set) var heartbeatAt: Date
@@ -99,6 +100,7 @@ public struct MeetingManifest: Codable, Sendable {
         case status
         case captureMode = "capture_mode"
         case sttEngine = "stt_engine"
+        case speechModelUsed = "speech_model_used"
         case participants, revision
         case heartbeatAt = "heartbeat_at"
     }
@@ -114,6 +116,7 @@ public struct MeetingManifest: Codable, Sendable {
         try container.encode(status, forKey: .status)
         try container.encode(captureMode, forKey: .captureMode)
         try container.encode(sttEngine, forKey: .sttEngine)
+        try container.encodeIfPresent(speechModelUsed, forKey: .speechModelUsed)
         try container.encode(participants, forKey: .participants)
         try container.encode(revision, forKey: .revision)
         try container.encode(heartbeatAt, forKey: .heartbeatAt)

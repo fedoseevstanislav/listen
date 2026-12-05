@@ -85,6 +85,13 @@ final class AudioArchiveDrain: @unchecked Sendable {
 
     deinit { timer.cancel() }
 
+    func setMicrophoneFeed(_ feed: CaptureFeed?) throws {
+        try queue.sync {
+            try mic.drain(samples: &samples, pcm: &pcm, now: .now, untilEmpty: true)
+            mic.select(feed)
+        }
+    }
+
     func setSystemFeed(_ feed: CaptureFeed?) throws {
         try queue.sync {
             try system?.drain(samples: &samples, pcm: &pcm, now: .now)

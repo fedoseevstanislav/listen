@@ -81,6 +81,10 @@ public final class WavChunkWriter {
     }
 
     private func writeHeader() throws {
+        try Self.header(dataBytes: dataBytes).withUnsafeBytes { try DurableFile.write($0, to: descriptor, at: 0) }
+    }
+
+    static func header(dataBytes: UInt32) -> Data {
         var header = Data("RIFF".utf8)
         appendLittleEndian(36 + dataBytes, to: &header)
         header.append(contentsOf: "WAVEfmt ".utf8)
@@ -93,10 +97,10 @@ public final class WavChunkWriter {
         appendLittleEndian(UInt16(16), to: &header)
         header.append(contentsOf: "data".utf8)
         appendLittleEndian(dataBytes, to: &header)
-        try header.withUnsafeBytes { try DurableFile.write($0, to: descriptor, at: 0) }
+        return header
     }
 
-    private func appendLittleEndian<T: FixedWidthInteger>(_ value: T, to data: inout Data) {
+    private static func appendLittleEndian<T: FixedWidthInteger>(_ value: T, to data: inout Data) {
         var encoded = value.littleEndian
         withUnsafeBytes(of: &encoded) { data.append(contentsOf: $0) }
     }

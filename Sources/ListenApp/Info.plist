@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleIdentifier</key>
+    <string>org.listen.app</string>
+    <key>CFBundleName</key>
+    <string>Listen</string>
+    <key>NSAudioCaptureUsageDescription</key>
+    <string>Listen records system audio when you start a meeting.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Listen records the microphone when you start a meeting.</string>
+    <key>NSCalendarsFullAccessUsageDescription</key>
+    <string>Listen reads upcoming meetings to offer recording reminders.</string>
+</dict>
+</plist>

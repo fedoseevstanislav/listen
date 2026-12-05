@@ -7,11 +7,50 @@ public protocol STTProvider: Sendable {
     func transcribe(wavURL: URL, captureMode: CaptureMode, privacyMode: Bool) async throws -> [TranscriptTurn]
     func transcribe(wavURL: URL, track: AudioTrack, captureMode: CaptureMode,
                     privacyMode: Bool) async throws -> [TranscriptTurn]
+    func transcription(wavURL: URL, track: AudioTrack, captureMode: CaptureMode,
+                       privacyMode: Bool) async throws -> STTResult
 }
 
 public extension STTProvider {
     func transcribe(wavURL: URL, captureMode: CaptureMode, privacyMode: Bool) async throws -> [TranscriptTurn] {
         try await transcribe(wavURL: wavURL, track: .mic, captureMode: captureMode, privacyMode: privacyMode)
+    }
+
+    func transcription(wavURL: URL, track: AudioTrack, captureMode: CaptureMode,
+                       privacyMode: Bool) async throws -> STTResult {
+        let turns = try await transcribe(
+            wavURL: wavURL, track: track, captureMode: captureMode, privacyMode: privacyMode
+        )
+        return STTResult(turns: turns)
+    }
+}
+
+public struct STTResult: Sendable {
+    public let turns: [TranscriptTurn]
+    public let speechModelUsed: String?
+
+    public init(turns: [TranscriptTurn], speechModelUsed: String? = nil) {
+        self.turns = turns
+        self.speechModelUsed = speechModelUsed
+    }
+}
+
+public struct STTDispatcher: Sendable {
+    private let provider: any STTProvider
+    public var id: String { provider.id }
+
+    public init(provider: any STTProvider) {
+        self.provider = provider
+    }
+
+    public func transcribe(wavURL: URL, track: AudioTrack = .mic, captureMode: CaptureMode,
+                           privacyMode: Bool) async throws -> STTResult {
+        if provider.isCloud {
+            try PrivacyGuard.assertCloudAllowed(privacyMode: privacyMode, operation: "STT:\(provider.id)")
+        }
+        return try await provider.transcription(
+            wavURL: wavURL, track: track, captureMode: captureMode, privacyMode: privacyMode
+        )
     }
 }
 
