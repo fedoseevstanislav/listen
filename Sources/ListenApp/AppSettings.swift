@@ -11,6 +11,7 @@ enum SpeechEngine: String, CaseIterable, Identifiable {
 enum NotesEngine: String, CaseIterable, Identifiable {
     case codex = "Codex CLI"
     case compatible = "OpenAI-compatible API"
+    case localLLM = "Local LLM (Ollama)"
     case local = "Local notes only"
     var id: Self { self }
 }
@@ -41,8 +42,15 @@ final class AppSettings {
         didSet { defaults.set(voiceprintMatchThreshold, forKey: "voiceprint_match_threshold") }
     }
     var codexPath: String { didSet { defaults.set(codexPath, forKey: "codexPath") } }
+    var codexModel: String { didSet { defaults.set(codexModel, forKey: "codexModel") } }
+    var codexReasoningEffort: String { didSet { defaults.set(codexReasoningEffort, forKey: "codexReasoningEffort") } }
     var compatibleEndpoint: String { didSet { defaults.set(compatibleEndpoint, forKey: "compatibleEndpoint") } }
     var compatibleModel: String { didSet { defaults.set(compatibleModel, forKey: "compatibleModel") } }
+    var localLLMEndpoint: String { didSet { defaults.set(localLLMEndpoint, forKey: "localLLMEndpoint") } }
+    var localLLMModel: String { didSet { defaults.set(localLLMModel, forKey: "localLLMModel") } }
+    var privacyModeUsesLocalLLM: Bool {
+        didSet { defaults.set(privacyModeUsesLocalLLM, forKey: "privacyModeUsesLocalLLM") }
+    }
     var googleClientID: String { didSet { defaults.set(googleClientID, forKey: "googleClientID") } }
     var appleCalendar: Bool { didSet { defaults.set(appleCalendar, forKey: "appleCalendar") } }
     let screenshotInterval: TimeInterval
@@ -74,8 +82,14 @@ final class AppSettings {
         voiceprintMatchThreshold = VoiceprintStore.thresholdRange.contains(threshold)
             ? threshold : VoiceprintStore.defaultMatchThreshold
         codexPath = defaults.string(forKey: "codexPath") ?? ""
+        codexModel = defaults.string(forKey: "codexModel") ?? ""
+        codexReasoningEffort = defaults.string(forKey: "codexReasoningEffort") ?? ""
         compatibleEndpoint = defaults.string(forKey: "compatibleEndpoint") ?? "https://api.openai.com/v1/chat/completions"
         compatibleModel = defaults.string(forKey: "compatibleModel") ?? ""
+        localLLMEndpoint = defaults.string(forKey: "localLLMEndpoint")
+            ?? LocalLoopbackLLMProvider.defaultEndpoint.absoluteString
+        localLLMModel = defaults.string(forKey: "localLLMModel") ?? LocalLoopbackLLMProvider.defaultModel
+        privacyModeUsesLocalLLM = defaults.bool(forKey: "privacyModeUsesLocalLLM")
         googleClientID = defaults.string(forKey: "googleClientID") ?? ""
         appleCalendar = defaults.bool(forKey: "appleCalendar")
         screenshotInterval = defaults.object(forKey: "screenshot_interval_sec") as? Double

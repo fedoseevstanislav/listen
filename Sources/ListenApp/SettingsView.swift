@@ -56,11 +56,8 @@ struct SettingsView: View {
                     }
                 }
                 Section("Notes & Chat") {
-                    Picker("Provider", selection: $settings.notesEngine) {
+                    Picker("Engine", selection: $settings.notesEngine) {
                         ForEach(NotesEngine.allCases) { Text($0.rawValue).tag($0) }
-                    }
-                    if settings.notesEngine == .codex {
-                        TextField("Codex Executable", text: $settings.codexPath, prompt: Text("Automatically discover"))
                     }
                     if settings.notesEngine == .compatible {
                         TextField("Chat Completions URL", text: $settings.compatibleEndpoint)
@@ -72,6 +69,27 @@ struct SettingsView: View {
                         }
                         .disabled(draft.openAIKey.isEmpty)
                     }
+                    if settings.notesEngine == .codex || settings.notesEngine == .compatible {
+                        Toggle("Use Local LLM in Privacy Mode", isOn: $settings.privacyModeUsesLocalLLM)
+                        Text("Runs on 127.0.0.1 or [::1]. Cloud providers stay blocked.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                if settings.notesEngine == .codex {
+                    Section("Codex CLI") {
+                        TextField("Codex Executable", text: $settings.codexPath, prompt: Text("Automatically discover"))
+                        TextField("Model", text: $settings.codexModel, prompt: Text("Default"))
+                        Picker("Reasoning", selection: $settings.codexReasoningEffort) {
+                            Text("Default").tag("")
+                            ForEach(["low", "medium", "high", "xhigh"], id: \.self) { effort in
+                                Text(effort).tag(effort)
+                            }
+                        }
+                    }
+                }
+                if settings.notesEngine == .localLLM || settings.privacyModeUsesLocalLLM {
+                    localLLMSettings
                 }
                 if let message = draft.credentialMessage { Text(message).foregroundStyle(.secondary) }
             }
@@ -209,6 +227,45 @@ struct SettingsView: View {
         .task {
             await model.startup()
             model.settingsDraft.exportDraft = settings.exportFolder
+        }
+    }
+
+    private var localLLMSettings: some View {
+        @Bindable var settings = model.settings
+        let validEndpoint = URL(string: settings.localLLMEndpoint).map(LoopbackEndpointValidator.isLoopback) ?? false
+        return Section("Local LLM (Loopback Only)") {
+            HStack {
+                TextField("Model", text: $settings.localLLMModel)
+                Button("Refresh") { Task { await model.refreshLocalModels() } }
+                    .controlSize(.small)
+                    .disabled(model.loadingLocalModels)
+            }
+            if !model.availableLocalModels.isEmpty {
+                Menu("Installed Models") {
+                    ForEach(model.availableLocalModels, id: \.self) { name in
+                        Button(name) { settings.localLLMModel = name }
+                    }
+                }
+            }
+            TextField("Endpoint", text: $settings.localLLMEndpoint)
+                .onChange(of: settings.localLLMEndpoint) { _, _ in
+                    model.availableLocalModels = []
+                    model.localModelsStatus = nil
+                }
+            if !validEndpoint {
+                Label("Endpoint must use 127.0.0.1 or [::1].", systemImage: "exclamationmark.triangle")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            } else if model.loadingLocalModels {
+                ProgressView("Finding local models…").controlSize(.small)
+            } else if let status = model.localModelsStatus {
+                Text(status).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        .onAppear {
+            if model.availableLocalModels.isEmpty {
+                Task { await model.refreshLocalModels() }
+            }
         }
     }
 
