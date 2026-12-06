@@ -18,6 +18,7 @@ final class SettingsDraft {
 @MainActor @Observable
 final class MeetingDocument {
     var manifest: MeetingManifest
+    var titleDraft: String?
     var notes: String
     var turns: [TranscriptTurn]
     var screenshotURLs: [URL]
@@ -26,6 +27,8 @@ final class MeetingDocument {
     var asking = false
     var enhancing = false
     var editingSpeaker = false
+    var hasAudioArchive = false
+    var reanalyzing = false
     var newPersonCluster: String?
     var newPersonName = ""
     var attendeeNames: [String] = []
@@ -104,6 +107,7 @@ final class AppModel {
     @ObservationIgnored private var triggerDeadline: Task<Void, Never>?
     @ObservationIgnored private var retentionTask: Task<Void, Never>?
     @ObservationIgnored private var noteWrites: [MeetingID: Task<Void, Never>] = [:]
+    @ObservationIgnored private var titleWrites: [MeetingID: Task<Void, Never>] = [:]
     @ObservationIgnored private var started = false
     @ObservationIgnored private var triggerRevision = 0
 
@@ -340,13 +344,20 @@ final class AppModel {
 
     func select(_ id: MeetingID?) async {
         selectedID = id
-        guard let id, documents[id] == nil, let store,
+        guard let id else { return }
+        if let document = documents[id] {
+            refreshAudioArchive(for: document)
+            return
+        }
+        guard let store,
               let manifest = meetings.first(where: { $0.meetingID == id }) else { return }
         do {
             guard let details = try await store.details(for: id, privacyMode: manifest.privacyMode) else { return }
             guard self.store === store else { return }
-            documents[id] = MeetingDocument(manifest: details.manifest, notes: details.notes, turns: details.turns,
-                                            screenshotURLs: details.screenshotURLs)
+            let document = documents[id] ?? MeetingDocument(manifest: details.manifest, notes: details.notes,
+                turns: details.turns, screenshotURLs: details.screenshotURLs)
+            documents[id] = document
+            refreshAudioArchive(for: document)
         } catch {
             self.error = "The meeting could not be opened."
         }
@@ -359,7 +370,7 @@ final class AppModel {
         error = nil
         let now = Date()
         let event = prompt?.event ?? calendar.events.first { !$0.isAllDay && $0.startsAt <= now && $0.endsAt > now }
-        let title = prompt?.event?.title ?? "Meeting · \(now.formatted(date: .omitted, time: .shortened))"
+        let title = event?.title ?? "Meeting · \(now.formatted(date: .omitted, time: .shortened))"
         let mode = captureMode
         let local = privacy || settings.speechEngine == .parakeet
         let key: String?
@@ -376,7 +387,7 @@ final class AppModel {
         let engineID = local ? "fluidaudio-parakeet-ultra" : "assemblyai-stt-3-7"
         do {
             let manifest = try await store.startMeeting(title: title, captureMode: mode,
-                                                        sttEngine: engineID, privacyMode: privacy)
+                sttEngine: engineID, privacyMode: privacy, titleSource: event == nil ? .placeholder : .calendar)
             let id = manifest.meetingID
             do { try await engine.start(id: id, mode: mode) }
             catch {
@@ -533,11 +544,17 @@ final class AppModel {
             self.error = "Transcription could not finish. The available audio and notes were kept."
         }
         let hints = await zoomHints
-        await resolveSpeakers(in: document, store: store, zoomHints: hints)
+        await resolveSpeakers(in: document, zoomHints: hints)
+        let pendingTitle = titleWrites.removeValue(forKey: id)
+        pendingTitle?.cancel()
+        await pendingTitle?.value
+        await persistTitle(document, submitting: true)
         noteWrites.removeValue(forKey: id)?.cancel()
         do {
-            document.manifest = try await store.finalizeMeeting(id, notes: document.notes, status: status)
+            updateManifest(try await store.finalizeMeeting(id, notes: document.notes, status: status), in: document)
             await refreshTranscript(document, store: store)
+            refreshAudioArchive(for: document)
+            await applyAutomaticTitle(to: document, store: store)
         } catch {
             self.error = "The meeting could not be finalized."
         }
@@ -549,6 +566,68 @@ final class AppModel {
         prompt = nil
         captureState = .idle
         scheduleTriggers()
+    }
+
+    func canEditTitle(for document: MeetingDocument) -> Bool {
+        captureState != .finalizing || activeID != document.manifest.meetingID
+    }
+
+    func editTitle(_ title: String, in document: MeetingDocument) {
+        guard canEditTitle(for: document) else { return }
+        document.titleDraft = title
+        scheduleTitleSave(document, submitting: false)
+    }
+
+    func submitTitle(for id: MeetingID) {
+        guard let document = documents[id], canEditTitle(for: document), document.titleDraft != nil else { return }
+        scheduleTitleSave(document, submitting: true)
+    }
+
+    private func scheduleTitleSave(_ document: MeetingDocument, submitting: Bool) {
+        let id = document.manifest.meetingID
+        let previous = titleWrites[id]
+        previous?.cancel()
+        titleWrites[id] = Task { [weak self] in
+            await previous?.value
+            if !submitting {
+                do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+            }
+            guard !Task.isCancelled, let self else { return }
+            await self.persistTitle(document, submitting: submitting)
+            if !Task.isCancelled { self.titleWrites.removeValue(forKey: id) }
+        }
+    }
+
+    private func persistTitle(_ document: MeetingDocument, submitting: Bool) async {
+        let manifest = document.manifest
+        guard let title = document.titleDraft, documents[manifest.meetingID] === document, let store else { return }
+        do {
+            let updated = try await store.renameMeeting(id: manifest.meetingID, privacyMode: manifest.privacyMode,
+                                                        title: title)
+            updateManifest(updated, in: document)
+            if !Task.isCancelled, document.titleDraft == title, submitting || updated.title == title {
+                document.titleDraft = nil
+            }
+        } catch MeetingStoreError.invalidTitle {
+            if submitting, !Task.isCancelled, document.titleDraft == title { document.titleDraft = nil }
+        } catch {
+            self.error = "The meeting title could not be saved."
+        }
+    }
+
+    private func applyAutomaticTitle(to document: MeetingDocument, store: MeetingStore) async {
+        let manifest = document.manifest
+        guard document.titleDraft == nil, manifest.titleSource == .placeholder else { return }
+        let dispatcher = !manifest.privacyMode && settings.notesEngine != .local ? (try? llm()) : nil
+        guard let title = await MeetingTitleGenerator.automaticTitle(for: manifest, turns: document.turns,
+            notes: document.notes, dispatcher: dispatcher) else { return }
+        do {
+            let updated = try await store.applyAutomaticTitle(title, to: manifest.meetingID,
+                                                               privacyMode: manifest.privacyMode)
+            updateManifest(updated, in: document)
+        } catch {
+            self.error = "The automatic meeting title could not be saved."
+        }
     }
 
     func editNotes(_ notes: String, in document: MeetingDocument) {
@@ -617,27 +696,54 @@ final class AppModel {
 
     private func sweepArchives() async {
         guard let sweeper else { return }
-        do { try await sweeper.sweepExpired() }
+        do {
+            try await sweeper.sweepExpired()
+            if let currentDocument { refreshAudioArchive(for: currentDocument) }
+        }
         catch { self.error = "Listen could not remove an expired audio archive." }
     }
 
-    private func resolveSpeakers(in document: MeetingDocument, store: MeetingStore, zoomHints: [String]) async {
+    private func refreshAudioArchive(for document: MeetingDocument) {
+        guard document.manifest.endedAt != nil, let paths,
+              let tracks = try? paths.archiveTracks(for: document.manifest.meetingID) else {
+            document.hasAudioArchive = false
+            return
+        }
+        document.hasAudioArchive = !tracks.isEmpty
+    }
+
+    func canReanalyzeSpeakers(for document: MeetingDocument) -> Bool {
+        document.manifest.endedAt != nil && !isRecording && canLabelSpeakers && document.hasAudioArchive
+    }
+
+    func reanalyzeSpeakers(for document: MeetingDocument) async {
+        guard canReanalyzeSpeakers(for: document), !document.reanalyzing, !document.editingSpeaker else { return }
+        document.reanalyzing = true
+        defer {
+            document.reanalyzing = false
+            refreshAudioArchive(for: document)
+        }
+        await resolveSpeakers(in: document, zoomHints: [], requiresArchive: true)
+    }
+
+    private func resolveSpeakers(in document: MeetingDocument, zoomHints: [String],
+                                 requiresArchive: Bool = false) async {
         guard let speakerResolver, let paths else { return }
         let manifest = document.manifest
         do {
-            guard let details = try await store.details(for: manifest.meetingID, privacyMode: manifest.privacyMode),
-                  !details.turns.isEmpty else { return }
-            let resolved = try await speakerResolver.resolve(
-                mode: manifest.captureMode, tracks: paths.archiveTracks(for: manifest.meetingID),
-                turns: details.turns, attendeeHints: document.attendeeNames, zoomHints: zoomHints,
+            let tracks = try paths.archiveTracks(for: manifest.meetingID)
+            if requiresArchive {
+                document.hasAudioArchive = !tracks.isEmpty
+                guard document.hasAudioArchive else { return }
+            }
+            guard let result = try await speakerResolver.resolveAndApply(to: manifest.meetingID,
+                privacyMode: manifest.privacyMode, tracks: tracks, attendeeHints: document.attendeeNames, zoomHints: zoomHints,
                 threshold: settings.voiceprintMatchThreshold
-            )
-            let updated = try await store.applyResolvedSpeakers(resolved.turns, to: manifest.meetingID,
-                                                               privacyMode: manifest.privacyMode)
-            document.manifest = updated.manifest
-            document.turns = updated.turns
-            document.clusterEmbeddings = resolved.clusterEmbeddings
-            if !resolved.failedTracks.isEmpty {
+            ), documents[manifest.meetingID] === document else { return }
+            updateManifest(result.meeting.manifest, in: document)
+            document.turns = result.meeting.turns
+            document.clusterEmbeddings = result.resolution.clusterEmbeddings
+            if !result.resolution.failedTracks.isEmpty {
                 self.error = "Speaker identification could not finish for all audio tracks. Listen kept the available transcript."
             }
         } catch {
@@ -647,7 +753,8 @@ final class AppModel {
 
     func labelSpeaker(_ cluster: String, in document: MeetingDocument, person: SpeakerProfile? = nil,
                       newName: String? = nil) async {
-        guard !document.editingSpeaker, !(changingRecording && activeID == document.manifest.meetingID),
+        guard !document.editingSpeaker, !document.reanalyzing,
+              !(changingRecording && activeID == document.manifest.meetingID),
               let voiceprints, let speakerResolver, let store else { return }
         document.editingSpeaker = true
         defer { document.editingSpeaker = false }
@@ -660,7 +767,7 @@ final class AppModel {
             let current = try await speakerResolver.relabelSpeaker(meetingID: manifest.meetingID, clusterLabel: cluster,
                 targetProfile: profile, embedding: document.clusterEmbeddings[cluster]?.vector,
                 durationSec: document.clusterEmbeddings[cluster]?.durationSec ?? 0, privacyMode: manifest.privacyMode)
-            document.manifest = current.manifest
+            updateManifest(current.manifest, in: document)
             document.turns = current.turns
             document.newPersonCluster = nil
             try await reloadPeople()
@@ -692,7 +799,7 @@ final class AppModel {
             self.error = "This name is already in People. Select the existing profile."
         } catch {
             if let updated = try? await store.details(for: manifest.meetingID, privacyMode: manifest.privacyMode) {
-                document.manifest = updated.manifest
+                updateManifest(updated.manifest, in: document)
                 document.turns = updated.turns
             }
             self.error = "Listen could not complete the speaker assignment."
@@ -733,8 +840,9 @@ final class AppModel {
         let manifest = document.manifest
         guard documents[manifest.meetingID] === document, let store else { return }
         do {
-            document.manifest = try await store.saveNotes(document.notes, for: manifest.meetingID,
-                                                          privacyMode: manifest.privacyMode)
+            let updated = try await store.saveNotes(document.notes, for: manifest.meetingID,
+                                                    privacyMode: manifest.privacyMode)
+            updateManifest(updated, in: document)
         } catch {
             self.error = "The notes could not be saved."
         }
@@ -807,8 +915,27 @@ final class AppModel {
 
     private func refreshMeetings() async {
         guard let store else { return }
-        do { meetings = try await store.listMeetings() }
+        do {
+            let listed = try await store.listMeetings()
+            guard self.store === store else { return }
+            meetings = listed.map { manifest in
+                if let current = documents[manifest.meetingID]?.manifest, current.revision > manifest.revision {
+                    return current
+                }
+                return manifest
+            }
+        }
         catch { self.error = "The meeting list could not be read." }
+    }
+
+    private func updateManifest(_ manifest: MeetingManifest, in document: MeetingDocument) {
+        let current = document.manifest
+        guard documents[manifest.meetingID] === document, manifest.revision >= current.revision,
+              current.endedAt == nil || manifest.endedAt != nil else { return }
+        document.manifest = manifest
+        if let index = meetings.firstIndex(where: { $0.meetingID == manifest.meetingID }) {
+            meetings[index] = manifest
+        }
     }
 
     private func scheduleTriggers() {

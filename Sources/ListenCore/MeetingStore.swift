@@ -6,6 +6,8 @@ public enum MeetingStoreError: Error, Equatable, Sendable {
     case invalidJournal
     case invalidScreenshot
     case invalidCompletionStatus
+    case invalidTitle
+    case invalidMarkdown
 }
 
 public struct ScreenshotFrame: Sendable {
@@ -72,6 +74,12 @@ public struct MeetingDetails: Sendable {
 }
 
 public actor MeetingStore {
+    private struct TitleUpdate: Codable {
+        let title: String
+        let source: MeetingTitleSource
+        let revision: Int
+    }
+
     private struct Journal {
         var seq = 0
         var turns: [TranscriptTurn] = []
@@ -112,6 +120,7 @@ public actor MeetingStore {
         var manifestURL: URL { directory.appendingPathComponent("manifest.json") }
         var journalURL: URL { directory.appendingPathComponent("live.jsonl") }
         var markdownURL: URL { directory.appendingPathComponent("meeting.md") }
+        var pendingTitleURL: URL { directory.appendingPathComponent(".pending-title.json") }
     }
 
     private let paths: StoragePaths
@@ -124,7 +133,7 @@ public actor MeetingStore {
     @discardableResult
     public func startMeeting(id: MeetingID = MeetingID(), title: String, captureMode: CaptureMode,
                              sttEngine: String, privacyMode: Bool = false, participants: [String] = [],
-                             at date: Date = Date()) throws -> MeetingManifest {
+                             titleSource: MeetingTitleSource? = nil, at date: Date = Date()) throws -> MeetingManifest {
         let directory = try paths.validatedDirectory(paths.meetingDirectory(id: id, privacyMode: privacyMode))
         try FileManager.default.createDirectory(at: directory.deletingLastPathComponent(),
                                                 withIntermediateDirectories: true,
@@ -133,7 +142,7 @@ public actor MeetingStore {
         guard let lock = try MeetingLock.acquire(in: directory) else { throw POSIXError(.EWOULDBLOCK) }
         var meeting = Meeting(directory: directory, lock: lock, manifest: MeetingManifest(
             id: id, title: title, startedAt: date, privacyMode: privacyMode,
-            captureMode: captureMode, sttEngine: sttEngine, participants: participants
+            captureMode: captureMode, sttEngine: sttEngine, participants: participants, titleSource: titleSource
         ))
         try writeManifest(meeting)
         let descriptor = try DurableFile.openExclusive(meeting.journalURL)
@@ -238,13 +247,19 @@ public actor MeetingStore {
             return try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
                 .compactMap { directory in
                     guard let id = MeetingID(rawValue: directory.lastPathComponent) else { return nil }
-                    return try readManifest(paths.validatedDirectory(directory), id: id, privacyMode: privacyMode)
+                    let directory = try paths.validatedDirectory(directory)
+                    if active[id]?.manifest.privacyMode == privacyMode { return try recording(id).manifest }
+                    let manifest = try readManifest(directory, id: id, privacyMode: privacyMode)
+                    if try DurableFile.existsWithoutFollowingSymlink(directory.appendingPathComponent(".pending-title.json")),
+                       let recovered = try completedMeeting(id, privacyMode: privacyMode) { return recovered.manifest }
+                    return manifest
                 }
         }.sorted { $0.startedAt > $1.startedAt }
     }
 
     public func details(for id: MeetingID, privacyMode: Bool) throws -> MeetingDetails? {
-        if let meeting = active[id], meeting.manifest.privacyMode == privacyMode {
+        if active[id]?.manifest.privacyMode == privacyMode {
+            let meeting = try recording(id)
             return try MeetingDetails(manifest: meeting.manifest, notes: savedNotes(meeting),
                                       turns: meeting.journal.turns, screenshotURLs: screenshotURLs(in: meeting))
         }
@@ -272,8 +287,74 @@ public actor MeetingStore {
     }
 
     @discardableResult
+    public func renameMeeting(id: MeetingID, privacyMode: Bool, title: String) throws -> MeetingManifest {
+        try renameMeeting(id: id, privacyMode: privacyMode, title: title, source: .manual)
+    }
+
+    @discardableResult
+    public func applyAutomaticTitle(_ title: String, to id: MeetingID, privacyMode: Bool) throws -> MeetingManifest {
+        try renameMeeting(id: id, privacyMode: privacyMode, title: title, source: .automatic)
+    }
+
+    private func renameMeeting(id: MeetingID, privacyMode: Bool, title: String,
+                               source: MeetingTitleSource) throws -> MeetingManifest {
+        guard let title = MeetingTitleGenerator.sanitizedTitle(title) else { throw MeetingStoreError.invalidTitle }
+        let isActive = active[id]?.manifest.privacyMode == privacyMode
+        guard var meeting = try (isActive ? recording(id) : completedMeeting(id, privacyMode: privacyMode)) else {
+            throw MeetingStoreError.notRecording
+        }
+        let lock = meeting.lock
+        return try withExtendedLifetime(lock) {
+            if source == .automatic, meeting.manifest.titleSource != .placeholder { return meeting.manifest }
+            if meeting.manifest.title == title, meeting.manifest.titleSource == source { return meeting.manifest }
+            let update = TitleUpdate(title: title, source: source, revision: meeting.manifest.revision + 1)
+            let markdown = try markdownRenaming(meeting, to: title)
+            // The lock serializes store readers and writers. The durable intent lets either replacement be replayed.
+            try DurableFile.replace(meeting.pendingTitleURL, with: Self.encoder().encode(update))
+            try publishTitle(update, markdown: markdown, in: &meeting)
+            if isActive { active[id] = meeting }
+            return meeting.manifest
+        }
+    }
+
+    private func resumeTitleUpdate(in meeting: inout Meeting) throws {
+        guard let data = try DurableFile.readIfPresent(meeting.pendingTitleURL) else { return }
+        let update = try Self.decoder().decode(TitleUpdate.self, from: data)
+        let markdown = try markdownRenaming(meeting, to: update.title)
+        try publishTitle(update, markdown: markdown, in: &meeting)
+    }
+
+    private func publishTitle(_ update: TitleUpdate, markdown: Data, in meeting: inout Meeting) throws {
+        meeting.manifest.title = update.title
+        meeting.manifest.titleSource = update.source
+        meeting.manifest.revision = update.revision
+        try DurableFile.replace(meeting.markdownURL, with: markdown)
+        try writeManifest(meeting)
+        if unlink(meeting.pendingTitleURL.path) != 0, errno != ENOENT { throw DurableFile.error() }
+    }
+
+    private func markdownRenaming(_ meeting: Meeting, to title: String) throws -> Data {
+        guard let data = try DurableFile.readIfPresent(meeting.markdownURL) else {
+            var renamed = meeting
+            renamed.manifest.title = title
+            return try markdownData(renamed, notes: savedNotes(meeting))
+        }
+        guard var markdown = String(data: data, encoding: .utf8), markdown.hasPrefix("---\n"),
+              let headerEnd = markdown.range(of: "\n---\n") else { throw MeetingStoreError.invalidMarkdown }
+        let titleLine = "\ntitle: \(try Self.yamlString(title))"
+        if let start = markdown[..<headerEnd.lowerBound].range(of: "\ntitle:"),
+           let end = markdown[start.upperBound...].firstIndex(of: "\n") {
+            markdown.replaceSubrange(start.lowerBound..<end, with: titleLine)
+        } else {
+            markdown.insert(contentsOf: titleLine, at: headerEnd.lowerBound)
+        }
+        return Data(markdown.utf8)
+    }
+
+    @discardableResult
     public func saveNotes(_ notes: String, for id: MeetingID, privacyMode: Bool) throws -> MeetingManifest {
-        if var meeting = active[id], meeting.manifest.privacyMode == privacyMode {
+        if active[id]?.manifest.privacyMode == privacyMode {
+            var meeting = try recording(id)
             guard try savedNotes(meeting) != notes else { return meeting.manifest }
             let draft = try draftURL(id)
             try FileManager.default.createDirectory(at: draft.deletingLastPathComponent(),
@@ -333,7 +414,7 @@ public actor MeetingStore {
     private func updateSpeakers(in id: MeetingID, privacyMode: Bool, publishWhileRecording: Bool = false,
                                 updates: ([TranscriptTurn]) -> [TranscriptTurn]) throws -> MeetingDetails {
         let isActive = active[id]?.manifest.privacyMode == privacyMode
-        guard var meeting = try (isActive ? active[id] : completedMeeting(id, privacyMode: privacyMode)) else {
+        guard var meeting = try (isActive ? recording(id) : completedMeeting(id, privacyMode: privacyMode)) else {
             throw MeetingStoreError.notRecording
         }
         _ = try paths.validatedDirectory(meeting.directory)
@@ -396,6 +477,7 @@ public actor MeetingStore {
               manifest.status == .final || manifest.status == .failed else { return nil }
         var meeting = Meeting(directory: directory, lock: lock, manifest: manifest)
         meeting.journal = try readJournal(meeting.journalURL)
+        try resumeTitleUpdate(in: &meeting)
         try publishSpeakerAmendments(&meeting)
         return meeting
     }
@@ -465,7 +547,8 @@ public actor MeetingStore {
         guard CaptureStateMachine.recoveryState(for: manifest.status) == .finalizing else { return nil }
         var meeting = Meeting(directory: directory, lock: lock, manifest: manifest)
         meeting.journal = try readJournal(meeting.journalURL)
-        meeting.manifest.revision = max(manifest.revision, meeting.journal.revision)
+        try resumeTitleUpdate(in: &meeting)
+        meeting.manifest.revision = max(meeting.manifest.revision, meeting.journal.revision)
         if meeting.journal.seq == 0 {
             try append(.start(.init(meetingID: id, title: manifest.title, captureMode: manifest.captureMode,
                                     sttEngine: manifest.sttEngine)), at: manifest.startedAt, to: &meeting)
@@ -527,10 +610,14 @@ public actor MeetingStore {
     }
 
     private func recording(_ id: MeetingID) throws -> Meeting {
-        guard let meeting = active[id], meeting.manifest.status == .recording else {
+        guard var meeting = active[id], meeting.manifest.status == .recording else {
             throw MeetingStoreError.notRecording
         }
         _ = try paths.validatedDirectory(meeting.directory)
+        if try DurableFile.existsWithoutFollowingSymlink(meeting.pendingTitleURL) {
+            try resumeTitleUpdate(in: &meeting)
+            active[id] = meeting
+        }
         return meeting
     }
 
@@ -594,6 +681,10 @@ public actor MeetingStore {
     }
 
     private func writeMarkdown(_ meeting: Meeting, notes: String) throws {
+        try DurableFile.replace(meeting.markdownURL, with: markdownData(meeting, notes: notes))
+    }
+
+    private func markdownData(_ meeting: Meeting, notes: String) throws -> Data {
         let manifest = meeting.manifest
         let started = ISO8601DateFormatter().string(from: manifest.startedAt)
         let participants = try manifest.participants.map(Self.yamlString).joined(separator: ", ")
@@ -601,6 +692,7 @@ public actor MeetingStore {
             "---",
             "source: listen",
             "document_id: '\(manifest.meetingID)'",
+            "title: \(try Self.yamlString(manifest.title))",
             "meeting_date: '\(started.prefix(10))'",
             "started_at: '\(started)'",
             "stt_engine: \(try Self.yamlString(manifest.sttEngine))",
@@ -618,7 +710,7 @@ public actor MeetingStore {
             let speaker = Self.singleLine(turn.speaker).replacingOccurrences(of: ":", with: "꞉")
             return "\(speaker): \(Self.singleLine(turn.text))"
         }
-        try DurableFile.replace(meeting.markdownURL, with: Data((lines.joined(separator: "\n") + "\n").utf8))
+        return Data((lines.joined(separator: "\n") + "\n").utf8)
     }
 
     private static func yamlString(_ value: String) throws -> String {

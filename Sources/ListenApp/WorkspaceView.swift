@@ -4,6 +4,11 @@ import SwiftUI
 
 struct WorkspaceView: View {
     @Bindable var model: AppModel
+    @FocusState private var focusedTitle: MeetingID?
+
+    init(model: AppModel) {
+        self.model = model
+    }
 
     var body: some View {
         let chatBlocked = model.currentDocument.map { model.aiBlocked(for: $0) } ?? false
@@ -140,6 +145,9 @@ struct WorkspaceView: View {
             TitlebarSeparatorHider().frame(width: 0, height: 0)
         }
         .task(id: model.selectedID) { await model.select(model.selectedID) }
+        .onChange(of: focusedTitle) { previous, _ in
+            if let previous { model.submitTitle(for: previous) }
+        }
         .onChange(of: chatBlocked) { _, blocked in
             if blocked { model.showChat = false }
         }
@@ -303,7 +311,15 @@ struct WorkspaceView: View {
     private func editor(_ document: MeetingDocument) -> some View {
         VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 5) {
-                Text(document.manifest.title).font(.largeTitle.weight(.semibold))
+                TextField("Meeting Title", text: Binding(
+                    get: { document.titleDraft ?? document.manifest.title },
+                    set: { model.editTitle($0, in: document) }
+                ))
+                .font(.largeTitle.weight(.semibold))
+                .textFieldStyle(.plain)
+                .focused($focusedTitle, equals: document.manifest.meetingID)
+                .disabled(!model.canEditTitle(for: document))
+                .onSubmit { model.submitTitle(for: document.manifest.meetingID) }
                 Text(document.manifest.startedAt.formatted(date: .long, time: .shortened))
                     .font(.callout)
                     .foregroundStyle(.secondary)
@@ -318,6 +334,17 @@ struct WorkspaceView: View {
                     Label("Cloud AI blocked", systemImage: "lock.fill").font(.caption).foregroundStyle(.secondary)
                 }
                 if document.enhancing { ProgressView().controlSize(.small) }
+                if model.canReanalyzeSpeakers(for: document) {
+                    Button("Re-analyze Speakers", systemImage: "arrow.clockwise") {
+                        Task { await model.reanalyzeSpeakers(for: document) }
+                    }
+                    .buttonStyle(.borderless)
+                    .controlSize(.small)
+                    .disabled(document.reanalyzing || document.editingSpeaker)
+                    if document.reanalyzing {
+                        ProgressView().controlSize(.small).accessibilityLabel("Re-analyzing speakers")
+                    }
+                }
                 if model.canControlScreenCapture(for: document) {
                     screenCaptureMenu
                 }
@@ -463,7 +490,7 @@ struct WorkspaceView: View {
         .menuStyle(.borderlessButton)
         .fixedSize()
         .font(.caption.weight(.semibold))
-        .disabled(!model.canLabelSpeakers || document.editingSpeaker
+        .disabled(!model.canLabelSpeakers || document.editingSpeaker || document.reanalyzing
                   || (document.manifest.endedAt == nil && model.changingRecording))
     }
 }

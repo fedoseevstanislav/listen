@@ -22,12 +22,21 @@ struct LLMProviderTests {
 
     private actor Transport: HTTPTransport {
         private(set) var requests: [URLRequest] = []
+        private let reply: String
+        private let statusCode: Int
+
+        init(reply: String = "Recorded decision.", statusCode: Int = 200) {
+            self.reply = reply
+            self.statusCode = statusCode
+        }
 
         func send(_ request: URLRequest, uploadingFile file: URL?) throws -> (Data, HTTPURLResponse) {
             requests.append(request)
             let url = try #require(request.url)
-            let response = try #require(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil))
-            return (Data(#"{"choices":[{"message":{"content":"Recorded decision."}}]}"#.utf8), response)
+            let response = try #require(HTTPURLResponse(url: url, statusCode: statusCode,
+                                                       httpVersion: nil, headerFields: nil))
+            let data = try JSONSerialization.data(withJSONObject: ["choices": [["message": ["content": reply]]]])
+            return (data, response)
         }
     }
 
@@ -49,9 +58,74 @@ struct LLMProviderTests {
                 try await dispatcher.chat(question: "What changed?", history: [], transcript: "Speech",
                                           notes: "Draft", privacyMode: true)
             }
+            await #expect(throws: PrivacyModeBlockedError.self) {
+                try await dispatcher.suggestTitle(transcript: "Speech", notes: "Draft", privacyMode: true)
+            }
+            await #expect(throws: PrivacyModeBlockedError.self) {
+                try await provider.suggestTitle(transcript: "Speech", notes: "Draft", privacyMode: true)
+            }
         }
         #expect(await runner.calls.isEmpty)
         #expect(await transport.requests.isEmpty)
+    }
+
+    @Test
+    func cloudTitleProvidersReturnCleanTitle() async throws {
+        let runner = Runner(reply: ####"{"type":"item.completed","item":{"type":"agent_message","text":"### **\"Release\nPlanning Review\"**"}}"####)
+        let transport = Transport(reply: "\n### **“Release\nPlanning Review”**\n")
+        let codex = CodexCLIProvider(executable: .temporaryDirectory.appendingPathComponent("codex"), runner: runner)
+        let compatible = OpenAICompatibleLLMProvider(apiKey: "fixture", model: "fixture", transport: transport)
+        #expect(try await codex.suggestTitle(transcript: "Speech", notes: "Draft", privacyMode: false)
+                == "Release Planning Review")
+        #expect(try await compatible.suggestTitle(transcript: "Speech", notes: "Draft", privacyMode: false)
+                == "Release Planning Review")
+        let call = try #require(await runner.calls.first)
+        #expect(call.prompt.contains("3–6 word meeting title"))
+        #expect(call.prompt.contains("<notes>\nDraft\n</notes>"))
+        #expect(call.prompt.contains("<transcript>\nSpeech\n</transcript>"))
+        #expect(await transport.requests.count == 1)
+    }
+
+    @Test(arguments: [false, true])
+    func autoTitleUsesCloudOnlyForStandardPlaceholder(privacyMode: Bool) async throws {
+        let transport = Transport(reply: "Release Planning Review")
+        let dispatcher = LLMDispatcher(provider: OpenAICompatibleLLMProvider(
+            apiKey: "fixture", model: "fixture", transport: transport
+        ))
+        let turns = [TranscriptTurn(startSec: 0, endSec: 2, track: .mic, speaker: "Me",
+                                    speakerSource: .trackDefault, text: "review the release schedule.")]
+        let sources: [MeetingTitleSource?] = [.calendar, .manual, .automatic, nil, .placeholder]
+        for source in sources {
+            let meeting = MeetingManifest(id: MeetingID(), title: "Meeting · 13:21", startedAt: Date(),
+                privacyMode: privacyMode, captureMode: .offlineRoom, sttEngine: "fixture", participants: [],
+                titleSource: source)
+            let title = await MeetingTitleGenerator.automaticTitle(for: meeting, turns: turns, notes: "Draft",
+                                                                   dispatcher: dispatcher)
+            if source == .placeholder {
+                #expect(title == (privacyMode ? "review the release schedule" : "Release Planning Review"))
+            } else {
+                #expect(title == nil)
+            }
+        }
+        #expect(await transport.requests.count == (privacyMode ? 0 : 1))
+    }
+
+    @Test(arguments: [200, 503])
+    func autoTitleFallsBackOnEmptyReplyOrCloudError(statusCode: Int) async {
+        let transport = Transport(reply: "## ** \n", statusCode: statusCode)
+        let dispatcher = LLMDispatcher(provider: OpenAICompatibleLLMProvider(
+            apiKey: "fixture", model: "fixture", transport: transport
+        ))
+        let meeting = MeetingManifest(id: MeetingID(), title: "Meeting · 13:21", startedAt: Date(),
+            privacyMode: false, captureMode: .offlineRoom, sttEngine: "fixture", participants: [],
+            titleSource: .placeholder)
+        let turns = [TranscriptTurn(startSec: 0, endSec: 2, track: .mic, speaker: "Me",
+                                    speakerSource: .trackDefault, text: "Well, review the release schedule.")]
+        #expect(await MeetingTitleGenerator.automaticTitle(for: meeting, turns: turns, notes: "",
+            dispatcher: dispatcher) == "review the release schedule")
+        #expect(await transport.requests.count == 1)
+        #expect(await MeetingTitleGenerator.automaticTitle(for: meeting, turns: turns, notes: "",
+            dispatcher: nil) == "review the release schedule")
     }
 
     @Test

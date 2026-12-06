@@ -90,6 +90,55 @@ struct HybridSpeakerResolverTests {
         }
     }
 
+    @Test(arguments: [false, true])
+    func reanalyzesFinalizedArchiveUsingNewlyEnrolledVoiceprint(privacyMode: Bool) async throws {
+        let fixture = TestPaths()
+        defer { fixture.remove() }
+        let paths = try fixture.make()
+        let store = MeetingStore(paths: paths)
+        let voiceprints = try VoiceprintStore(paths: paths)
+        let diarizer = Diarizer()
+        let resolver = HybridSpeakerResolver(diarizer: diarizer, voiceprints: voiceprints, meetings: store)
+        let started = try await store.startMeeting(title: "Release review", captureMode: .offlineRoom,
+                                                   sttEngine: "fixture", privacyMode: privacyMode)
+        let id = started.meetingID
+        let writer = try WavChunkWriter(paths: paths, id: id, track: .mic)
+        let samples = [Int16](repeating: 8_000, count: 3 * WavChunkWriter.sampleRate)
+        try samples.withUnsafeBufferPointer { try writer.append($0) }
+        try writer.close()
+        let turn = try #require(turns().first)
+        try await store.appendTurn(turn, to: id)
+        let tracks = try paths.archiveTracks(for: id)
+        #expect(Set(tracks.keys) == [.mic])
+
+        let initial = try #require(try await resolver.resolveAndApply(to: id, privacyMode: privacyMode,
+                                                                     tracks: tracks, zoomHints: []))
+        #expect(initial.meeting.manifest.participants == ["Speaker S1"])
+        try await store.finalizeMeeting(id, notes: "Original notes")
+        let edited = try await store.saveNotes("## Decisions\n\nKeep this later edit.", for: id, privacyMode: privacyMode)
+        let person = try await voiceprints.createProfile(displayName: "New speaker")
+        try await voiceprints.enrollSample(profileID: person.id, vector: Self.vector, durationSec: 3)
+
+        let refreshed = try #require(try await resolver.resolveAndApply(to: id, privacyMode: privacyMode,
+            tracks: paths.archiveTracks(for: id), zoomHints: []))
+        #expect(await diarizer.tracks == [.mic, .mic])
+        #expect(refreshed.meeting.turns.first?.speaker == "New speaker")
+        #expect(refreshed.meeting.turns.first?.speakerSource == .voiceprint)
+        #expect(refreshed.meeting.notes == "## Decisions\n\nKeep this later edit.")
+        let directory = paths.meetingDirectory(id: id, privacyMode: privacyMode)
+        let manifest = try MeetingStore.decoder().decode(MeetingManifest.self,
+            from: Data(contentsOf: directory.appendingPathComponent("manifest.json")))
+        #expect(manifest.title == started.title)
+        #expect(manifest.revision == edited.revision + 1)
+        #expect(manifest.participants == ["New speaker"])
+        #expect(manifest.endedAt == edited.endedAt && manifest.status == .final)
+        let markdown = try String(contentsOf: directory.appendingPathComponent("meeting.md"), encoding: .utf8)
+        #expect(markdown.contains("## Decisions\n\nKeep this later edit."))
+        #expect(markdown.contains("New speaker: Local"))
+        #expect(!markdown.contains("Speaker S1"))
+        if privacyMode { #expect(!FileManager.default.fileExists(atPath: paths.exportRoot.path)) }
+    }
+
     @Test(arguments: CaptureMode.allCases)
     func routesCaptureModes(mode: CaptureMode) async throws {
         let fixture = TestPaths()

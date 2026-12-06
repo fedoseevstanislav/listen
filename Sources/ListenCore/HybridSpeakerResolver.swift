@@ -51,6 +51,18 @@ public struct HybridSpeakerResolver: Sendable {
         public let failedTracks: Set<AudioTrack>
     }
 
+    public func resolveAndApply(to id: MeetingID, privacyMode: Bool, tracks: [AudioTrack: URL],
+                                attendeeHints: [String] = [], zoomHints: [String],
+                                threshold: Double = VoiceprintStore.defaultMatchThreshold)
+        async throws -> (meeting: MeetingDetails, resolution: Resolution)? {
+        guard let meeting = try await meetings.details(for: id, privacyMode: privacyMode),
+              !meeting.turns.isEmpty else { return nil }
+        let resolution = try await resolve(mode: meeting.manifest.captureMode, tracks: tracks, turns: meeting.turns,
+                                           attendeeHints: attendeeHints, zoomHints: zoomHints, threshold: threshold)
+        let updated = try await meetings.applyResolvedSpeakers(resolution.turns, to: id, privacyMode: privacyMode)
+        return (updated, resolution)
+    }
+
     public func resolve(mode: CaptureMode, tracks: [AudioTrack: URL], turns: [TranscriptTurn],
                         attendeeHints: [String] = [], zoomHints: [String]? = nil,
                         threshold: Double = VoiceprintStore.defaultMatchThreshold) async throws -> Resolution {

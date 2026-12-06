@@ -60,10 +60,15 @@ public enum AudioTrack: String, Codable, CaseIterable, Sendable {
     case mic, system, mixed
 }
 
+public enum MeetingTitleSource: String, Codable, Sendable {
+    case placeholder, calendar, manual, automatic
+}
+
 public struct MeetingManifest: Codable, Sendable {
     public private(set) var schemaVersion = 1
     public let meetingID: MeetingID
-    public let title: String
+    public internal(set) var title: String
+    public internal(set) var titleSource: MeetingTitleSource?
     public let startedAt: Date
     public internal(set) var endedAt: Date?
     public let privacyMode: Bool
@@ -77,9 +82,10 @@ public struct MeetingManifest: Codable, Sendable {
     public internal(set) var heartbeatAt: Date
 
     init(id: MeetingID, title: String, startedAt: Date, privacyMode: Bool, captureMode: CaptureMode,
-         sttEngine: String, participants: [String]) {
+         sttEngine: String, participants: [String], titleSource: MeetingTitleSource? = nil) {
         meetingID = id
         self.title = title
+        self.titleSource = titleSource
         self.startedAt = startedAt
         endedAt = nil
         self.privacyMode = privacyMode
@@ -95,6 +101,7 @@ public struct MeetingManifest: Codable, Sendable {
         case schemaVersion = "schema_version"
         case meetingID = "meeting_id"
         case title
+        case titleSource = "title_source"
         case startedAt = "started_at"
         case endedAt = "ended_at"
         case privacyMode = "privacy_mode"
@@ -112,6 +119,7 @@ public struct MeetingManifest: Codable, Sendable {
         try container.encode(schemaVersion, forKey: .schemaVersion)
         try container.encode(meetingID, forKey: .meetingID)
         try container.encode(title, forKey: .title)
+        try container.encodeIfPresent(titleSource, forKey: .titleSource)
         try container.encode(startedAt, forKey: .startedAt)
         try container.encode(endedAt, forKey: .endedAt)
         try container.encode(privacyMode, forKey: .privacyMode)

@@ -115,6 +115,7 @@ struct MeetingStoreTests {
         ---
         source: listen
         document_id: '\(id)'
+        title: 'Example meeting'
         meeting_date: '2023-11-14'
         started_at: '2023-11-14T22:13:20Z'
         stt_engine: 'engine'
