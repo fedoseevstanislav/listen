@@ -192,10 +192,18 @@ public struct CodexCLIProvider: LLMProvider {
     public let id = "codex-cli"
     public let isCloud = true
     private let executable: URL?
+    private let model: String
+    private let reasoningEffort: String?
     private let runner: any ProcessRunner
 
-    public init(executable: URL? = nil, timeout: TimeInterval = 120, runner: (any ProcessRunner)? = nil) {
+    public init(executable: URL? = nil, timeout: TimeInterval = 120, model: String? = nil,
+                reasoningEffort: String? = nil, runner: (any ProcessRunner)? = nil) {
         self.executable = executable
+        self.model = model?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let effort = reasoningEffort?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.reasoningEffort = effort.flatMap {
+            ["none", "minimal", "low", "medium", "high", "xhigh", "max"].contains($0) ? $0 : nil
+        }
         self.runner = runner ?? FoundationProcessRunner(timeout: timeout)
     }
 
@@ -239,13 +247,16 @@ public struct CodexCLIProvider: LLMProvider {
         try PrivacyGuard.assertCloudAllowed(privacyMode: privacyMode, operation: "LLM:\(id)")
         try Task.checkCancellation()
         guard let executable = executable ?? Self.discoverExecutable() else { throw LLMError.executableNotFound }
-        let result = try await runner.run(executable: executable, arguments: [
+        var arguments = [
             "--ask-for-approval", "never", "exec", "--sandbox", "read-only", "--skip-git-repo-check",
             "--ephemeral", "--ignore-user-config", "--ignore-rules",
             "-c", "agents.enabled=false", "-c", "mcp_servers={}",
             "--disable", "shell_tool", "--disable", "unified_exec", "--disable", "apps", "--disable", "sleep_tool",
-            "--json", "-",
-        ], stdin: Data(prompt.utf8))
+        ]
+        if !model.isEmpty { arguments += ["-m", model] }
+        if let reasoningEffort { arguments += ["-c", "model_reasoning_effort=\(reasoningEffort)"] }
+        arguments += ["--json", "-"]
+        let result = try await runner.run(executable: executable, arguments: arguments, stdin: Data(prompt.utf8))
         try Task.checkCancellation()
         guard result.stdout.count <= FoundationProcessRunner.stdoutLimit else { throw LLMError.processOutputLimit }
         guard result.status == 0 else { throw LLMError.processFailed(result.status) }

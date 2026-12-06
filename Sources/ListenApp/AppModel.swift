@@ -72,6 +72,9 @@ final class AppModel {
         }
     }
     var error: String?
+    var availableLocalModels: [String] = []
+    var localModelsStatus: String?
+    private(set) var loadingLocalModels = false
     private(set) var exportError: String?
     private(set) var changingRecording = false
     private(set) var isPaused = false
@@ -742,8 +745,9 @@ final class AppModel {
 
     private func applyAutomaticTitle(to document: MeetingDocument, store: MeetingStore) async {
         let manifest = document.manifest
-        guard document.titleDraft == nil, manifest.titleSource == .placeholder else { return }
-        let dispatcher = !manifest.privacyMode && settings.notesEngine != .local ? (try? llm()) : nil
+        guard document.titleDraft == nil, manifest.titleSource == .placeholder, !aiBlocked(for: document),
+              let dispatcher = try? llm(forPrivacyMode: manifest.privacyMode),
+              dispatcher.supportsGeneration else { return }
         guard let title = await MeetingTitleGenerator.automaticTitle(for: manifest, turns: document.turns,
             notes: document.notes, dispatcher: dispatcher) else { return }
         do {
@@ -766,19 +770,64 @@ final class AppModel {
         }
     }
 
+    func refreshLocalModels() async {
+        guard !loadingLocalModels else { return }
+        let configuredEndpoint = settings.localLLMEndpoint
+        availableLocalModels = []
+        localModelsStatus = nil
+        guard let endpoint = URL(string: configuredEndpoint), LoopbackEndpointValidator.isLoopback(endpoint) else {
+            localModelsStatus = "Endpoint must use 127.0.0.1 or [::1]."
+            return
+        }
+
+        loadingLocalModels = true
+        defer { loadingLocalModels = false }
+        do {
+            let models = try await LocalLoopbackLLMProvider.listInstalledModels(endpoint: endpoint)
+            guard settings.localLLMEndpoint == configuredEndpoint else { return }
+            availableLocalModels = models
+            switch models.count {
+            case 0: localModelsStatus = "No local models found."
+            case 1: localModelsStatus = "1 local model found."
+            default: localModelsStatus = "\(models.count) local models found."
+            }
+        } catch {
+            guard settings.localLLMEndpoint == configuredEndpoint else { return }
+            localModelsStatus = error is URLError
+                ? "Could not reach the local LLM endpoint."
+                : "Could not list models at the local LLM endpoint."
+        }
+    }
+
+    private func aiRoute(forPrivacyMode privacyMode: Bool) -> PrivacyAIRoute {
+        resolveAIRoute(primaryIsLocalOnly: settings.notesEngine == .local,
+                       primaryIsLocalLLM: settings.notesEngine == .localLLM,
+                       privacyMode: privacyMode, privacyModeUsesLocalLLM: settings.privacyModeUsesLocalLLM)
+    }
+
+    func usesLocalLLM(forPrivacyMode privacyMode: Bool) -> Bool {
+        aiRoute(forPrivacyMode: privacyMode) == .localLoopback
+    }
+
     func aiBlocked(for document: MeetingDocument) -> Bool {
-        document.manifest.privacyMode && settings.notesEngine != .local
+        aiRoute(forPrivacyMode: document.manifest.privacyMode) == .blockedCloud
+    }
+
+    func aiDisabledLocalOnly(for document: MeetingDocument) -> Bool {
+        aiRoute(forPrivacyMode: document.manifest.privacyMode) == .localNotesOnly
     }
 
     func enhance(_ document: MeetingDocument) async {
         guard !document.enhancing, !aiBlocked(for: document) else { return }
         let original = document.notes
+        let privacyMode = document.manifest.privacyMode
+        let localEndpoint = usesLocalLLM(forPrivacyMode: privacyMode) ? settings.localLLMEndpoint : nil
         document.enhancing = true
         defer { document.enhancing = false }
         do {
-            let updated = try await llm().enhanceNotes(
+            let updated = try await llm(forPrivacyMode: privacyMode).enhanceNotes(
                 rawNotes: original, transcript: document.transcript, title: document.manifest.title,
-                privacyMode: document.manifest.privacyMode
+                privacyMode: privacyMode
             )
             if document.notes == original {
                 document.notes = updated
@@ -787,23 +836,26 @@ final class AppModel {
                 error = "Notes changed during enhancement. Run it again to include your edits."
             }
         } catch {
-            self.error = aiFailure(error)
+            self.error = aiFailure(error, localEndpoint: localEndpoint)
         }
     }
 
     func ask(_ question: String, in document: MeetingDocument) async {
         let question = question.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !question.isEmpty, !document.asking, !aiBlocked(for: document) else { return }
+        let privacyMode = document.manifest.privacyMode
+        let localEndpoint = usesLocalLLM(forPrivacyMode: privacyMode) ? settings.localLLMEndpoint : nil
         document.asking = true
         defer { document.asking = false }
         do {
-            let answer = try await llm().chat(question: question, history: document.chat,
-                                              transcript: document.transcript, notes: document.notes,
-                                              privacyMode: document.manifest.privacyMode)
+            let answer = try await llm(forPrivacyMode: privacyMode).chat(
+                question: question, history: document.chat, transcript: document.transcript,
+                notes: document.notes, privacyMode: privacyMode
+            )
             document.chat += [ChatMessage(role: .user, content: question),
                               ChatMessage(role: .assistant, content: answer)]
         } catch {
-            self.error = aiFailure(error)
+            self.error = aiFailure(error, localEndpoint: localEndpoint)
         }
     }
 
@@ -1003,15 +1055,23 @@ final class AppModel {
         }
     }
 
-    private func llm() throws -> LLMDispatcher {
-        switch settings.notesEngine {
-        case .local:
+    func llm(forPrivacyMode privacyMode: Bool = false) throws -> LLMDispatcher {
+        let route = aiRoute(forPrivacyMode: privacyMode)
+        try PrivacyGuard.assertCloudAllowed(privacyMode: route == .blockedCloud, operation: "Notes and chat")
+        switch route {
+        case .localLoopback:
+            guard let endpoint = URL(string: settings.localLLMEndpoint) else { throw LLMError.insecureEndpoint }
+            let url = try LoopbackEndpointValidator.validated(endpoint)
+            return LLMDispatcher(provider: LocalLoopbackLLMProvider(model: settings.localLLMModel, endpoint: url))
+        case .localNotesOnly:
             return LLMDispatcher(provider: LocalNotesOnlyProvider())
-        case .codex:
-            let path = (settings.codexPath as NSString).expandingTildeInPath
-            let configured = path.isEmpty ? nil : URL(fileURLWithPath: path)
-            return LLMDispatcher(provider: CodexCLIProvider(executable: configured))
-        case .compatible:
+        case .cloudPrimary, .blockedCloud:
+            if settings.notesEngine == .codex {
+                let path = (settings.codexPath as NSString).expandingTildeInPath
+                let configured = path.isEmpty ? nil : URL(fileURLWithPath: path)
+                return LLMDispatcher(provider: CodexCLIProvider(executable: configured, model: settings.codexModel,
+                                                                reasoningEffort: settings.codexReasoningEffort))
+            }
             guard let endpoint = URL(string: settings.compatibleEndpoint),
                   let key = try settings.secret("openai-compatible") ?? ProcessInfo.processInfo.environment["OPENAI_API_KEY"],
                   !key.isEmpty, !settings.compatibleModel.isEmpty else {
@@ -1024,18 +1084,32 @@ final class AppModel {
 
     private enum AppError: Error { case configureCompatibleEngine }
 
-    private func aiFailure(_ error: any Error) -> String {
+    private func aiFailure(_ error: any Error, localEndpoint: String?) -> String {
         if error is PrivacyModeBlockedError { return "Cloud AI is blocked for this private meeting." }
         if error is AppError { return "Set the API endpoint, model and key in Settings." }
         if let error = error as? LLMError {
             switch error {
             case .executableNotFound: return "Set the Codex executable path in Settings."
             case .localChatUnavailable: return "Transcript chat requires an AI engine."
-            case .insecureEndpoint: return "The API endpoint requires HTTPS."
+            case .insecureEndpoint:
+                return localEndpoint == nil ? "The API endpoint requires HTTPS."
+                    : "Local LLM endpoint must use 127.0.0.1 or [::1]."
             case .processTimedOut: return "The Codex request timed out."
             case .processOutputLimit: return "The Codex response exceeded the output limit."
             default: break
             }
+        }
+        if let localEndpoint {
+            if let error = error as? URLError {
+                switch error.code {
+                case .cannotConnectToHost, .cannotFindHost, .networkConnectionLost, .notConnectedToInternet:
+                    let host = URL(string: localEndpoint)?.host ?? "127.0.0.1"
+                    return "Could not reach local LLM on \(host). Make sure Ollama is running."
+                case .timedOut: return "The local LLM request timed out."
+                default: break
+                }
+            }
+            return "The local LLM request could not finish. Check the endpoint and model in Settings."
         }
         return "The AI request could not finish. Check the engine configuration and sign-in."
     }

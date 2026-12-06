@@ -388,7 +388,7 @@ struct WorkspaceView: View {
             Task { await model.enhance(document) }
         }
         .controlSize(.small)
-        .disabled(document.enhancing || model.aiBlocked(for: document) || model.settings.notesEngine == .local)
+        .disabled(document.enhancing || model.aiBlocked(for: document) || model.aiDisabledLocalOnly(for: document))
         if model.aiBlocked(for: document) {
             Label("Cloud AI blocked", systemImage: "lock.fill").font(.caption).foregroundStyle(.secondary)
         }
@@ -687,7 +687,7 @@ private struct TranscriptChat: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Chat with Transcript").font(.headline)
-            if model.settings.notesEngine == .local {
+            if model.aiDisabledLocalOnly(for: document) {
                 Text("Choose an AI engine in Settings to use chat.")
                     .font(.callout)
                     .foregroundStyle(.secondary)

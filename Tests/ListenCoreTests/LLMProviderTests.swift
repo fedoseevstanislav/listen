@@ -81,13 +81,15 @@ struct LLMProviderTests {
                 == "Release Planning Review")
         let call = try #require(await runner.calls.first)
         #expect(call.prompt.contains("3–6 word meeting title"))
+        #expect(call.prompt.contains("in the dominant spoken language of the transcript"))
+        #expect(call.prompt.contains("match English if spoken in English, or the primary spoken language if technical terms are in another language"))
         #expect(call.prompt.contains("<notes>\nDraft\n</notes>"))
         #expect(call.prompt.contains("<transcript>\nSpeech\n</transcript>"))
         #expect(await transport.requests.count == 1)
     }
 
     @Test(arguments: [false, true])
-    func autoTitleUsesCloudOnlyForStandardPlaceholder(privacyMode: Bool) async throws {
+    func cloudAutoTitleRequiresAStandardPlaceholder(privacyMode: Bool) async throws {
         let transport = Transport(reply: "Release Planning Review")
         let dispatcher = LLMDispatcher(provider: OpenAICompatibleLLMProvider(
             apiKey: "fixture", model: "fixture", transport: transport
@@ -159,8 +161,11 @@ struct LLMProviderTests {
         let calls = await runner.calls
         try #require(calls.count == 2)
         #expect(calls.allSatisfy { $0.arguments.last == "-" && $0.arguments.contains("read-only")
-            && $0.arguments.contains("--json") && $0.arguments.contains("--ephemeral") })
+            && $0.arguments.contains("--json") && $0.arguments.contains("--ephemeral")
+            && $0.arguments.contains("--ignore-user-config") && $0.arguments.contains("--ignore-rules") })
         for call in calls {
+            #expect(!call.arguments.contains("-m"))
+            #expect(!call.arguments.contains { $0.hasPrefix("model_reasoning_effort=") })
             let options = Array(zip(call.arguments, call.arguments.dropFirst()))
             for feature in ["shell_tool", "unified_exec", "apps", "sleep_tool"] {
                 #expect(options.contains { $0.0 == "--disable" && $0.1 == feature })
@@ -171,11 +176,45 @@ struct LLMProviderTests {
         }
         #expect(calls.allSatisfy { !$0.arguments.contains(where: { $0.contains("Ada") }) })
         #expect(calls[0].prompt.contains("bullet structure"))
+        #expect(calls[0].prompt.contains("ordering, and intent"))
+        #expect(calls[0].prompt.contains("Write in the language of the user's notes when substantial"))
+        #expect(calls[0].prompt.contains("spoken language of the transcript when notes are sparse"))
+        #expect(calls[0].prompt.contains("facts, numbers, dates, and named owners"))
+        #expect(calls[0].prompt.contains(#"Use plain Markdown without LaTeX math syntax (use -> instead of \rightarrow)."#))
         #expect(calls[0].prompt.contains("<title>\nPlanning\n</title>"))
         #expect(calls[0].prompt.contains("<notes>\n- Draft\n</notes>"))
         #expect(calls[0].prompt.contains("<transcript>\nAda: I own the draft.\n</transcript>"))
         #expect(calls[1].prompt.contains("user: What was discussed?\nassistant: A draft."))
+        #expect(calls[1].prompt.contains("Reply in the same language as the user's question."))
+        #expect(calls[1].prompt.contains("Answer every part of the question."))
         #expect(calls[1].prompt.contains("<question>\nWho owns it?\n</question>"))
+    }
+
+    @Test(arguments: ["none", "minimal", "low", "medium", "high", "xhigh", "max"])
+    func codexPassesTrimmedModelAndReasoningEffort(effort: String) async throws {
+        let runner = Runner(reply: #"{"type":"item.completed","item":{"type":"agent_message","text":"Release Planning Review"}}"#)
+        let provider = CodexCLIProvider(executable: .temporaryDirectory.appendingPathComponent("codex"),
+                                        model: " fixture-model\n", reasoningEffort: "\t\(effort) ", runner: runner)
+        _ = try await provider.suggestTitle(transcript: "Speech", notes: "", privacyMode: false)
+
+        let call = try #require(await runner.calls.first)
+        #expect(Array(call.arguments.suffix(6)) == [
+            "-m", "fixture-model", "-c", "model_reasoning_effort=\(effort)", "--json", "-",
+        ])
+        #expect(call.arguments.contains("--ignore-user-config"))
+        #expect(call.arguments.contains("--ignore-rules"))
+    }
+
+    @Test(arguments: ["", " \n\t ", "--sandbox", "high --sandbox", "high\nfeature=true", "extreme"])
+    func codexOmitsWhitespaceModelAndInvalidEffort(effort: String) async throws {
+        let runner = Runner(reply: #"{"type":"item.completed","item":{"type":"agent_message","text":"Release Planning Review"}}"#)
+        let provider = CodexCLIProvider(executable: .temporaryDirectory.appendingPathComponent("codex"),
+                                        model: " \t\n", reasoningEffort: effort, runner: runner)
+        _ = try await provider.suggestTitle(transcript: "Speech", notes: "", privacyMode: false)
+
+        let call = try #require(await runner.calls.first)
+        #expect(!call.arguments.contains("-m"))
+        #expect(!call.arguments.contains { $0.hasPrefix("model_reasoning_effort=") })
     }
 
     @Test

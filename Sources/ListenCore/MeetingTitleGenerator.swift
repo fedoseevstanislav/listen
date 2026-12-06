@@ -72,7 +72,8 @@ public enum MeetingTitleGenerator {
 
     public static func automaticTitle(for meeting: MeetingManifest, turns: [TranscriptTurn], notes: String,
                                       dispatcher: LLMDispatcher?) async -> String? {
-        guard meeting.titleSource == .placeholder, !meeting.privacyMode, let dispatcher, dispatcher.isCloud else {
+        guard meeting.titleSource == .placeholder, let dispatcher, dispatcher.supportsGeneration,
+              !(meeting.privacyMode && dispatcher.isCloud) else {
             return nil
         }
         let transcript = turns.filter(\.isFinal).sorted { $0.startSec < $1.startSec }
