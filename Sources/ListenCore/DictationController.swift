@@ -51,7 +51,7 @@ public actor AudioEngineDictationCapturer: DictationAudioCapturer {
         guard await AVCaptureDevice.requestAccess(for: .audio) else { throw AudioCaptureError.microphoneDenied }
         try Task.checkCancellation()
         let source = try MicrophoneSource()
-        let directory = try paths.validatedDirectory(paths.privateRoot.appendingPathComponent("dictation-tmp"))
+        let directory = try paths.validatedDirectory(paths.dictationTempDirectory)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
         let url = try paths.validatedDirectory(directory.appendingPathComponent("\(UUID().uuidString).wav"))
@@ -100,7 +100,10 @@ public actor DictationController {
     public nonisolated let states: AsyncStream<State>
     private let updates: AsyncStream<State>.Continuation
     public private(set) var state: State = .idle {
-        didSet { updates.yield(state) }
+        didSet {
+            if state == .idle { privacyLatched = false }
+            updates.yield(state)
+        }
     }
 
     private let audio: any DictationAudioCapturer
@@ -108,7 +111,7 @@ public actor DictationController {
     private let dispatcher: @Sendable (Bool) async throws -> STTDispatcher
     private let isPrivacyEnabled: @Sendable () async -> Bool
     private var mode: DictationMode = .toggle
-    private var startedPrivate = false
+    private var privacyLatched = false
     private var transcribingCloud = false
     private var startup: Task<Void, any Error>?
     private var completion: Task<Void, Never>?
@@ -144,13 +147,14 @@ public actor DictationController {
     }
 
     public func privacyModeEnabled() {
-        if state == .listening { startedPrivate = true }
+        guard state == .listening || state == .transcribing else { return }
+        privacyLatched = true
         if transcribingCloud { completion?.cancel() }
     }
 
     private func begin(mode: DictationMode, privacyMode: Bool) {
         self.mode = mode
-        startedPrivate = privacyMode
+        privacyLatched = privacyMode
         state = .listening
         startup = Task { [weak self, audio] in
             do {
@@ -172,13 +176,13 @@ public actor DictationController {
     private func finish(privacyMode: Bool) {
         guard let startup else { return }
         self.startup = nil
-        let privateSession = startedPrivate || privacyMode
+        privacyLatched = privacyLatched || privacyMode
         state = .transcribing
         completion = Task {
             do {
                 try await startup.value
                 let recording = try await audio.stop()
-                let text = try await transcribe(recording, privacyMode: privateSession)
+                let text = try await transcribe(recording)
                 if !text.isEmpty { try await textInserter.insert(text) }
                 state = .idle
             } catch {
@@ -192,21 +196,23 @@ public actor DictationController {
 
     func waitForCompletion() async { await completion?.value }
 
-    private func transcribe(_ recording: DictationRecording, privacyMode: Bool) async throws -> String {
+    private func transcribe(_ recording: DictationRecording) async throws -> String {
         let result: Result<String, any Error>
         do {
             if recording.hasSpeech {
                 let currentlyPrivate = await isPrivacyEnabled()
-                var usePrivacyMode = privacyMode || currentlyPrivate
-                var selected = try await dispatcher(usePrivacyMode)
-                if !usePrivacyMode, await isPrivacyEnabled() {
-                    usePrivacyMode = true
-                    selected = try await dispatcher(true)
+                privacyLatched = privacyLatched || currentlyPrivate
+                let requestedPrivacy = privacyLatched
+                var selected = try await dispatcher(requestedPrivacy)
+                if !requestedPrivacy {
+                    let currentlyPrivate = await isPrivacyEnabled()
+                    privacyLatched = privacyLatched || currentlyPrivate
+                    if privacyLatched { selected = try await dispatcher(true) }
                 }
-                transcribingCloud = selected.isCloud && !usePrivacyMode
+                transcribingCloud = selected.isCloud && !privacyLatched
                 defer { transcribingCloud = false }
                 let response = try await selected.transcribe(wavURL: recording.wavURL, captureMode: .onlineSolo,
-                                                             privacyMode: usePrivacyMode)
+                                                             privacyMode: privacyLatched)
                 try Task.checkCancellation()
                 let text = response.turns.filter(\.isFinal).sorted { $0.startSec < $1.startSec }
                     .map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }

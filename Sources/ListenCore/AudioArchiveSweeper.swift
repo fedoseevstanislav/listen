@@ -68,6 +68,47 @@ public struct AudioArchiveSweeper: Sendable {
         }
     }
 
+    public static func sweepOrphanedTempAudio(in paths: StoragePaths) throws {
+        let path = try paths.validatedDirectory(paths.dictationTempDirectory)
+        let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+        let root = open(paths.privateRoot.path, flags)
+        guard root >= 0 else {
+            if errno == ENOENT { return }
+            throw DurableFile.error()
+        }
+        defer { close(root) }
+        let descriptor = openat(root, path.lastPathComponent, flags)
+        guard descriptor >= 0 else {
+            if errno == ENOENT { return }
+            throw DurableFile.error()
+        }
+        guard let directory = fdopendir(descriptor) else {
+            let error = DurableFile.error()
+            close(descriptor)
+            throw error
+        }
+        defer { closedir(directory) }
+
+        let wavSuffix = ".wav".utf8CString
+        for name in try entryNames(in: directory) where name.suffix(wavSuffix.count).elementsEqual(wavSuffix) {
+            try name.withUnsafeBufferPointer { name in
+                let child = name.baseAddress!
+                var info = stat()
+                guard fstatat(descriptor, child, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
+                    if errno == ENOENT { return }
+                    throw DurableFile.error()
+                }
+                guard info.st_mode & S_IFMT == S_IFREG else { return }
+                // unlinkat with flags 0 removes only the directory entry, even if it has become a symlink.
+                while unlinkat(descriptor, child, 0) != 0 {
+                    if errno == EINTR { continue }
+                    if errno == ENOENT { return }
+                    throw DurableFile.error()
+                }
+            }
+        }
+    }
+
     private func validatedArchive(_ url: URL, for id: MeetingID) throws -> URL {
         let expected = paths.audioDirectory(id: id)
         guard url.isFileURL, url.path == expected.path else { throw StoragePathError.redirectedDirectory }
@@ -100,6 +141,25 @@ public struct AudioArchiveSweeper: Sendable {
             throw error
         }
         defer { closedir(directory) }
+        for name in try entryNames(in: directory) {
+            try name.withUnsafeBufferPointer { name in
+                let child = name.baseAddress!
+                var info = stat()
+                guard fstatat(descriptor, child, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
+                    if errno == ENOENT { return }
+                    throw DurableFile.error()
+                }
+                if info.st_mode & S_IFMT == S_IFDIR {
+                    try removeDirectory(child, in: descriptor)
+                } else if unlinkat(descriptor, child, 0) != 0 && errno != ENOENT {
+                    throw DurableFile.error()
+                }
+            }
+        }
+        if unlinkat(parent, name, AT_REMOVEDIR) != 0 && errno != ENOENT { throw DurableFile.error() }
+    }
+
+    private static func entryNames(in directory: UnsafeMutablePointer<DIR>) throws -> [[CChar]] {
         // APFS directory cursors can skip entries when names are removed during enumeration.
         var names: [[CChar]] = []
         while true {
@@ -116,21 +176,6 @@ public struct AudioArchiveSweeper: Sendable {
                 }
             }
         }
-        for name in names {
-            try name.withUnsafeBufferPointer { name in
-                let child = name.baseAddress!
-                var info = stat()
-                guard fstatat(descriptor, child, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
-                    if errno == ENOENT { return }
-                    throw DurableFile.error()
-                }
-                if info.st_mode & S_IFMT == S_IFDIR {
-                    try removeDirectory(child, in: descriptor)
-                } else if unlinkat(descriptor, child, 0) != 0 && errno != ENOENT {
-                    throw DurableFile.error()
-                }
-            }
-        }
-        if unlinkat(parent, name, AT_REMOVEDIR) != 0 && errno != ENOENT { throw DurableFile.error() }
+        return names
     }
 }

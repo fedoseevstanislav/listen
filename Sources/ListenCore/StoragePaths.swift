@@ -35,6 +35,10 @@ public struct StoragePaths: Sendable {
             .appendingPathComponent(id.description, isDirectory: true)
     }
 
+    var dictationTempDirectory: URL {
+        privateRoot.appendingPathComponent("dictation-tmp", isDirectory: true)
+    }
+
     func meetingsRoot(privacyMode: Bool) -> URL {
         privacyMode
             ? privateRoot.appendingPathComponent("private-meetings", isDirectory: true)

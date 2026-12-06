@@ -1,24 +1,51 @@
 # Listen
 
-Minimal, low-power native macOS meeting recorder, transcriber, and notes app — designed in pure Swift and SwiftUI.
+Listen records meetings, transcribes them, and keeps your notes in a native macOS menu bar app. It’s built in Swift and SwiftUI for low idle power use.
 
-> **Status: Active pre-release build (`v0.x`).** Pre-build RU+EN STT, diarization, voiceprint, and Apple Silicon M5 ANE benchmarks are complete, and the 4 load-bearing invariants are pinned in [docs/CONTRACTS.md](docs/CONTRACTS.md). Milestone 1 implementation is underway.
+- Record microphone and system audio on separate tracks. Listen combines track separation, acoustic diarization, and local CAM++ voiceprints to identify speakers.
+- Transcribe with AssemblyAI or run Parakeet Ultra on the Apple Neural Engine. Choose **Start Privacy** for a local-only meeting.
+- Capture screen-share screenshots when a perceptual comparison detects a change. Enhance your notes or ask questions about the transcript using Codex CLI or an OpenAI-compatible API in Standard Mode.
+- Get recording prompts from multiple Google Calendar accounts and Apple Calendar via EventKit. Use **Dictate** to insert speech into the active app, or enable a global shortcut in Settings.
 
-## Planned Capabilities & Design Targets
+## Build and install
 
-- **Apple-clean native macOS app:** Pure Swift/SwiftUI design targeting low idle footprint (target ~20 MB RAM, near-zero idle CPU, zero Electron or WebView overhead) for minimal MacBook Air battery draw.
-- **Bot-free dual-track capture:** Local microphone and system audio via macOS Core Audio Process Tap (`CATapDescription`) with Bluetooth HFP/device-change recovery and `SCStream` fallback. Archived raw audio stays strictly in a Mac-only local store with configurable retention (TTL) and is never placed in export folders.
-- **Cloud default + built-in Privacy Mode:** Pluggable cloud STT adapters (AssemblyAI, ElevenLabs, Deepgram, OpenAI) with Silero VAD gating by default (sending VAD-gated speech audio to the configured cloud STT provider), plus one-click **Privacy Mode** running local Apple Neural Engine STT (`FluidAudio` Parakeet) with zero cloud STT, zero cloud LLM/CLI calls, and physical isolation outside the export folder.
-- **Hybrid speaker diarization + growing voiceprint library:** Deterministic local/remote track split, acoustic diarization for offline rooms and multi-speaker shared devices (local mic or remote), opportunistic Zoom active-speaker hints, and a Mac-only SQLite multi-sample embedding database (`WeSpeaker` / `CAM++`) that improves whenever you label a speaker.
-- **Screen-share detection & change-triggered screenshots:** On-demand `SCScreenshotManager` perceptual-diff capture active only while a screen share is visible.
-- **Multi-calendar auto-start + call detection:** Direct multi-account Google Calendar OAuth (2+ accounts in macOS Keychain) plus optional Apple Calendar (`EventKit`) and active-call detection.
-- **Notes, AI enhancement, transcript chat & dictation:** Manual notes enhanced with the transcript, interactive transcript chat powered by local `codex` CLI or pluggable LLM APIs (standard mode), plus global-hotkey voice-to-text dictation in any macOS text field.
-- **Decoupled local file contract:** Standard meetings stream progressive `live.jsonl`, `manifest.json`, finalized `meeting.md`, and `screenshots/` to a clean local export folder so any external sync or automation stays independent of the app.
+You’ll need an Apple Silicon Mac running macOS 15 or later and Swift 6.2 or later. The macOS Command Line Tools are sufficient. If needed, install them with `xcode-select --install`.
 
-## Links
+From the repository root, build the app, move `dist/Listen.app` to `/Applications/`, and open it. The script builds a release bundle and signs it ad hoc by default. Use `--debug`, `--output <path.app>`, or `--sign <identity>` to change those settings.
 
-- Architecture overview: [ARCHITECTURE.md](ARCHITECTURE.md)
-- Active roadmap & program tracker: [Issue #1](https://github.com/fedoseevstanislav/listen/issues/1)
+```sh
+./scripts/build-app.sh
+swift test
+```
+
+For command-line transcription, storage checks, or a short capture test, run `swift run ListenCLI --help`.
+
+## Use Listen
+
+1. Open **Settings → Engines & Codex** from the Listen menu bar icon. Choose **AssemblyAI** and save your API key, or choose **Parakeet Ultra** for on-device transcription. The first local run may download model weights.
+2. For AI notes and chat, select **Codex CLI** and sign in to Codex separately, or select **OpenAI-compatible API** and enter your chat completions endpoint, model, and API key. Choose **Local notes only** to keep manual notes without an AI provider.
+3. Choose **Start Standard** or **Start Privacy** in the menu bar, then **Stop Recording** when you finish. Choose **Open Listen** to read the transcript and edit notes.
+4. To dictate, focus a text field and choose **Dictate** in the menu. For a shortcut, turn on **Settings → Dictation → Enable Global Hotkey**. The hotkey starts disabled, leaving Option–Space available for its usual macOS behavior.
+
+For recording prompts, connect Google accounts or enable **Read Apple Calendar** under **Settings → Calendars**. Set the location for standard meetings in **Settings → Export & Privacy**.
+
+### Permissions
+
+Grant each macOS permission when you use the corresponding feature. You can leave the others off.
+
+| Permission | Used for |
+| --- | --- |
+| Microphone | Recording the microphone track and dictation |
+| System Audio Capture | Recording the system track in online meetings |
+| Screen Recording | Taking screen-share screenshots and fallback system audio capture |
+| Calendar | Reading Apple Calendar events for recording prompts |
+| Accessibility | Pasting dictated text and reading optional Zoom speaker hints |
+
+## Privacy and files
+
+**Privacy Mode** transcribes on-device and blocks cloud transcription and AI notes or chat, including calls through Codex CLI. If local transcription is unavailable, Listen keeps the session private. Private meetings stay in Listen’s local application support folder, outside the Export Folder.
+
+Standard meetings write `manifest.json`, `live.jsonl`, `meeting.md`, and any `screenshots/` under `meetings/<id>/` in the Export Folder. Raw audio and voiceprints stay in the private store in both modes. Raw audio follows the retention setting. See the [architecture overview](ARCHITECTURE.md) and [file and privacy contracts](docs/CONTRACTS.md).
 
 ## License
 

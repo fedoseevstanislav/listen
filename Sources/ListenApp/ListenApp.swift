@@ -4,18 +4,23 @@ import SwiftUI
 @main
 @MainActor
 struct ListenApp: App {
-    private let model = AppModel()
+    private let model: AppModel
+
+    init() {
+        let model = AppModel()
+        self.model = model
+        Task { await model.startup() }
+    }
 
     var body: some Scene {
         WindowGroup("Listen", id: "workspace") {
             WorkspaceView(model: model)
-                .task { await model.startup() }
         }
         .defaultSize(width: 1_040, height: 680)
+        .defaultLaunchBehavior(.suppressed)
 
         MenuBarExtra {
             ListenMenu(model: model)
-                .task { await model.startup() }
         } label: {
             Image(systemName: menuIcon)
                 .accessibilityLabel(model.dictationStatus ?? (model.isRecording ? "Listen is recording" : "Listen"))
