@@ -92,6 +92,7 @@ final class AppModel {
 
     @ObservationIgnored private var screenshotMonitor: ScreenShareMonitor?
     private let hotkey = GlobalHotkeyManager()
+    @ObservationIgnored private var shortcutRecording = false
     @ObservationIgnored private var dictationAudio: AudioEngineDictationCapturer?
     @ObservationIgnored private var dictation: DictationController?
     @ObservationIgnored private var dictationUpdates: Task<Void, Never>?
@@ -175,9 +176,15 @@ final class AppModel {
         dictationAccessibility = PasteboardTextInserter.hasAccessibilityAccess
     }
 
+    func setShortcutRecording(_ recording: Bool) {
+        guard shortcutRecording != recording else { return }
+        shortcutRecording = recording
+        configureDictationHotkey()
+    }
+
     func configureDictationHotkey() {
         hotkeyError = nil
-        guard settings.dictationHotkeyEnabled, dictation != nil else {
+        guard !shortcutRecording, settings.dictationHotkeyEnabled, dictation != nil else {
             hotkey.unregister()
             return
         }
