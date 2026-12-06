@@ -16,17 +16,6 @@ enum NotesEngine: String, CaseIterable, Identifiable {
     var id: Self { self }
 }
 
-extension DictationShortcut {
-    var displayName: String {
-        switch self {
-        case .optionSpace: "Option + Space"
-        case .controlSpace: "Control + Space"
-        case .optionD: "Option + D"
-        default: "Custom shortcut"
-        }
-    }
-}
-
 @MainActor @Observable
 final class AppSettings {
     private let defaults: UserDefaults

@@ -1,5 +1,7 @@
 import AppKit
+import Carbon.HIToolbox
 import ListenCore
+import Observation
 import SwiftUI
 
 struct SettingsView: View {
@@ -101,12 +103,7 @@ struct SettingsView: View {
                         .onChange(of: settings.dictationHotkeyEnabled) { model.configureDictationHotkey() }
                 }
                 Section("2. Choose a Shortcut and Behavior") {
-                    Picker("Shortcut", selection: $settings.dictationShortcut) {
-                        ForEach([DictationShortcut.optionSpace, .controlSpace, .optionD], id: \.self) { shortcut in
-                            Text(shortcut.displayName).tag(shortcut)
-                        }
-                    }
-                    .onChange(of: settings.dictationShortcut) { model.configureDictationHotkey() }
+                    ShortcutRecorderRow(model: model)
                     Picker("Behavior", selection: $settings.dictationMode) {
                         ForEach(DictationMode.allCases) { Text($0.rawValue).tag($0) }
                     }
@@ -302,5 +299,136 @@ struct SettingsView: View {
             model.settingsDraft.credentialMessage = "Keychain could not save the credential."
             return false
         }
+    }
+}
+
+private struct ShortcutRecorderRow: View {
+    let model: AppModel
+    @Environment(\.appearsActive) private var appearsActive
+    @StateObject private var recorder = ShortcutRecorder()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            LabeledContent("Shortcut") {
+                HStack(spacing: 8) {
+                    Text(model.settings.dictationShortcut.displayName)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .overlay(Capsule().strokeBorder(.tertiary))
+                    Button(recorder.isRecording ? "Press shortcut…" : "Record Shortcut") {
+                        recorder.start(for: model)
+                    }
+                    .disabled(recorder.isRecording)
+                    if recorder.isRecording {
+                        Button("Cancel") { recorder.stop() }
+                    }
+                    Menu("Presets") {
+                        ForEach([DictationShortcut.rightOption, .optionSpace, .controlSpace, .optionD],
+                                id: \.self) { shortcut in
+                            Button(shortcut.displayName) {
+                                model.settings.dictationShortcut = shortcut
+                                model.configureDictationHotkey()
+                            }
+                        }
+                    }
+                    .disabled(recorder.isRecording)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+            if recorder.showsHint {
+                Text("Use a modifier key (like Right ⌥), a function key, or a modifier + key combo.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .onDisappear { recorder.stop() }
+        .onChange(of: appearsActive && model.settings.dictationHotkeyEnabled) { _, active in
+            if !active { recorder.stop() }
+        }
+    }
+}
+
+@MainActor
+private final class ShortcutRecorder: ObservableObject {
+    private static let shortcutModifiers: NSEvent.ModifierFlags = [.control, .option, .shift, .command, .function]
+    private var monitor: Any?
+    private var model: AppModel?
+    private var pendingModifier: DictationShortcut?
+    @Published private(set) var isRecording = false
+    @Published private(set) var showsHint = false
+
+    isolated deinit {
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        model?.setShortcutRecording(false)
+    }
+
+    func start(for model: AppModel) {
+        guard !isRecording else { return }
+        let monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] event in
+            let keyCode = event.keyCode
+            let rawFlags = event.modifierFlags.rawValue
+            let isKeyDown = event.type == .keyDown
+            let consumed = MainActor.assumeIsolated {
+                guard let self, self.isRecording else { return false }
+                self.receive(keyCode: keyCode, rawFlags: rawFlags, isKeyDown: isKeyDown)
+                return isKeyDown
+            }
+            return consumed ? nil : event
+        }
+        guard let monitor else { return }
+        self.monitor = monitor
+        self.model = model
+        isRecording = true
+        model.setShortcutRecording(true)
+    }
+
+    func stop() {
+        guard let monitor else { return }
+        NSEvent.removeMonitor(monitor)
+        self.monitor = nil
+        isRecording = false
+        pendingModifier = nil
+        showsHint = false
+        let model = self.model
+        self.model = nil
+        model?.setShortcutRecording(false)
+    }
+
+    private func receive(keyCode: UInt16, rawFlags: UInt, isKeyDown: Bool) {
+        let flags = NSEvent.ModifierFlags(rawValue: rawFlags)
+        let shortcut: DictationShortcut
+        if isKeyDown {
+            pendingModifier = nil
+            if keyCode == UInt16(kVK_Escape), flags.intersection(Self.shortcutModifiers).isEmpty {
+                stop()
+                return
+            }
+            var modifiers: UInt32 = 0
+            if flags.contains(.control) { modifiers |= UInt32(controlKey) }
+            if flags.contains(.option) { modifiers |= UInt32(optionKey) }
+            if flags.contains(.shift) { modifiers |= UInt32(shiftKey) }
+            if flags.contains(.command) { modifiers |= UInt32(cmdKey) }
+            shortcut = DictationShortcut(keyCode: UInt32(keyCode), modifiers: modifiers)
+            guard shortcut.isValid else {
+                showsHint = true
+                return
+            }
+        } else if let pendingModifier, pendingModifier.keyCode == UInt32(keyCode),
+                  flags.intersection(Self.shortcutModifiers).isEmpty,
+                  GlobalHotkeyManager.modifierOnlyEventEdge(
+                      shortcut: pendingModifier, eventKeyCode: keyCode, rawFlags: rawFlags, currentlyPressed: true
+                  ) == false {
+            shortcut = pendingModifier
+        } else {
+            let candidate = DictationShortcut(keyCode: UInt32(keyCode), modifiers: 0)
+            let pressedAlone = GlobalHotkeyManager.modifierOnlyEventEdge(
+                shortcut: candidate, eventKeyCode: keyCode, rawFlags: rawFlags, currentlyPressed: false
+            ) == true
+            pendingModifier = pressedAlone ? candidate : nil
+            return
+        }
+        model?.settings.dictationShortcut = shortcut
+        stop()
     }
 }
