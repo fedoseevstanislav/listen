@@ -51,6 +51,18 @@ public final class LoopbackHTTPTransport: NSObject, HTTPTransport, URLSessionTas
     }
 }
 
+public enum LocalLoopbackLLMError: LocalizedError, Equatable, Sendable {
+    case remoteModelBlocked
+    case localWeightsUnverified
+
+    public var errorDescription: String? {
+        switch self {
+        case .remoteModelBlocked: "Privacy Mode blocks cloud-backed Ollama models. Choose a model with local weights."
+        case .localWeightsUnverified: "Listen could not verify the Ollama model's local weights."
+        }
+    }
+}
+
 public struct LocalLoopbackLLMProvider: LLMProvider {
     public let id = "local-loopback"
     public let isCloud = false
@@ -64,9 +76,10 @@ public struct LocalLoopbackLLMProvider: LLMProvider {
     private let keepAlive: String
     private let maxContext: Int
     private let transport: any HTTPTransport
+    private let localWeights: LocalWeightsCheck?
 
     public init(model: String = defaultModel, endpoint: URL = defaultEndpoint, temperature: Double = 0.1,
-                keepAlive: String = "2m", maxContext: Int = 65_536,
+                keepAlive: String = "2m", maxContext: Int = 65_536, requireLocalWeights: Bool = false,
                 transport: any HTTPTransport = LoopbackHTTPTransport()) {
         self.model = model
         self.endpoint = endpoint
@@ -74,6 +87,7 @@ public struct LocalLoopbackLLMProvider: LLMProvider {
         self.keepAlive = keepAlive
         self.maxContext = maxContext
         self.transport = transport
+        localWeights = requireLocalWeights ? LocalWeightsCheck() : nil
     }
 
     public func enhanceNotes(rawNotes: String, transcript: String, title: String,
@@ -158,8 +172,19 @@ public struct LocalLoopbackLLMProvider: LLMProvider {
         let model = self.model.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !model.isEmpty else { throw LLMError.emptyResponse }
 
-        let ollama = endpoint.path.lowercased().hasSuffix("/api/chat")
-        var body = ChatRequest(model: model, messages: [ChatMessage(role: .user, content: prompt)])
+        let path = endpoint.path.lowercased()
+        let generate = path.hasSuffix("/api/generate")
+        let ollama = generate || path.hasSuffix("/api/chat")
+        if let localWeights {
+            let name = model.lowercased()
+            guard !name.hasSuffix(":cloud"), !name.hasSuffix("-cloud") else {
+                throw LocalLoopbackLLMError.remoteModelBlocked
+            }
+            try await localWeights.verify(endpoint: endpoint, model: model, ollama: ollama, transport: transport)
+            try Task.checkCancellation()
+        }
+        var body = ChatRequest(model: model, messages: generate ? nil : [ChatMessage(role: .user, content: prompt)],
+                               prompt: generate ? prompt : nil)
         if ollama {
             body.stream = false
             body.think = false
@@ -186,7 +211,9 @@ public struct LocalLoopbackLLMProvider: LLMProvider {
         guard (200..<300).contains(response.statusCode) else { throw LLMError.httpStatus(response.statusCode) }
 
         let decoder = JSONDecoder()
-        let content = if ollama {
+        let content = if generate {
+            try decoder.decode(OllamaGenerateResponse.self, from: data).response
+        } else if ollama {
             try decoder.decode(OllamaChatResponse.self, from: data).message?.content
         } else {
             try decoder.decode(OpenAIChatResponse.self, from: data).choices.first?.message.content
@@ -208,7 +235,8 @@ public struct LocalLoopbackLLMProvider: LLMProvider {
             }
         }
         let model: String
-        let messages: [ChatMessage]
+        let messages: [ChatMessage]?
+        let prompt: String?
         var temperature: Double?
         var stream: Bool?
         var think: Bool?
@@ -216,7 +244,7 @@ public struct LocalLoopbackLLMProvider: LLMProvider {
         var options: Options?
 
         enum CodingKeys: String, CodingKey {
-            case model, messages, temperature, stream, think, options
+            case model, messages, prompt, temperature, stream, think, options
             case keepAlive = "keep_alive"
         }
     }
@@ -224,6 +252,8 @@ public struct LocalLoopbackLLMProvider: LLMProvider {
     private struct ResponseMessage: Decodable { let content: String? }
 
     private struct OllamaChatResponse: Decodable { let message: ResponseMessage? }
+
+    private struct OllamaGenerateResponse: Decodable { let response: String? }
 
     private struct OpenAIChatResponse: Decodable {
         struct Choice: Decodable { let message: ResponseMessage }
@@ -238,5 +268,90 @@ public struct LocalLoopbackLLMProvider: LLMProvider {
     private struct OpenAIModelsResponse: Decodable {
         struct Model: Decodable { let id: String }
         let data: [Model]
+    }
+
+    // Each provider has one immutable origin and model.
+    private actor LocalWeightsCheck {
+        private var check: Task<Void, any Error>?
+
+        func verify(endpoint: URL, model: String, ollama: Bool, transport: any HTTPTransport) async throws {
+            if let check { return try await check.value }
+            let task = Task { try await Self.probe(endpoint: endpoint, model: model, ollama: ollama, transport: transport) }
+            check = task
+            do {
+                try await task.value
+            } catch {
+                if error as? LocalLoopbackLLMError != .remoteModelBlocked { check = nil }
+                throw error
+            }
+        }
+
+        private static func probe(endpoint: URL, model: String, ollama: Bool,
+                                  transport: any HTTPTransport) async throws {
+            guard var origin = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) else {
+                throw LLMError.insecureEndpoint
+            }
+            origin.query = nil
+            origin.fragment = nil
+            origin.path = "/api/show"
+            guard let showURL = origin.url else { throw LLMError.insecureEndpoint }
+            var show = URLRequest(url: showURL, timeoutInterval: 5)
+            show.httpMethod = "POST"
+            show.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            show.httpBody = try JSONEncoder().encode(["name": model])
+            let (showData, showResponse) = try await transport.send(show, uploadingFile: nil)
+            let showFound = (200..<300).contains(showResponse.statusCode)
+            if showFound {
+                guard let metadata = try JSONSerialization.jsonObject(with: showData) as? [String: Any] else {
+                    throw LocalLoopbackLLMError.localWeightsUnverified
+                }
+                if hasRemoteFields(metadata) { throw LocalLoopbackLLMError.remoteModelBlocked }
+            } else if showResponse.statusCode != 404 {
+                throw LocalLoopbackLLMError.localWeightsUnverified
+            }
+
+            origin.path = "/api/tags"
+            guard let tagsURL = origin.url else { throw LLMError.insecureEndpoint }
+            let (tagsData, tagsResponse) = try await transport.send(URLRequest(url: tagsURL, timeoutInterval: 5),
+                                                                  uploadingFile: nil)
+            if tagsResponse.statusCode == 404 {
+                guard showFound || !ollama else { throw LocalLoopbackLLMError.localWeightsUnverified }
+                return
+            }
+            guard (200..<300).contains(tagsResponse.statusCode),
+                  let metadata = try JSONSerialization.jsonObject(with: tagsData) as? [String: Any],
+                  let models = metadata["models"] as? [[String: Any]] else {
+                throw LocalLoopbackLLMError.localWeightsUnverified
+            }
+            let name = canonicalModelName(model)
+            if models.contains(where: { entry in
+                ["name", "model"].contains { key in
+                    (entry[key] as? String).map(canonicalModelName) == name
+                } && hasRemoteFields(entry)
+            }) {
+                throw LocalLoopbackLLMError.remoteModelBlocked
+            }
+            guard showFound else { throw LocalLoopbackLLMError.localWeightsUnverified }
+        }
+
+        private static func canonicalModelName(_ name: String) -> String {
+            let parts = name.lowercased().split(separator: "/")
+            let model = String(parts.last ?? "")
+            let tagless = model.hasSuffix(":latest") ? String(model.dropLast(":latest".count)) : model
+            let namespace = parts.dropLast().last ?? "library"
+            let registry = parts.count > 2 ? parts[parts.count - 3] : "registry.ollama.ai"
+            return "\(registry)/\(namespace)/\(tagless)"
+        }
+
+        private static func hasRemoteFields(_ value: Any) -> Bool {
+            if let fields = value as? [String: Any] {
+                for key in ["remote_host", "remote_model"] {
+                    if let field = fields[key] as? String, !field.isEmpty { return true }
+                }
+                return fields.values.contains(where: hasRemoteFields)
+            }
+            if let members = value as? [Any] { return members.contains(where: hasRemoteFields) }
+            return false
+        }
     }
 }

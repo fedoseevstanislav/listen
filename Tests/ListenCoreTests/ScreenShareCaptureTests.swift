@@ -4,6 +4,8 @@ import Testing
 
 @Suite
 struct ScreenShareCaptureTests {
+    private enum CaptureError: Error { case duplicateEncoded }
+
     private actor Detector: ScreenShareDetector {
         private var share: ActiveScreenShare?
 
@@ -30,10 +32,19 @@ struct ScreenShareCaptureTests {
                 "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aWZsAAAAASUVORK5CYII="))
         }
 
-        func captureFrame(for share: ActiveScreenShare) throws -> ScreenshotFrame {
+        func captureFrame(for share: ActiveScreenShare) async throws -> ScreenshotFrame {
+            let frame = try await captureUnencodedFrame(for: share)
+            return ScreenshotFrame(png: try frame.encodePNG(), differenceHash: frame.differenceHash,
+                                   appBundle: frame.appBundle)
+        }
+
+        func captureUnencodedFrame(for share: ActiveScreenShare) async throws -> UnencodedScreenFrame {
             let hash = try #require(hashes.indices.contains(shares.count) ? hashes[shares.count] : nil)
             shares.append(share)
-            return ScreenshotFrame(png: png, differenceHash: hash, appBundle: share.appBundle)
+            return UnencodedScreenFrame(differenceHash: hash, appBundle: share.appBundle) { [png] in
+                if hash == 0b1111 { throw CaptureError.duplicateEncoded }
+                return png
+            }
         }
     }
 

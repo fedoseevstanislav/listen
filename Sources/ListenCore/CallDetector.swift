@@ -23,17 +23,24 @@ public struct MeetingTriggerCoordinator: Sendable {
                                 machine: inout CaptureStateMachine, at date: Date = Date()) -> MeetingPrompt? {
         if !callActive { handledCall = false }
         handledEvents = handledEvents.filter { $0.value > date }
-        if let prompt, date >= prompt.expiresAt || (prompt.event == nil && !callActive)
-            || (prompt.event.map { event in !events.contains { $0.id == event.id } } ?? false) {
-            if date >= prompt.expiresAt { consumePrompt() }
-            machine.handle(.promptTimeout)
-            self.prompt = nil
+        if let armed = prompt {
+            if let previous = armed.event {
+                if let updated = events.first(where: { $0.id == previous.id }), !updated.isAllDay,
+                   updated.startsAt == previous.startsAt || isInPromptWindow(updated, at: date, callActive: callActive) {
+                    prompt = MeetingPrompt(event: updated, expiresAt: updated.endsAt)
+                } else {
+                    prompt = nil
+                }
+            }
+            if let expiresAt = prompt?.expiresAt, date >= expiresAt { consumePrompt() }
+            if prompt == nil || (armed.event == nil && !callActive) {
+                machine.handle(.promptTimeout)
+                prompt = nil
+            }
         }
         guard machine.state == .idle else { return prompt }
         let event = events.filter {
-            handledEvents[$0.id] == nil && !$0.isAllDay
-                && $0.startsAt.timeIntervalSince(date) <= leadWindow && $0.endsAt > date
-                && ($0.startsAt >= date.addingTimeInterval(-leadWindow) || callActive)
+            handledEvents[$0.id] == nil && isInPromptWindow($0, at: date, callActive: callActive)
         }.min { $0.startsAt < $1.startsAt }
         if let event {
             prompt = MeetingPrompt(event: event, expiresAt: event.endsAt)
@@ -42,6 +49,11 @@ public struct MeetingTriggerCoordinator: Sendable {
         }
         if prompt != nil { machine.handle(.trigger) }
         return prompt
+    }
+
+    private func isInPromptWindow(_ event: CalendarEvent, at date: Date, callActive: Bool) -> Bool {
+        !event.isAllDay && event.endsAt > date && event.startsAt.timeIntervalSince(date) <= leadWindow
+            && (event.startsAt >= date.addingTimeInterval(-leadWindow) || callActive)
     }
 
     public mutating func dismiss(machine: inout CaptureStateMachine) {

@@ -1,5 +1,7 @@
 import AppKit
+import ImageIO
 import ListenCore
+import Observation
 import SwiftUI
 
 struct WorkspaceView: View {
@@ -133,7 +135,7 @@ struct WorkspaceView: View {
                     .buttonStyle(RecordingButtonStyle(
                         tint: model.isRecording ? Color(red: 0.78, green: 0.10, blue: 0.14) : .accentColor
                     ))
-                    .disabled(model.changingRecording)
+                    .disabled(model.isRecording ? model.changingRecording : !model.canStartRecording)
                     .help(model.isRecording ? model.stopRecordingHelp : model.startRecordingHelp)
                 }
             }
@@ -146,6 +148,7 @@ struct WorkspaceView: View {
             TitlebarSeparatorHider().frame(width: 0, height: 0)
         }
         .task(id: model.selectedID) { await model.select(model.selectedID) }
+        .onDisappear { model.audioPlayer.stop() }
         .alert("Delete Meeting?", isPresented: Binding(
             get: { model.pendingDeleteMeeting != nil },
             set: { if !$0 { model.pendingDeleteMeeting = nil } }
@@ -191,8 +194,8 @@ struct WorkspaceView: View {
                                 .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
-                            .disabled(model.isRecording || model.changingRecording)
-                            .help(model.isRecording || model.changingRecording ? model.startRecordingHelp
+                            .disabled(!model.canStartRecording)
+                            .help(!model.canStartRecording ? model.startRecordingHelp
                                   : "Start recording this calendar meeting")
                         }
                     }
@@ -257,7 +260,7 @@ struct WorkspaceView: View {
                     .frame(height: 26)
             }
             .buttonStyle(RecordingButtonStyle())
-            .disabled(model.isRecording || model.changingRecording)
+            .disabled(!model.canStartRecording)
             .help(model.startRecordingHelp)
             setupChecklist
         }
@@ -411,7 +414,7 @@ struct WorkspaceView: View {
                 Button("Dismiss") { Task { await model.dismissPrompt() } }
                     .help("Dismiss this recording suggestion")
             }
-            .disabled(model.changingRecording)
+            .disabled(!model.canStartRecording)
             .padding(.horizontal, 16)
             .padding(.vertical, 8)
             Divider()
@@ -487,7 +490,7 @@ struct WorkspaceView: View {
                     .font(.body)
                     .scrollContentBackground(.hidden)
                     .accessibilityLabel("Meeting notes")
-                    .disabled(model.captureState == .finalizing)
+                    .disabled(!model.canEditNotes(in: document))
                     .help("Write or edit notes for this meeting")
             }
         }
@@ -506,7 +509,7 @@ struct WorkspaceView: View {
 
     @ViewBuilder
     private func editorActions(_ document: MeetingDocument) -> some View {
-        if document.manifest.endedAt != nil && !model.isRecording && !model.changingRecording {
+        if document.manifest.endedAt != nil && model.canStartRecording {
             Button("Continue Recording", systemImage: "record.circle") {
                 Task { await model.continueMeeting(document) }
             }
@@ -601,20 +604,25 @@ struct WorkspaceView: View {
                 ScrollView(.horizontal) {
                     LazyHStack(spacing: 8) {
                         ForEach(document.screenshotURLs, id: \.self) { url in
-                            if let image = NSImage(contentsOf: url) {
-                                Button {
-                                    NSWorkspace.shared.open(url)
-                                } label: {
-                                    Image(nsImage: image)
-                                        .resizable()
-                                        .scaledToFit()
-                                        .frame(width: 96, height: 54)
-                                        .contentShape(Rectangle())
+                            Button {
+                                NSWorkspace.shared.open(url)
+                            } label: {
+                                Group {
+                                    if let image = model.screenshotThumbnails.image(for: url) {
+                                        Image(nsImage: image)
+                                            .resizable()
+                                            .scaledToFit()
+                                    } else {
+                                        RoundedRectangle(cornerRadius: 4).fill(.quaternary)
+                                    }
                                 }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("Screenshot")
-                                .help("Open screenshot in Preview")
+                                .frame(width: 96, height: 54)
+                                .contentShape(Rectangle())
                             }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Screenshot")
+                            .help("Open screenshot in Preview")
+                            .task { await model.screenshotThumbnails.load(url) }
                         }
                     }
                 }
@@ -626,7 +634,7 @@ struct WorkspaceView: View {
     private func transcript(_ document: MeetingDocument) -> some View {
         @Bindable var document = document
         let isActiveMeeting = model.recordingMeetingID == document.manifest.meetingID
-        let paragraphs = TranscriptParagraph.coalescing(document.turns)
+        let paragraphs = document.paragraphs
         return ScrollViewReader { proxy in
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
@@ -847,6 +855,42 @@ struct WorkspaceView: View {
         .disabled(!model.canLabelSpeakers || document.editingSpeaker || document.reanalyzing || document.savingVoiceSample
                   || (document.manifest.endedAt == nil && model.changingRecording))
         .help("Click to assign a speaker name or save this turn as a voice sample")
+    }
+}
+
+@MainActor @Observable
+final class ScreenshotThumbnailCache {
+    @ObservationIgnored private let images = NSCache<NSURL, NSImage>()
+    @ObservationIgnored private var loading: Set<URL> = []
+    private var revision = 0
+
+    init() { images.totalCostLimit = 16 * 1024 * 1024 }
+
+    func image(for url: URL) -> NSImage? {
+        _ = revision
+        return images.object(forKey: url as NSURL)
+    }
+
+    func load(_ url: URL) async {
+        guard images.object(forKey: url as NSURL) == nil, loading.insert(url).inserted else { return }
+        defer { loading.remove(url) }
+        let thumbnail = await Task.detached(priority: .utility) { Self.downsample(url) }.value
+        guard let thumbnail else { return }
+        let image = NSImage(cgImage: thumbnail, size: .zero)
+        images.setObject(image, forKey: url as NSURL, cost: thumbnail.bytesPerRow * thumbnail.height)
+        revision += 1
+    }
+
+    private nonisolated static func downsample(_ url: URL) -> CGImage? {
+        let sourceOptions = [kCGImageSourceShouldCache as String: false] as CFDictionary
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions) else { return nil }
+        let options: [String: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways as String: true,
+            kCGImageSourceCreateThumbnailWithTransform as String: true,
+            kCGImageSourceShouldCacheImmediately as String: true,
+            kCGImageSourceThumbnailMaxPixelSize as String: 192,
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
     }
 }
 

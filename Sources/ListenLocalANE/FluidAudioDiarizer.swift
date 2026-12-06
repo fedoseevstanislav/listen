@@ -5,16 +5,32 @@ import ListenCore
 
 public actor FluidAudioDiarizer: DiarizationProvider {
     private let cachedModelsOnly: Bool
-    private var embedder: Task<CampPlusEmbedder, any Error>?
+    private var manager: PreparedManager?
+    private var embedder: CampPlusEmbedder?
+    private var processing = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
 
     public init(cachedModelsOnly: Bool = false) {
         self.cachedModelsOnly = cachedModelsOnly
     }
 
     public func diarize(wavURL: URL, track: AudioTrack) async throws -> ListenCore.DiarizationResult {
+        // An actor can reenter while Core ML is running. Keep each pass exclusive.
+        if processing {
+            await withCheckedContinuation { waiters.append($0) }
+        } else {
+            processing = true
+        }
+        defer {
+            if waiters.isEmpty { processing = false }
+            else { waiters.removeFirst().resume() }
+        }
+        try Task.checkCancellation()
         let samples = try AudioConverter(sampleRate: 16_000).resampleAudioFile(wavURL)
         guard !samples.isEmpty else { return .init(segments: []) }
-        let segments = try await Self.segments(from: samples, cachedModelsOnly: cachedModelsOnly)
+        let manager = try await loadManager()
+        try Task.checkCancellation()
+        let segments = try await manager.segments(from: samples)
         var embeddings: [String: ListenCore.DiarizationResult.Embedding] = [:]
         let minimumFrames = Int(16_000 * VoiceprintStore.minSpeechDuration)
         let maximumFrames = 160_000
@@ -45,20 +61,35 @@ public actor FluidAudioDiarizer: DiarizationProvider {
         return .init(segments: segments, clusterEmbeddings: embeddings)
     }
 
-    private nonisolated static func segments(from samples: [Float], cachedModelsOnly: Bool) async throws
-        -> [ListenCore.DiarizedSegment] {
-        let manager = OfflineDiarizerManager(config: OfflineDiarizerConfig())
-        if cachedModelsOnly {
-            manager.initialize(models: try loadCachedModels())
-        } else {
-            try await manager.prepareModels(configuration: MLModelConfigurationUtils.defaultConfiguration())
+    private func loadManager() async throws -> PreparedManager {
+        if let manager { return manager }
+        let loaded = try await PreparedManager.load(cachedModelsOnly: cachedModelsOnly)
+        manager = loaded
+        return loaded
+    }
+
+    // The manager stays private to the provider, which serializes every call.
+    private struct PreparedManager: @unchecked Sendable {
+        let manager: OfflineDiarizerManager
+
+        static func load(cachedModelsOnly: Bool) async throws -> Self {
+            let manager = OfflineDiarizerManager(config: OfflineDiarizerConfig())
+            if cachedModelsOnly {
+                manager.initialize(models: try FluidAudioDiarizer.loadCachedModels())
+            } else {
+                try await manager.prepareModels(configuration: MLModelConfigurationUtils.defaultConfiguration())
+            }
+            return Self(manager: manager)
         }
-        let result = try await manager.process(audio: samples)
-        return result.segments.compactMap { segment -> ListenCore.DiarizedSegment? in
-            let start = Double(segment.startTimeSeconds)
-            let end = Double(segment.endTimeSeconds)
-            guard start.isFinite, end.isFinite, start >= 0, end > start else { return nil }
-            return .init(startSec: start, endSec: end, clusterLabel: segment.speakerId)
+
+        func segments(from samples: [Float]) async throws -> [ListenCore.DiarizedSegment] {
+            let result = try await manager.process(audio: samples)
+            return result.segments.compactMap { segment -> ListenCore.DiarizedSegment? in
+                let start = Double(segment.startTimeSeconds)
+                let end = Double(segment.endTimeSeconds)
+                guard start.isFinite, end.isFinite, start >= 0, end > start else { return nil }
+                return .init(startSec: start, endSec: end, clusterLabel: segment.speakerId)
+            }
         }
     }
 
@@ -95,19 +126,11 @@ public actor FluidAudioDiarizer: DiarizationProvider {
     }
 
     private func loadEmbedder() async throws -> CampPlusEmbedder {
-        if let embedder { return try await embedder.value }
-        let task = Task { [cachedModelsOnly] in
-            if cachedModelsOnly {
-                return try Self.loadCachedCampPlusEmbedder()
-            }
-            return try await CampPlusEmbedder.load()
-        }
-        embedder = task
-        do { return try await task.value }
-        catch {
-            embedder = nil
-            throw error
-        }
+        if let embedder { return embedder }
+        let loaded = if cachedModelsOnly { try Self.loadCachedCampPlusEmbedder() }
+                     else { try await CampPlusEmbedder.load() }
+        embedder = loaded
+        return loaded
     }
 
     static func loadCachedCampPlusEmbedder() throws -> CampPlusEmbedder {

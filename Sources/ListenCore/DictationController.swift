@@ -138,6 +138,8 @@ public actor DictationController {
     private var transcribingCloud = false
     private var startup: Task<Void, any Error>?
     private var completion: Task<Void, Never>?
+    private var startedFromHotkey = false
+    private var cancellingHotkey = false
 
     public init(audio: any DictationAudioCapturer, textInserter: any TextInserting,
                 isPrivacyEnabled: @escaping @Sendable () async -> Bool = { false },
@@ -154,10 +156,12 @@ public actor DictationController {
     deinit { updates.finish() }
 
     public func handle(_ action: Action, mode: DictationMode = .toggle, privacyMode: Bool) {
+        guard !cancellingHotkey else { return }
         switch (state, action) {
         case (.idle, .hotkeyPressed), (.error, .hotkeyPressed),
              (.idle, .menuToggle), (.error, .menuToggle):
-            begin(mode: action == .menuToggle ? .toggle : mode, privacyMode: privacyMode)
+            startedFromHotkey = action == .hotkeyPressed
+            begin(mode: startedFromHotkey ? mode : .toggle, privacyMode: privacyMode)
         case (.listening, .hotkeyReleased) where self.mode == .pushToTalk:
             finish(privacyMode: privacyMode)
         case (.listening, .hotkeyPressed) where self.mode == .toggle:
@@ -166,6 +170,30 @@ public actor DictationController {
             finish(privacyMode: privacyMode)
         default:
             break
+        }
+    }
+
+    public func cancelHotkeySession() async {
+        guard startedFromHotkey, !cancellingHotkey else { return }
+        cancellingHotkey = true
+        defer { cancellingHotkey = false }
+        if let completion {
+            completion.cancel()
+            await completion.value
+        } else if let startup {
+            self.startup = nil
+            startup.cancel()
+            guard (try? await startup.value) != nil else {
+                state = .idle
+                return
+            }
+            do {
+                let recording = try await audio.stop()
+                try DictationRecording.remove(recording.wavURL)
+                state = .idle
+            } catch {
+                state = .error(Self.message(for: error))
+            }
         }
     }
 
@@ -194,7 +222,7 @@ public actor DictationController {
     }
 
     private func handleStartupFailure(_ error: any Error) {
-        if state == .listening {
+        if state == .listening, !cancellingHotkey {
             startup = nil
             state = .error(Self.message(for: error))
         }
@@ -210,12 +238,17 @@ public actor DictationController {
                 try await startup.value
                 let recording = try await audio.stop()
                 let text = try await transcribe(recording)
+                try Task.checkCancellation()
                 if !text.isEmpty { try await textInserter.insert(text) }
                 state = .idle
             } catch {
-                state = Task.isCancelled
-                    ? .error("Privacy Mode stopped cloud dictation. Dictate again to use Parakeet Ultra.")
-                    : .error(Self.message(for: error))
+                if cancellingHotkey, error is CancellationError || (error as? URLError)?.code == .cancelled {
+                    state = .idle
+                } else {
+                    state = Task.isCancelled && !cancellingHotkey
+                        ? .error("Privacy Mode stopped cloud dictation. Dictate again to use Parakeet Ultra.")
+                        : .error(Self.message(for: error))
+                }
             }
             completion = nil
         }
@@ -226,6 +259,7 @@ public actor DictationController {
     private func transcribe(_ recording: DictationRecording) async throws -> String {
         let result: Result<String, any Error>
         do {
+            try Task.checkCancellation()
             if recording.hasSpeech {
                 let currentlyPrivate = await isPrivacyEnabled()
                 privacyLatched = privacyLatched || currentlyPrivate
@@ -236,6 +270,7 @@ public actor DictationController {
                     privacyLatched = privacyLatched || currentlyPrivate
                     if privacyLatched { selected = try await dispatcher(true) }
                 }
+                try Task.checkCancellation()
                 transcribingCloud = selected.isCloud && !privacyLatched
                 defer { transcribingCloud = false }
                 let response = try await selected.transcribe(wavURL: recording.wavURL, captureMode: .onlineSolo,

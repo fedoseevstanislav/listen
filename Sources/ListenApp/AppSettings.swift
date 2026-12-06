@@ -29,6 +29,7 @@ enum NotesEngine: String, CaseIterable, Identifiable {
 final class AppSettings {
     private let defaults: UserDefaults
     private let credentials = KeychainCredentials(service: "org.listen.app.engines")
+    @ObservationIgnored private var changedCredentials: Set<String> = []
 
     var speechEngine: SpeechEngine { didSet { defaults.set(speechEngine.rawValue, forKey: "speechEngine") } }
     private(set) var hasSavedAssemblyAIKey = false
@@ -106,9 +107,16 @@ final class AppSettings {
         googleAccounts = defaults.data(forKey: "googleAccounts").flatMap {
             try? JSONDecoder().decode([CalendarAccount].self, from: $0)
         } ?? []
-        hasSavedAssemblyAIKey = (try? secret("assemblyai"))?.isEmpty == false
-        hasOpenAIKey = (try? secret("openai-compatible"))?.isEmpty == false
-        hasGoogleClientSecret = (try? secret("google-client-secret"))?.isEmpty == false
+        let accounts = ["assemblyai", "openai-compatible", "google-client-secret"]
+        Task { [weak self, credentials] in
+            let present = await Task.detached(priority: .utility) {
+                accounts.map { credentials.hasItem(account: $0) }
+            }.value
+            guard let self else { return }
+            for (account, saved) in zip(accounts, present) where !changedCredentials.contains(account) {
+                updateSecretStatus(account: account, saved: saved)
+            }
+        }
     }
 
     private var environmentAssemblyAIKey: String? {
@@ -129,12 +137,14 @@ final class AppSettings {
             try clearSecret(account: account)
         } else {
             try credentials.save(Data(value.utf8), account: account)
+            changedCredentials.insert(account)
             updateSecretStatus(account: account, saved: true)
         }
     }
 
     func clearSecret(account: String) throws {
         try credentials.remove(account: account)
+        changedCredentials.insert(account)
         updateSecretStatus(account: account, saved: false)
     }
 

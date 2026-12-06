@@ -15,6 +15,7 @@ struct DictationControllerTests {
     private actor Audio: DictationAudioCapturer {
         let url: URL
         let speech: Bool
+        private(set) var stops = 0
 
         init(paths: StoragePaths, speech: Bool = true) {
             self.speech = speech
@@ -30,7 +31,10 @@ struct DictationControllerTests {
             try writer.close()
         }
 
-        func stop() -> DictationRecording { DictationRecording(wavURL: url, hasSpeech: speech) }
+        func stop() -> DictationRecording {
+            stops += 1
+            return DictationRecording(wavURL: url, hasSpeech: speech)
+        }
     }
 
     private actor Provider: STTProvider {
@@ -189,6 +193,34 @@ struct DictationControllerTests {
         #expect(await cloud.reads == 0)
         #expect(await transport.requests == 0)
         #expect(!FileManager.default.fileExists(atPath: paths.exportRoot.path))
+    }
+
+    @Test
+    func disablingShortcutCancelsToggleDictationAndLeavesMenuDictationAlone() async throws {
+        let fixture = TestPaths()
+        defer { fixture.remove() }
+        let audio = Audio(paths: try fixture.make())
+        let provider = Provider()
+        let inserter = Inserter(wavURL: audio.url)
+        let controller = DictationController(audio: audio, textInserter: inserter) { _ in
+            STTDispatcher(provider: provider)
+        }
+
+        await controller.handle(.hotkeyPressed, mode: .toggle, privacyMode: false)
+        #expect(await controller.state == .listening)
+        await controller.cancelHotkeySession()
+        #expect(await controller.state == .idle)
+        #expect(await audio.stops == 1)
+        #expect(await provider.reads == 0)
+        #expect(await inserter.texts.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: audio.url.path))
+
+        await controller.handle(.menuToggle, privacyMode: false)
+        await controller.cancelHotkeySession()
+        #expect(await controller.state == .listening)
+        await controller.handle(.menuToggle, privacyMode: false)
+        await controller.waitForCompletion()
+        #expect(await inserter.texts == ["Recorded decision."])
     }
 
     @Test
