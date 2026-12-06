@@ -81,6 +81,39 @@ struct VoiceprintStoreTests {
     }
 
     @Test
+    func renamingPreservesProfileIdentityAndThreeSamples() async throws {
+        let fixture = TestPaths()
+        defer { fixture.remove() }
+        let store = try VoiceprintStore(paths: fixture.make())
+        let person = try await store.selfProfile()
+        let first = try await store.enrollSample(profileID: person.id, vector: vector(1), durationSec: 2)
+        let second = try await store.enrollSample(profileID: person.id, vector: vector(0, 1), durationSec: 3)
+        let third = try await store.enrollSample(profileID: person.id, vector: vector(0, 0, 1), durationSec: 4)
+
+        let renamed = try await store.renameProfile(id: person.id, displayName: "  Narrator\n")
+        #expect(renamed.id == person.id)
+        #expect(renamed.isSelf)
+        #expect(renamed.displayName == "Narrator")
+        #expect(renamed.sampleCount == 3)
+        #expect(try await store.listProfiles() == [renamed])
+        #expect(try await store.selfProfile() == renamed)
+
+        let samples = try await store.listSamples(profileID: person.id)
+        #expect(samples.count == 3)
+        #expect(Set(samples.map(\.id)) == Set([first, second, third]))
+        #expect(Set(samples.map(\.durationSec)) == Set([2.0, 3.0, 4.0]))
+
+        await #expect(throws: VoiceprintStoreError.invalidName) {
+            try await store.renameProfile(id: person.id, displayName: " \n ")
+        }
+        let other = try await store.createProfile(displayName: "Guest")
+        await #expect(throws: VoiceprintStoreError.duplicateProfile) {
+            try await store.renameProfile(id: person.id, displayName: "guest")
+        }
+        #expect(try await store.listProfiles() == [renamed, other])
+    }
+
+    @Test
     func matchesModelCentroidAndReflectsDeletionImmediately() async throws {
         let fixture = TestPaths()
         defer { fixture.remove() }

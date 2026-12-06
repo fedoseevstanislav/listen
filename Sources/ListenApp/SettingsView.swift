@@ -3,6 +3,7 @@ import Carbon.HIToolbox
 import ListenCore
 import Observation
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct SettingsView: View {
     let model: AppModel
@@ -131,88 +132,11 @@ struct SettingsView: View {
             .tabItem { Label("Dictation", systemImage: "mic") }
             .onAppear { model.refreshDictationAccessibility() }
 
-            Form {
-                Section("Apple Calendar") {
-                    Toggle("Read Apple Calendar", isOn: Binding(get: { settings.appleCalendar }, set: { value in
-                        Task { await model.calendar.setAppleEnabled(value) }
-                    }))
-                }
-                Section("Google Calendar") {
-                    TextField("Google Desktop OAuth Client ID", text: $settings.googleClientID)
-                        .onChange(of: settings.googleClientID) { model.calendar.resetGoogleClient() }
-                        .disabled(!settings.googleAccounts.isEmpty || model.calendar.busy)
-                    if settings.googleAccounts.isEmpty {
-                        SecureField("Google OAuth Client Secret", text: $draft.googleSecret)
-                            .disabled(model.calendar.busy)
-                    }
-                    TextField("Account Label", text: $draft.googleLabel, prompt: Text("Work, personal, or another name"))
-                    Button("Connect Google Calendar…") {
-                        let label = draft.googleLabel.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !draft.googleSecret.isEmpty {
-                            guard saveSecret(draft.googleSecret, account: "google-client-secret") else { return }
-                            draft.googleSecret = ""
-                            model.calendar.resetGoogleClient()
-                        }
-                        Task {
-                            await model.calendar.connect(label: label)
-                            draft.googleLabel = ""
-                        }
-                    }
-                    .disabled(settings.googleClientID.isEmpty || model.calendar.busy
-                              || draft.googleLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    ForEach(settings.googleAccounts) { account in
-                        HStack {
-                            Text(account.label)
-                            Spacer()
-                            Button("Disconnect") { Task { await model.calendar.disconnect(account) } }
-                                .disabled(model.calendar.busy)
-                        }
-                    }
-                    if !settings.googleAccounts.isEmpty {
-                        Button("Refresh Google Calendars") { Task { await model.calendar.refresh() } }
-                            .disabled(model.calendar.refreshing)
-                    }
-                }
-                if model.calendar.busy || model.calendar.refreshing { ProgressView().controlSize(.small) }
-                if let message = model.calendar.error { Text(message).foregroundStyle(.secondary) }
-            }
-            .tabItem { Label("Calendars", systemImage: "calendar") }
+            calendarsSettings
+                .tabItem { Label("Calendars", systemImage: "calendar") }
 
-            Form {
-                LabeledContent("Voiceprint Match Threshold") {
-                    HStack {
-                        Slider(value: $settings.voiceprintMatchThreshold, in: VoiceprintStore.thresholdRange, step: 0.01)
-                            .accessibilityLabel("Voiceprint Match Threshold")
-                        Text(settings.voiceprintMatchThreshold.formatted(.number.precision(.fractionLength(2))))
-                            .monospacedDigit()
-                    }
-                }
-                if model.people.isEmpty {
-                    Text("Assign a speaker in a transcript to add a person.").foregroundStyle(.secondary)
-                }
-                ForEach(model.people) { person in
-                    Section {
-                        ForEach(model.voiceSamples[person.id] ?? []) { sample in
-                            HStack {
-                                Text(sample.createdAt, format: .dateTime.month().day().hour().minute())
-                                Text(sample.durationSec.formatted(.number.precision(.fractionLength(1))) + " s")
-                                    .foregroundStyle(.secondary)
-                                Spacer()
-                                Button("Delete Sample", role: .destructive) {
-                                    Task { await model.deleteSample(sample) }
-                                }
-                            }
-                        }
-                        Button("Delete Profile", role: .destructive) {
-                            Task { await model.deleteProfile(person) }
-                        }
-                    } header: {
-                        Text("\(person.displayName) (\(person.sampleCount))")
-                    }
-                }
-                if let message = draft.voiceprintMessage { Text(message).foregroundStyle(.secondary) }
-            }
-            .tabItem { Label("People", systemImage: "person.wave.2") }
+            peopleSettings
+                .tabItem { Label("People", systemImage: "person.wave.2") }
         }
         .formStyle(.grouped)
         .padding(12)
@@ -224,6 +148,208 @@ struct SettingsView: View {
         .task {
             await model.startup()
             model.settingsDraft.exportDraft = settings.exportFolder
+        }
+    }
+
+    private var calendarsSettings: some View {
+        @Bindable var settings = model.settings
+        @Bindable var draft = model.settingsDraft
+        let calendar = model.calendar
+        let label = draft.googleLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let clientID = settings.googleClientID.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        return Form {
+            Section("Apple Calendar (Recommended)") {
+                Text("Reads any Google, iCloud, or Exchange calendars already connected in macOS System Settings → Internet Accounts.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Toggle("Read Apple Calendar", isOn: Binding(get: { settings.appleCalendar }, set: { value in
+                    Task { await calendar.setAppleEnabled(value) }
+                }))
+                Button("Open Internet Accounts…", action: openInternetAccounts)
+                    .controlSize(.small)
+            }
+            Section("Direct Google Calendar (OAuth)") {
+                TextField("Account Label", text: $draft.googleLabel, prompt: Text("Work"))
+                TextField("Google Desktop OAuth Client ID", text: $settings.googleClientID)
+                    .onChange(of: settings.googleClientID) { calendar.resetGoogleClient() }
+                    .disabled(!settings.googleAccounts.isEmpty || calendar.busy)
+                SecureField("Client Secret", text: $draft.googleSecret,
+                            prompt: Text(settings.hasGoogleClientSecret ? "Enter a replacement" : "If required"))
+                    .disabled(calendar.busy)
+                HStack {
+                    if settings.hasGoogleClientSecret {
+                        Text("Saved in Keychain").font(.caption).foregroundStyle(.secondary)
+                    }
+                    Button(settings.hasGoogleClientSecret ? "Replace Secret" : "Save Secret") {
+                        _ = updateGoogleSecret(draft.googleSecret.trimmingCharacters(in: .whitespacesAndNewlines))
+                    }
+                    .disabled(calendar.busy || draft.googleSecret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    if settings.hasGoogleClientSecret {
+                        Button("Clear Secret", role: .destructive) { _ = updateGoogleSecret("") }
+                            .disabled(calendar.busy)
+                    }
+                }
+                .controlSize(.small)
+                Button("Connect Google Calendar…") {
+                    let secret = draft.googleSecret.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !secret.isEmpty, !updateGoogleSecret(secret) { return }
+                    Task {
+                        await calendar.connect(label: label)
+                        if calendar.error == nil, draft.googleLabel.trimmingCharacters(in: .whitespacesAndNewlines) == label {
+                            draft.googleLabel = ""
+                        }
+                    }
+                }
+                .disabled(label.isEmpty || clientID.isEmpty || calendar.busy)
+                if label.isEmpty || clientID.isEmpty {
+                    Text("Enter an Account Label and a Google Cloud Desktop OAuth Client ID to enable sign-in.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                DisclosureGroup("How to create a Google Desktop OAuth Client ID") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("1. Open Google Cloud Console → APIs & Services and enable **Google Calendar API**.")
+                        Text("2. Choose Credentials → Create Credentials → OAuth client ID → **Desktop app**. In Google Auth platform, use Clients → Create Client.")
+                        Text("3. Copy the Client ID and any required Client Secret above. Add an Account Label (for example, Work), then click **Connect Google Calendar…**.")
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                }
+                ForEach(settings.googleAccounts) { account in
+                    HStack {
+                        Text(account.label)
+                        Spacer()
+                        Button("Disconnect") { Task { await calendar.disconnect(account) } }
+                            .disabled(calendar.busy)
+                    }
+                }
+                if !settings.googleAccounts.isEmpty {
+                    Button("Refresh Google Calendars") { Task { await calendar.refresh() } }
+                        .disabled(calendar.refreshing)
+                }
+            }
+            if calendar.busy || calendar.refreshing { ProgressView().controlSize(.small) }
+            if let message = calendar.error { Text(message).foregroundStyle(.secondary) }
+        }
+    }
+
+    private func openInternetAccounts() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.Internet-Accounts-Settings.extension"),
+           NSWorkspace.shared.open(url) { return }
+        if let fallback = URL(string: "x-apple.systempreferences:") { NSWorkspace.shared.open(fallback) }
+    }
+
+    private func updateGoogleSecret(_ value: String) -> Bool {
+        do {
+            try model.settings.saveSecret(value, account: "google-client-secret")
+            model.settingsDraft.googleSecret = ""
+            model.calendar.resetGoogleClient()
+            model.calendar.error = nil
+            return true
+        } catch {
+            model.calendar.error = "Keychain could not update the Google Client Secret."
+            return false
+        }
+    }
+
+    private var peopleSettings: some View {
+        @Bindable var settings = model.settings
+        @Bindable var draft = model.settingsDraft
+
+        return Form {
+            Section {
+                Text("Add 2–3 voice samples per person (across mics or meetings) for best speaker recognition. You can also assign speakers directly in any transcript.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                HStack {
+                    Button { editPersonName() } label: {
+                        Label("Add Person…", systemImage: "plus").labelStyle(.titleAndIcon)
+                    }
+                    if !model.people.contains(where: \.isSelf) {
+                        Button("Add \"Me\" Profile") {
+                            Task { await model.addPersonProfile(named: "Me", isSelf: true) }
+                        }
+                    }
+                }
+                .disabled(model.enrollingProfileID != nil)
+                if let message = model.settingsDraft.voiceprintMessage {
+                    Text(message).foregroundStyle(.secondary)
+                }
+            }
+            LabeledContent("Voiceprint Match Threshold") {
+                HStack {
+                    Slider(value: $settings.voiceprintMatchThreshold, in: VoiceprintStore.thresholdRange, step: 0.01)
+                        .accessibilityLabel("Voiceprint Match Threshold")
+                    Text(settings.voiceprintMatchThreshold.formatted(.number.precision(.fractionLength(2))))
+                        .monospacedDigit()
+                }
+            }
+            ForEach(model.people) { person in
+                personSection(person)
+            }
+        }
+        .alert(draft.editingPerson == nil ? "Add Person" : "Rename Profile", isPresented: $draft.showingPersonName) {
+            TextField("Name", text: $draft.personName)
+            Button(draft.editingPerson == nil ? "Add" : "Save") {
+                let name = draft.personName
+                let person = draft.editingPerson
+                Task {
+                    if let person { await model.renamePersonProfile(person, to: name) }
+                    else { await model.addPersonProfile(named: name) }
+                }
+            }
+            .disabled(draft.personName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            Button("Cancel", role: .cancel) {}
+        }
+    }
+
+    private func personSection(_ person: SpeakerProfile) -> some View {
+        let active = model.enrollingProfileID == person.id
+        let countdown = model.enrollmentCountdown
+        let recordTitle = active ? (countdown > 0 ? "Recording \(countdown)s…" : "Adding Sample…") : "Record 5s Sample"
+        let sampleLabel = person.sampleCount == 1 ? "sample" : "samples"
+
+        return Section {
+            HStack {
+                Button(recordTitle) {
+                    Task { await model.recordVoiceSample(for: person) }
+                }
+                Button("Import Audio…") { chooseVoiceSample(for: person) }
+                Button("Rename…") { editPersonName(person) }
+                Button("Delete Profile", role: .destructive) {
+                    Task { await model.deleteProfile(person) }
+                }
+            }
+            ForEach(model.voiceSamples[person.id] ?? []) { sample in
+                HStack {
+                    Text(sample.createdAt, format: .dateTime.month().day().hour().minute())
+                    Text(sample.durationSec.formatted(.number.precision(.fractionLength(1))) + " s")
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Delete Sample", role: .destructive) {
+                        Task { await model.deleteSample(sample) }
+                    }
+                }
+            }
+        } header: {
+            Text("\(person.displayName) (\(person.sampleCount) \(sampleLabel))")
+        }
+        .disabled(model.enrollingProfileID != nil)
+    }
+
+    private func editPersonName(_ person: SpeakerProfile? = nil) {
+        model.settingsDraft.editingPerson = person
+        model.settingsDraft.personName = person?.displayName ?? ""
+        model.settingsDraft.showingPersonName = true
+    }
+
+    private func chooseVoiceSample(for person: SpeakerProfile) {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.wav, .mpeg4Audio, .mp3, .aiff]
+        panel.allowsMultipleSelection = false
+        if panel.runModal() == .OK, let url = panel.url {
+            Task { await model.importVoiceSample(for: person, from: url) }
         }
     }
 

@@ -8,6 +8,7 @@ public enum VoiceprintStoreError: Error, Equatable, Sendable {
     case invalidThreshold
     case invalidName
     case duplicateProfile
+    case profileNotFound
     case database(Int32)
 }
 
@@ -81,8 +82,7 @@ public actor VoiceprintStore {
 
     @discardableResult
     public func createProfile(displayName: String, isSelf: Bool = false) throws -> SpeakerProfile {
-        let name = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty, !name.utf8.contains(0) else { throw VoiceprintStoreError.invalidName }
+        let name = try Self.validatedName(displayName)
         return try db.transaction {
             let profiles = try listProfiles()
             let matched: SpeakerProfile?
@@ -106,6 +106,24 @@ public actor VoiceprintStore {
 
     public func selfProfile() throws -> SpeakerProfile {
         try createProfile(displayName: "Me", isSelf: true)
+    }
+
+    @discardableResult
+    public func renameProfile(id: String, displayName: String) throws -> SpeakerProfile {
+        let name = try Self.validatedName(displayName)
+        let key = Self.nameKey(name)
+        return try db.transaction {
+            let profiles = try listProfiles()
+            guard let profile = profiles.first(where: { $0.id == id }) else {
+                throw VoiceprintStoreError.profileNotFound
+            }
+            guard !profiles.contains(where: { $0.id != id && Self.nameKey($0.displayName) == key }) else {
+                throw VoiceprintStoreError.duplicateProfile
+            }
+            try db.change("UPDATE speaker_profiles SET display_name = ?, updated_at = ? WHERE id = ?",
+                          [.text(name), .text(Self.timestamp(Date())), .text(id)])
+            return SpeakerProfile(id: id, displayName: name, isSelf: profile.isSelf, sampleCount: profile.sampleCount)
+        }
     }
 
     public func listProfiles() throws -> [SpeakerProfile] {
@@ -195,6 +213,12 @@ public actor VoiceprintStore {
             best = (profile, score)
         }
         return best
+    }
+
+    private static func validatedName(_ displayName: String) throws -> String {
+        let name = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, !name.utf8.contains(0) else { throw VoiceprintStoreError.invalidName }
+        return name
     }
 
     static func nameKey(_ name: String) -> String {

@@ -13,6 +13,9 @@ final class SettingsDraft {
     var googleLabel = ""
     var credentialMessage: String?
     var voiceprintMessage: String?
+    var personName = ""
+    var editingPerson: SpeakerProfile?
+    var showingPersonName = false
 }
 
 @MainActor @Observable
@@ -68,6 +71,10 @@ final class AppModel {
         didSet {
             if privacyMode, !oldValue, let dictation {
                 Task { await dictation.privacyModeEnabled() }
+                if dictationState == .listening {
+                    dictationHUDPrivacy = true
+                    dictationHUD.update(state: .listening, level: dictationLevel, privacyMode: true)
+                }
             }
         }
     }
@@ -87,6 +94,7 @@ final class AppModel {
     private(set) var screenshotAccess = false
     private(set) var screenshotError: String?
     private(set) var dictationState: DictationController.State = .idle
+    private(set) var dictationError: String?
     private(set) var hotkeyError: String?
     private(set) var dictationAccessibility = false
 
@@ -96,11 +104,20 @@ final class AppModel {
     @ObservationIgnored private var dictationAudio: AudioEngineDictationCapturer?
     @ObservationIgnored private var dictation: DictationController?
     @ObservationIgnored private var dictationUpdates: Task<Void, Never>?
+    @ObservationIgnored private var dictationLevels: Task<Void, Never>?
+    @ObservationIgnored private var dictationLevel = 0.0
+    @ObservationIgnored private var dictationHUDPrivacy = false
+    private let dictationHUD = DictationHUDController()
     @ObservationIgnored private var dictationCommand: Task<Void, Never>?
     @ObservationIgnored private var dictationParakeet: Task<FluidAudioParakeetProvider, any Error>?
 
     private(set) var people: [SpeakerProfile] = []
     private(set) var voiceSamples: [String: [VoiceEmbeddingSample]] = [:]
+    private(set) var enrollingProfileID: String?
+    private(set) var enrollmentCountdown = 0
+    private var recordingVoiceSample = false
+    @ObservationIgnored private var voiceprintMatcher: CampPlusVoiceprintMatcher?
+    @ObservationIgnored private var peopleReloadRevision = 0
     private var voiceprints: VoiceprintStore?
     private var sweeper: AudioArchiveSweeper?
     private var speakerResolver: HybridSpeakerResolver?
@@ -132,6 +149,11 @@ final class AppModel {
         self.settings = settings
         calendar = CalendarController(settings: settings)
         privacyMode = settings.defaultPrivacy
+    }
+
+    deinit {
+        dictationUpdates?.cancel()
+        dictationLevels?.cancel()
     }
 
     var currentDocument: MeetingDocument? { selectedID.flatMap { documents[$0] } }
@@ -198,7 +220,7 @@ final class AppModel {
     }
 
     func sendDictation(_ action: DictationController.Action) {
-        guard let dictation else { return }
+        guard !recordingVoiceSample, let dictation else { return }
         let previous = dictationCommand
         let mode = settings.dictationMode
         let privacy = privacyMode
@@ -226,12 +248,38 @@ final class AppModel {
         dictationUpdates = Task { [weak self, states = controller.states] in
             for await state in states {
                 guard let self else { return }
-                dictationState = state
+                updateDictationState(state, controller: controller, audio: audio)
                 refreshDictationAccessibility()
             }
         }
         refreshDictationAccessibility()
         configureDictationHotkey()
+    }
+
+    private func updateDictationState(_ state: DictationController.State, controller: DictationController,
+                                      audio: AudioEngineDictationCapturer) {
+        dictationState = state
+        dictationLevels?.cancel()
+        dictationLevels = nil
+        dictationLevel = 0
+        if case .error(let message) = state { dictationError = message }
+        if state == .listening {
+            dictationError = nil
+            dictationHUDPrivacy = privacyMode
+        }
+        dictationHUD.update(state: state, level: 0, privacyMode: dictationHUDPrivacy) { message in
+            Task { await controller.dismissError(message) }
+        }
+        guard state == .listening else { return }
+        dictationLevels = Task { [weak self] in
+            while !Task.isCancelled {
+                let level = await audio.takeLevel()
+                guard !Task.isCancelled, let self, dictationState == .listening else { return }
+                dictationLevel = level
+                dictationHUD.update(state: .listening, level: level, privacyMode: dictationHUDPrivacy)
+                do { try await Task.sleep(for: .milliseconds(67)) } catch { return }
+            }
+        }
     }
 
     private func dictationDispatcher(privateSession: Bool) async throws -> STTDispatcher {
@@ -292,6 +340,10 @@ final class AppModel {
 
     func changeExport(_ value: String) async {
         guard !isRecording, !changingRecording else { return }
+        if recordingVoiceSample {
+            exportError = "Finish recording the voice sample before changing the export folder."
+            return
+        }
         do {
             let updated = try validatedExport(value)
             changingRecording = true
@@ -397,6 +449,10 @@ final class AppModel {
 
     private func beginRecording(privacy: Bool, continuing existing: MeetingDocument? = nil) async {
         guard !changingRecording, !isRecording, let paths, let store, let engine else { return }
+        if recordingVoiceSample {
+            error = "Finish recording the voice sample before starting a meeting."
+            return
+        }
         changingRecording = true
         defer { changingRecording = false }
         error = nil
@@ -1020,6 +1076,142 @@ final class AppModel {
         }
     }
 
+    func addPersonProfile(named name: String, isSelf: Bool = false) async {
+        do {
+            guard let voiceprints else { throw VoiceprintStoreError.profileNotFound }
+            if isSelf { _ = try await voiceprints.selfProfile() }
+            else { try await voiceprints.createProfile(displayName: name) }
+            try await reloadPeople()
+            settingsDraft.voiceprintMessage = nil
+        } catch {
+            settingsDraft.voiceprintMessage = Self.personNameError(error, fallback: "The profile could not be added.")
+        }
+    }
+
+    func renamePersonProfile(_ person: SpeakerProfile, to newName: String) async {
+        do {
+            guard let voiceprints else { throw VoiceprintStoreError.profileNotFound }
+            try await voiceprints.renameProfile(id: person.id, displayName: newName)
+            try await reloadPeople()
+            settingsDraft.voiceprintMessage = nil
+        } catch {
+            settingsDraft.voiceprintMessage = Self.personNameError(error, fallback: "The profile could not be renamed.")
+        }
+    }
+
+    private static func personNameError(_ error: any Error, fallback: String) -> String {
+        switch error as? VoiceprintStoreError {
+        case .invalidName: return "Enter a name for this person."
+        case .duplicateProfile: return "A profile already uses this name."
+        default: return fallback
+        }
+    }
+
+    func recordVoiceSample(for person: SpeakerProfile, seconds: Int = 5) async {
+        guard activeID == nil, !changingRecording, dictationState == .idle, enrollingProfileID == nil else {
+            settingsDraft.voiceprintMessage = "Finish the current recording, dictation, or voice sample and try again."
+            return
+        }
+        guard let voiceprints, let audio = dictationAudio, let dictation else {
+            settingsDraft.voiceprintMessage = "Voice sample recording is unavailable."
+            return
+        }
+        guard Double(seconds) >= VoiceprintStore.minSpeechDuration else {
+            settingsDraft.voiceprintMessage = "Record at least 2 seconds of speech."
+            return
+        }
+
+        enrollingProfileID = person.id
+        recordingVoiceSample = true
+        settingsDraft.voiceprintMessage = nil
+        defer {
+            enrollingProfileID = nil
+            enrollmentCountdown = 0
+            recordingVoiceSample = false
+        }
+
+        // Wait for hotkey actions already queued before reserving the microphone.
+        await dictationCommand?.value
+        guard await dictation.state == .idle else {
+            settingsDraft.voiceprintMessage = "Finish dictation before recording a voice sample."
+            return
+        }
+        let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).wav")
+        do {
+            try await audio.startVoiceSample(at: tempURL)
+            defer { try? FileManager.default.removeItem(at: tempURL) }
+            let clock = ContinuousClock()
+            var tick = clock.now
+            do {
+                for remaining in stride(from: seconds, through: 1, by: -1) {
+                    enrollmentCountdown = remaining
+                    tick = tick.advanced(by: .seconds(1))
+                    try await clock.sleep(until: tick)
+                }
+            } catch {
+                _ = try? await audio.stop()
+                throw error
+            }
+            _ = try await audio.stop()
+            recordingVoiceSample = false
+            enrollmentCountdown = 0
+            try await enrollVoiceSample(for: person, from: tempURL, in: voiceprints)
+        } catch AudioCaptureError.microphoneDenied {
+            settingsDraft.voiceprintMessage = "Allow microphone access in System Settings to record a voice sample."
+        } catch is PathOverlapError {
+            settingsDraft.voiceprintMessage = "Choose an export folder outside the system temporary folder."
+        } catch is CancellationError {
+            settingsDraft.voiceprintMessage = "Voice sample recording canceled."
+        } catch {
+            settingsDraft.voiceprintMessage = Self.voiceSampleError(error, fallback: "The voice sample could not be recorded.")
+        }
+    }
+
+    func importVoiceSample(for person: SpeakerProfile, from url: URL) async {
+        guard enrollingProfileID == nil else {
+            settingsDraft.voiceprintMessage = "Wait for the current voice sample to finish."
+            return
+        }
+        guard let voiceprints else {
+            settingsDraft.voiceprintMessage = "The voiceprint store could not be opened."
+            return
+        }
+        enrollingProfileID = person.id
+        settingsDraft.voiceprintMessage = nil
+        defer { enrollingProfileID = nil }
+        let accessing = url.startAccessingSecurityScopedResource()
+        defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+        do {
+            try await enrollVoiceSample(for: person, from: url, in: voiceprints)
+        } catch {
+            settingsDraft.voiceprintMessage = Self.voiceSampleError(error, fallback: "The audio file could not be added as a voice sample.")
+        }
+    }
+
+    private func enrollVoiceSample(for person: SpeakerProfile, from url: URL, in store: VoiceprintStore) async throws {
+        let matcher: CampPlusVoiceprintMatcher
+        if let voiceprintMatcher {
+            matcher = voiceprintMatcher
+        } else {
+            matcher = try await CampPlusVoiceprintMatcher(profiles: [])
+            voiceprintMatcher = matcher
+        }
+        let (vector, durationSec) = try await matcher.extractEmbedding(from: url)
+        try Task.checkCancellation()
+        try await store.enrollSample(profileID: person.id, vector: vector, durationSec: durationSec)
+        try await reloadPeople()
+        let duration = durationSec.formatted(.number.precision(.fractionLength(1)))
+        let name = people.first(where: { $0.id == person.id })?.displayName ?? person.displayName
+        settingsDraft.voiceprintMessage = "Added \(duration) s voice sample for \(name)."
+    }
+
+    private static func voiceSampleError(_ error: any Error, fallback: String) -> String {
+        if error as? VoiceprintStoreError == .insufficientSpeech {
+            return "Choose a voice sample with at least 2 seconds of speech."
+        }
+        return fallback
+    }
+
     func deleteProfile(_ profile: SpeakerProfile) async {
         do {
             try await voiceprints?.deleteProfile(id: profile.id)
@@ -1042,10 +1234,12 @@ final class AppModel {
 
     private func reloadPeople() async throws {
         guard let voiceprints else { return }
+        peopleReloadRevision += 1
+        let revision = peopleReloadRevision
         let profiles = try await voiceprints.listProfiles()
         var samples: [String: [VoiceEmbeddingSample]] = [:]
         for profile in profiles { samples[profile.id] = try await voiceprints.listSamples(profileID: profile.id) }
-        guard self.voiceprints === voiceprints else { return }
+        guard self.voiceprints === voiceprints, peopleReloadRevision == revision else { return }
         people = profiles
         voiceSamples = samples
     }

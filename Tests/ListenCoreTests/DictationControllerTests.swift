@@ -283,6 +283,14 @@ struct DictationControllerTests {
     }
 
     @Test
+    func inactiveDictationCapturerReportsZeroLevel() async throws {
+        let fixture = TestPaths()
+        defer { fixture.remove() }
+        let audio = AudioEngineDictationCapturer(paths: try fixture.make())
+        #expect(await audio.takeLevel() == 0)
+    }
+
+    @Test
     func speechGateDistinguishesSilenceAcrossDrainBoundaries() {
         var gate = PCM16SpeechGate()
         gate.append(Array(repeating: 0, count: 640))
@@ -311,6 +319,12 @@ struct DictationControllerTests {
         #expect(await provider.reads == 1)
         #expect(await inserter.texts.isEmpty)
         #expect(!FileManager.default.fileExists(atPath: audio.url.path))
+
+        let failure = await controller.state
+        await controller.dismissError("Older error")
+        #expect(await controller.state == failure)
+        await controller.dismissError("Dictation could not finish. Check the microphone and speech engine.")
+        #expect(await controller.state == .idle)
     }
 
     @Test
