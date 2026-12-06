@@ -274,6 +274,89 @@ struct LocalLoopbackLLMProviderTests {
         #expect(await transport.requests.isEmpty)
     }
 
+    @Test(arguments: ["fixture:cloud", "fixture:70b-CLOUD"])
+    func privateGenerationRejectsCloudTagsBeforeTransport(model: String) async {
+        let transport = Transport()
+        let provider = LocalLoopbackLLMProvider(model: model, requireLocalWeights: true, transport: transport)
+        await #expect(throws: LocalLoopbackLLMError.remoteModelBlocked) {
+            try await provider.suggestTitle(transcript: "Speech", notes: "", privacyMode: true)
+        }
+        #expect(await transport.requests.isEmpty)
+    }
+
+    @Test(arguments: ["remote_host", "remote_model"])
+    func privateGenerationRejectsRemoteOllamaMetadata(field: String) async throws {
+        let endpoint = try #require(URL(string: "http://127.0.0.1:11434/v1/chat/completions"))
+        let transport = Transport([Reply("{\"\(field)\":\"fixture\"}")])
+        let provider = LocalLoopbackLLMProvider(model: "fixture", endpoint: endpoint, requireLocalWeights: true,
+                                               transport: transport)
+        await #expect(throws: LocalLoopbackLLMError.remoteModelBlocked) {
+            try await provider.suggestTitle(transcript: "Speech", notes: "", privacyMode: true)
+        }
+        let requests = await transport.requests
+        let request = try #require(requests.first)
+        #expect(requests.count == 1)
+        #expect(request.url?.absoluteString == "http://127.0.0.1:11434/api/show")
+        #expect(request.httpMethod == "POST")
+        let body = try payload(request)
+        #expect(body["name"] as? String == "fixture")
+        #expect(body.count == 1)
+    }
+
+    @Test
+    func privateGenerationRejectsRemoteModelListedInTags() async throws {
+        let endpoint = try #require(URL(string: "http://127.0.0.1:11434/api/generate"))
+        let transport = Transport([
+            Reply(#"{"model_info":{}}"#),
+            Reply(#"{"models":[{"model":"fixture:latest","remote_model":"remote-fixture"}]}"#),
+        ])
+        let provider = LocalLoopbackLLMProvider(model: "library/fixture", endpoint: endpoint, requireLocalWeights: true,
+                                               transport: transport)
+        await #expect(throws: LocalLoopbackLLMError.remoteModelBlocked) {
+            try await provider.suggestTitle(transcript: "Speech", notes: "", privacyMode: true)
+        }
+        #expect(await transport.requests.compactMap { $0.url?.path } == ["/api/show", "/api/tags"])
+    }
+
+    @Test(arguments: ["/api/chat", "/api/generate"])
+    func privateGenerationAllowsLocalOllamaAndCachesVerification(path: String) async throws {
+        let endpoint = try #require(URL(string: "http://127.0.0.1:11434\(path)"))
+        let response = path == "/api/chat" ? Reply(#"{"message":{"content":"Local notes"}}"#)
+                                           : Reply(#"{"response":"Local notes"}"#)
+        let transport = Transport([
+            Reply(#"{"remote_host":"","model_info":{}}"#),
+            Reply(#"{"models":[{"name":"fixture:latest"},{"name":"other:latest","remote_model":"remote-fixture"}]}"#),
+            response, response,
+        ])
+        let provider = LocalLoopbackLLMProvider(model: "fixture", endpoint: endpoint, requireLocalWeights: true,
+                                               transport: transport)
+        for _ in 0..<2 {
+            #expect(try await provider.enhanceNotes(rawNotes: "Draft", transcript: "Speech", title: "Planning",
+                                                   privacyMode: true) == "Local notes")
+        }
+        #expect(await transport.requests.compactMap { $0.url?.path } == ["/api/show", "/api/tags", path, path])
+    }
+
+    @Test(arguments: ["/v1/chat/completions", "/api/chat", "/api/generate"])
+    func privateGenerationOnlyAllowsMissingMetadataForNonOllama(path: String) async throws {
+        let endpoint = try #require(URL(string: "http://127.0.0.1:8080\(path)"))
+        let openAI = path.hasPrefix("/v1/")
+        let missing = Reply("Not found", status: 404)
+        let completion = Reply(#"{"choices":[{"message":{"content":"Local notes"}}]}"#)
+        let transport = Transport(openAI ? [missing, missing, completion] : [missing, missing])
+        let provider = LocalLoopbackLLMProvider(model: "fixture", endpoint: endpoint, requireLocalWeights: true,
+                                               transport: transport)
+        if openAI {
+            #expect(try await provider.enhanceNotes(rawNotes: "Draft", transcript: "Speech", title: "Planning",
+                                                   privacyMode: true) == "Local notes")
+        } else {
+            await #expect(throws: LocalLoopbackLLMError.localWeightsUnverified) {
+                try await provider.suggestTitle(transcript: "Speech", notes: "", privacyMode: true)
+            }
+        }
+        #expect(await transport.requests.count == (openAI ? 3 : 2))
+    }
+
     @Test
     func discoversOllamaModelsAtSameOrigin() async throws {
         let endpoint = try #require(URL(string: "http://127.0.0.1:12345/prefix/api/chat"))

@@ -182,6 +182,22 @@ struct MeetingStoreTests {
     }
 
     @Test(arguments: [false, true])
+    func listMeetingsSkipsMalformedSiblingManifest(privacyMode: Bool) async throws {
+        let fixture = TestPaths()
+        defer { fixture.remove() }
+        let paths = try fixture.make()
+        let store = MeetingStore(paths: paths)
+        let healthy = try await store.startMeeting(title: "Healthy", captureMode: .offlineRoom,
+                                                   sttEngine: "local", privacyMode: privacyMode)
+        try await store.finalizeMeeting(healthy.meetingID, notes: "Saved notes")
+        let broken = paths.meetingDirectory(id: MeetingID(), privacyMode: privacyMode)
+        try FileManager.default.createDirectory(at: broken, withIntermediateDirectories: false)
+        try Data("incomplete JSON".utf8).write(to: broken.appendingPathComponent("manifest.json"))
+
+        #expect(try await store.listMeetings().map(\.meetingID) == [healthy.meetingID])
+    }
+
+    @Test(arguments: [false, true])
     func deleteMeetingRefusesRedirectedDirectories(privacyMode: Bool) async throws {
         let temp = TestPaths()
         defer { temp.remove() }

@@ -16,6 +16,7 @@ struct ListenApp: App {
     var body: some Scene {
         Window("Listen", id: "workspace") {
             WorkspaceView(model: model)
+                .onAppear { appDelegate.model = model }
         }
         .defaultSize(width: 1_040, height: 680)
         .defaultLaunchBehavior(.presented)
@@ -44,10 +45,43 @@ struct ListenApp: App {
     }
 }
 
+@MainActor
 private final class ListenAppDelegate: NSObject, NSApplicationDelegate {
+    weak var model: AppModel?
+    private var quitRequest: UUID?
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         // Recording and dictation controls remain available after closing the workspace.
         false
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard quitRequest == nil else { return .terminateLater }
+        guard let model else { return .terminateNow }
+        model.beginQuitting()
+        guard model.hasDirtyNotes else { return .terminateNow }
+
+        let request = UUID()
+        quitRequest = request
+        Task {
+            do {
+                try await model.flushDirtyNotes()
+                finishQuit(sender, request: request)
+            } catch {
+                finishQuit(sender, request: request, error: "Listen could not save your notes before quitting.")
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+            self?.finishQuit(sender, request: request, error: "Listen is still saving your notes. Try quitting again.")
+        }
+        return .terminateLater
+    }
+
+    private func finishQuit(_ sender: NSApplication, request: UUID, error: String? = nil) {
+        guard quitRequest == request else { return }
+        quitRequest = nil
+        if let error { model?.cancelQuitting(message: error) }
+        sender.reply(toApplicationShouldTerminate: error == nil)
     }
 }
 
@@ -102,7 +136,7 @@ private struct ListenMenu: View {
                     if model.error != nil { openWorkspace() }
                 }
             }
-            .disabled(model.changingRecording)
+            .disabled(!model.canStartRecording)
             .help(model.startRecordingHelp)
         }
         Toggle("Privacy Mode", isOn: $model.privacyMode)

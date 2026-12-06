@@ -313,6 +313,16 @@ public actor MeetingStore {
                                  threshold: Int = ScreenShareMonitor.defaultThreshold,
                                  interval: TimeInterval = ScreenShareMonitor.defaultInterval,
                                  capture: @Sendable () throws -> ScreenshotFrame) throws -> Bool {
+        try appendScreenshot(to: id, screenShareActive: screenShareActive, at: date, threshold: threshold,
+                             interval: interval, unencoded: {
+            let frame = try capture()
+            return UnencodedScreenFrame(differenceHash: frame.differenceHash, appBundle: frame.appBundle) { frame.png }
+        })
+    }
+
+    func appendScreenshot(to id: MeetingID, screenShareActive: Bool, at date: Date,
+                          threshold: Int, interval: TimeInterval,
+                          unencoded: @Sendable () throws -> UnencodedScreenFrame) throws -> Bool {
         var meeting = try recording(id)
         guard screenShareActive else { return false }
         if let lastSample = meeting.lastScreenshotSampleAt, date.timeIntervalSince(lastSample) < interval {
@@ -320,13 +330,14 @@ public actor MeetingStore {
         }
         meeting.lastScreenshotSampleAt = date
         active[id] = meeting
-        let frame = try capture()
+        let frame = try unencoded()
         if let previous = meeting.journal.screenshots.last,
            let hash = UInt64(previous.dhash, radix: 16),
            (hash ^ frame.differenceHash).nonzeroBitCount <= threshold {
             return false
         }
-        guard frame.png.starts(with: [137, 80, 78, 71, 13, 10, 26, 10]) else {
+        let png = try frame.encodePNG()
+        guard png.starts(with: [137, 80, 78, 71, 13, 10, 26, 10]) else {
             throw MeetingStoreError.invalidScreenshot
         }
 
@@ -336,7 +347,7 @@ public actor MeetingStore {
         let number = meeting.journal.screenshots.count + 1
         let name = Self.screenshotName(number)
         let url = folder.appendingPathComponent(name)
-        try DurableFile.replace(url, with: frame.png)
+        try DurableFile.replace(url, with: png)
         let hex = String(frame.differenceHash, radix: 16)
         let shot = LiveEvent.Screenshot(path: "screenshots/\(name)", capturedAt: date,
                                         dhash: String(repeating: "0", count: 16 - hex.count) + hex,
@@ -387,12 +398,16 @@ public actor MeetingStore {
             return try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)
                 .compactMap { directory in
                     guard let id = MeetingID(rawValue: directory.lastPathComponent) else { return nil }
-                    let directory = try paths.validatedDirectory(directory)
-                    if active[id]?.manifest.privacyMode == privacyMode { return try recording(id).manifest }
-                    let manifest = try readManifest(directory, id: id, privacyMode: privacyMode)
-                    if try DurableFile.existsWithoutFollowingSymlink(directory.appendingPathComponent(".pending-title.json")),
-                       let recovered = try completedMeeting(id, privacyMode: privacyMode) { return recovered.manifest }
-                    return manifest
+                    do {
+                        let directory = try paths.validatedDirectory(directory)
+                        if active[id]?.manifest.privacyMode == privacyMode { return try recording(id).manifest }
+                        let manifest = try readManifest(directory, id: id, privacyMode: privacyMode)
+                        if try DurableFile.existsWithoutFollowingSymlink(directory.appendingPathComponent(".pending-title.json")),
+                           let recovered = try completedMeeting(id, privacyMode: privacyMode) { return recovered.manifest }
+                        return manifest
+                    } catch {
+                        return nil
+                    }
                 }
         }.sorted { $0.startedAt > $1.startedAt }
     }

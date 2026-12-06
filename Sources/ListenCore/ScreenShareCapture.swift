@@ -95,6 +95,12 @@ public struct ScreenCaptureKitFrameCapturer: ScreenFrameCapturer {
     public init() {}
 
     public func captureFrame(for share: ActiveScreenShare) async throws -> ScreenshotFrame {
+        let frame = try await captureUnencodedFrame(for: share)
+        return ScreenshotFrame(png: try frame.encodePNG(), differenceHash: frame.differenceHash,
+                               appBundle: frame.appBundle)
+    }
+
+    public func captureUnencodedFrame(for share: ActiveScreenShare) async throws -> UnencodedScreenFrame {
         guard CGPreflightScreenCaptureAccess() else { throw CaptureError.permissionRequired }
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         try Task.checkCancellation()
@@ -121,10 +127,13 @@ public struct ScreenCaptureKitFrameCapturer: ScreenFrameCapturer {
         configuration.ignoreShadowsSingleWindow = true
         let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
         try Task.checkCancellation()
-        return try Self.encode(image, appBundle: share.appBundle)
+        let hash = try Self.differenceHash(image)
+        return UnencodedScreenFrame(differenceHash: hash, appBundle: share.appBundle) {
+            try Self.encodePNG(image)
+        }
     }
 
-    private static func encode(_ image: CGImage, appBundle: String) throws -> ScreenshotFrame {
+    private static func differenceHash(_ image: CGImage) throws -> UInt64 {
         var luminance = [UInt8](repeating: 0, count: 72)
         try luminance.withUnsafeMutableBytes { bytes in
             guard let context = CGContext(data: bytes.baseAddress, width: 9, height: 8, bitsPerComponent: 8,
@@ -135,6 +144,10 @@ public struct ScreenCaptureKitFrameCapturer: ScreenFrameCapturer {
             context.interpolationQuality = .high
             context.draw(image, in: CGRect(x: 0, y: 0, width: 9, height: 8))
         }
+        return ScreenshotFrame.differenceHash(luminance: luminance)
+    }
+
+    private static func encodePNG(_ image: CGImage) throws -> Data {
         let png = NSMutableData()
         guard let destination = CGImageDestinationCreateWithData(png as CFMutableData, "public.png" as CFString,
                                                                   1, nil) else {
@@ -142,13 +155,32 @@ public struct ScreenCaptureKitFrameCapturer: ScreenFrameCapturer {
         }
         CGImageDestinationAddImage(destination, image, nil)
         guard CGImageDestinationFinalize(destination) else { throw CaptureError.imageEncoding }
-        return ScreenshotFrame(png: png as Data, differenceHash: ScreenshotFrame.differenceHash(luminance: luminance),
-                               appBundle: appBundle)
+        return png as Data
+    }
+}
+
+public struct UnencodedScreenFrame: Sendable {
+    public let differenceHash: UInt64
+    public let appBundle: String
+    public let encodePNG: @Sendable () throws -> Data
+
+    public init(differenceHash: UInt64, appBundle: String, encodePNG: @escaping @Sendable () throws -> Data) {
+        self.differenceHash = differenceHash
+        self.appBundle = appBundle
+        self.encodePNG = encodePNG
     }
 }
 
 public protocol ScreenFrameCapturer: Sendable {
     func captureFrame(for share: ActiveScreenShare) async throws -> ScreenshotFrame
+    func captureUnencodedFrame(for share: ActiveScreenShare) async throws -> UnencodedScreenFrame
+}
+
+extension ScreenFrameCapturer {
+    public func captureUnencodedFrame(for share: ActiveScreenShare) async throws -> UnencodedScreenFrame {
+        let frame = try await captureFrame(for: share)
+        return UnencodedScreenFrame(differenceHash: frame.differenceHash, appBundle: frame.appBundle) { frame.png }
+    }
 }
 
 public actor ScreenShareMonitor {
@@ -230,12 +262,12 @@ public actor ScreenShareMonitor {
               let share = detected ?? (manualShareOverride ? ActiveScreenShare(appBundle: "manual") : nil)
         else { return false }
 
-        let frame = try await capturer.captureFrame(for: share)
+        let frame = try await capturer.captureUnencodedFrame(for: share)
         guard !stopped, !Task.isCancelled, detected != nil || manualShareOverride else { return false }
         return try await store.appendScreenshot(to: meetingID, screenShareActive: true, at: date,
-                                                threshold: threshold, interval: interval) {
+                                                threshold: threshold, interval: interval, unencoded: {
             try Task.checkCancellation()
             return frame
-        }
+        })
     }
 }

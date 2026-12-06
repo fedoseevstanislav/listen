@@ -1,4 +1,5 @@
 import Foundation
+import LocalAuthentication
 import Security
 
 public struct CalendarTokens: Codable, Equatable, Sendable {
@@ -55,6 +56,17 @@ public struct KeychainCredentials: Sendable {
     private let service: String
 
     public init(service: String) { self.service = service }
+
+    public func hasItem(account: String) -> Bool {
+        let context = LAContext()
+        context.interactionNotAllowed = true
+        var query = query(account)
+        query[kSecReturnAttributes as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+        query[kSecUseAuthenticationContext as String] = context
+        var result: CFTypeRef?
+        return SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess
+    }
 
     public func load(account: String) throws -> Data? {
         var query = query(account)

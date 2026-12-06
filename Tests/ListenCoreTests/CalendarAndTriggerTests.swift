@@ -138,6 +138,29 @@ struct CalendarAndTriggerTests {
     }
 
     @Test
+    func armedCalendarPromptUsesUpdatedEventAndDismissesAfterReschedule() {
+        let event = CalendarEvent(id: "occurrence", title: "Planning", startsAt: now.addingTimeInterval(30),
+                                  endsAt: now.addingTimeInterval(120))
+        var machine = CaptureStateMachine()
+        var coordinator = MeetingTriggerCoordinator()
+        #expect(coordinator.update(events: [event], callActive: false, machine: &machine, at: now)?.event == event)
+
+        let updated = CalendarEvent(id: event.id, title: "Review", startsAt: now.addingTimeInterval(40),
+                                    endsAt: now.addingTimeInterval(180), attendeeNames: ["Guest"])
+        let refreshed = coordinator.update(events: [updated], callActive: false, machine: &machine, at: now)
+        #expect(refreshed?.event == updated)
+        #expect(refreshed?.expiresAt == updated.endsAt)
+        #expect(machine.state == .armed)
+
+        let moved = CalendarEvent(id: event.id, title: updated.title, startsAt: now.addingTimeInterval(240),
+                                  endsAt: now.addingTimeInterval(480))
+        #expect(coordinator.update(events: [moved], callActive: false, machine: &machine, at: now) == nil)
+        #expect(machine.state == .idle)
+        #expect(coordinator.update(events: [moved], callActive: false, machine: &machine,
+                                   at: moved.startsAt.addingTimeInterval(-60))?.event == moved)
+    }
+
+    @Test
     func audioActivityCanArmAgainAfterCallEndsAndApprovalStartsCapture() {
         var machine = CaptureStateMachine()
         var coordinator = MeetingTriggerCoordinator()

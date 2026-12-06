@@ -38,7 +38,13 @@ final class MeetingDocument {
     var manifest: MeetingManifest
     var titleDraft: String?
     var notes: String
-    var turns: [TranscriptTurn]
+    var hasUnsavedNotes = false
+    @ObservationIgnored var notesRevision = 0
+    @ObservationIgnored var recordingGeneration = 0
+    var turns: [TranscriptTurn] {
+        didSet { paragraphs = TranscriptParagraph.coalescing(turns) }
+    }
+    private(set) var paragraphs: [TranscriptParagraph]
     var followLiveTranscript = true
     var screenshotURLs: [URL]
     var copiedNotes = false
@@ -67,6 +73,7 @@ final class MeetingDocument {
         self.manifest = manifest
         self.notes = notes
         self.turns = turns
+        self.paragraphs = TranscriptParagraph.coalescing(turns)
         self.screenshotURLs = screenshotURLs
         transcriptRevision = manifest.revision
     }
@@ -83,6 +90,7 @@ final class AppModel {
     let settingsDraft: SettingsDraft
     let calendar: CalendarController
     let audioPlayer = MeetingAudioPlayer()
+    let screenshotThumbnails = ScreenshotThumbnailCache()
     var showTranscript = false
     var showChat = false
     private(set) var meetings: [MeetingManifest] = []
@@ -114,6 +122,10 @@ final class AppModel {
     var localModelsStatus: String?
     private(set) var loadingLocalModels = false
     private(set) var exportError: String?
+    private var configuringStorage = true
+    var storageReady: Bool { !configuringStorage && store != nil }
+    private(set) var isQuitting = false
+    var canStartRecording: Bool { storageReady && !isQuitting && !isRecording && !changingRecording }
     private(set) var changingRecording = false
     private(set) var isPaused = false
     private(set) var micLevel: Double = 0
@@ -171,7 +183,7 @@ final class AppModel {
     @ObservationIgnored private var transcriber: Task<ArchiveTranscriber, any Error>?
     @ObservationIgnored private var triggerDeadline: Task<Void, Never>?
     @ObservationIgnored private var retentionTask: Task<Void, Never>?
-    @ObservationIgnored private var noteWrites: [MeetingID: Task<Void, Never>] = [:]
+    @ObservationIgnored private var noteWrites: [MeetingID: Task<Void, any Error>] = [:]
     @ObservationIgnored private var titleWrites: [MeetingID: Task<Void, Never>] = [:]
     @ObservationIgnored private var started = false
     @ObservationIgnored private var triggerRevision = 0
@@ -208,6 +220,7 @@ final class AppModel {
     }
 
     var startRecordingHelp: String {
+        if !storageReady { return "Listen is opening meeting storage" }
         if changingRecording { return "Wait for the recording change to finish" }
         if isRecording { return "Stop the current recording before starting another" }
         return "Start recording a new meeting"
@@ -269,13 +282,25 @@ final class AppModel {
 
     func configureDictationHotkey() {
         hotkeyError = nil
-        guard !shortcutRecording, settings.dictationHotkeyEnabled, dictation != nil else {
+        guard settings.dictationHotkeyEnabled else {
+            hotkey.unregister()
+            if let dictation {
+                let previous = dictationCommand
+                dictationCommand = Task {
+                    await previous?.value
+                    await dictation.cancelHotkeySession()
+                }
+            }
+            return
+        }
+        guard !shortcutRecording, dictation != nil else {
             hotkey.unregister()
             return
         }
         do {
             try hotkey.register(settings.dictationShortcut) { [weak self] down in
-                self?.sendDictation(down ? .hotkeyPressed : .hotkeyReleased)
+                guard let self, settings.dictationHotkeyEnabled else { return }
+                sendDictation(down ? .hotkeyPressed : .hotkeyReleased)
             }
         } catch {
             hotkeyError = "This shortcut is unavailable. Choose another shortcut."
@@ -385,10 +410,11 @@ final class AppModel {
             }
             do { try AudioArchiveSweeper.sweepOrphanedTempAudio(in: initial) }
             catch { self.error = "Listen could not remove leftover dictation audio." }
-            await setStorage(initial)
+            await configureStorage(initial)
         } catch {
             self.error = "Listen could not open its meeting storage."
         }
+        configuringStorage = false
         let detector = CallDetector { [weak self] _ in self?.scheduleTriggers() }
         self.detector = detector
         do { try detector.start() } catch { self.error = "Microphone activity monitoring is unavailable." }
@@ -402,7 +428,7 @@ final class AppModel {
     }
 
     func changeExport(_ value: String) async {
-        guard !isRecording, !changingRecording else { return }
+        guard !configuringStorage, !isRecording, !changingRecording, !isQuitting else { return }
         if recordingVoiceSample {
             exportError = "Finish recording the voice sample before changing the Meetings Folder."
             return
@@ -414,10 +440,18 @@ final class AppModel {
                 exportError = nil
                 return
             }
+            configuringStorage = true
             changingRecording = true
-            defer { changingRecording = false }
-            for document in documents.values { await persistNotes(document) }
-            await setStorage(updated)
+            defer {
+                configuringStorage = false
+                changingRecording = false
+            }
+            do { try await flushDirtyNotes() }
+            catch {
+                exportError = "The Meetings Folder could not be changed because unsaved notes could not be saved."
+                return
+            }
+            await configureStorage(updated)
             settings.exportFolder = updated.exportRoot.path
             exportError = nil
             scheduleTriggers()
@@ -438,7 +472,8 @@ final class AppModel {
         return "Choose a valid, accessible Meetings Folder."
     }
 
-    private func setStorage(_ paths: StoragePaths) async {
+    private func configureStorage(_ paths: StoragePaths) async {
+        guard activeID == nil else { return }
         closeAudioSamples(in: currentDocument)
         self.paths = paths
         let store = MeetingStore(paths: paths)
@@ -558,7 +593,7 @@ final class AppModel {
 
     private func beginRecording(privacy: Bool, continuing existing: MeetingDocument? = nil,
                                 calendarEvent: CalendarEvent? = nil) async {
-        guard !changingRecording, !isRecording, let paths, let store, let engine else { return }
+        guard canStartRecording, let paths, let store, let engine else { return }
         if recordingVoiceSample {
             error = "Finish recording the voice sample before starting a meeting."
             return
@@ -584,16 +619,13 @@ final class AppModel {
             let manifest: MeetingManifest
             let event: CalendarEvent?
             if let existing {
+                existing.recordingGeneration += 1
                 let id = existing.manifest.meetingID
                 let pendingTitle = titleWrites.removeValue(forKey: id)
                 pendingTitle?.cancel()
                 await pendingTitle?.value
                 await persistTitle(existing, submitting: true)
-                if let pendingNotes = noteWrites.removeValue(forKey: id) {
-                    pendingNotes.cancel()
-                    await pendingNotes.value
-                    await persistNotes(existing)
-                }
+                try await flushNotes(in: existing)
                 manifest = try await store.reopenMeeting(id: id, privacyMode: existing.manifest.privacyMode)
                 event = nil
             } else {
@@ -625,6 +657,7 @@ final class AppModel {
             }
 
             let document = existing ?? MeetingDocument(manifest: manifest)
+            if existing == nil { document.recordingGeneration += 1 }
             if let event { document.attendeeNames = event.attendeeNames }
             activeID = id
             documents[id] = document
@@ -785,6 +818,7 @@ final class AppModel {
         guard !changingRecording, let id = activeID, let document = documents[id], let engine, let store else { return }
         changingRecording = true
         captureState = .finalizing
+        audioPlayer.stop()
         recordingLevels?.cancel()
         recordingLevels = nil
         micLevel = 0
@@ -823,12 +857,15 @@ final class AppModel {
         let captureMode = document.manifest.captureMode
         let zoom = self.zoom
         async let zoomHints: [String] = captureMode == .offlineRoom ? [] : zoom.hints()
+        async let flushedNotes: Void = flushNotes(in: document)
         var status: MeetingStatus = .final
         do { status = try await engine.stop() }
         catch {
             status = .failed
             self.error = "Audio capture stopped unexpectedly. Listen saved the available audio."
         }
+        do { try await flushedNotes }
+        catch { self.error = "The notes could not be saved before finalizing the meeting." }
         if let sweeper {
             do {
                 try await sweeper.registerExistingArchive(meetingID: id, retention: settings.retention, createdAt: stoppedAt,
@@ -858,9 +895,9 @@ final class AppModel {
         pendingTitle?.cancel()
         await pendingTitle?.value
         await persistTitle(document, submitting: true)
-        noteWrites.removeValue(forKey: id)?.cancel()
         do {
             updateManifest(try await store.finalizeMeeting(id, notes: document.notes, status: status), in: document)
+            document.hasUnsavedNotes = false
             didFinalize = true
             await refreshTranscript(document, store: store)
             refreshAudioArchive(for: document)
@@ -942,14 +979,67 @@ final class AppModel {
     }
 
     func editNotes(_ notes: String, in document: MeetingDocument) {
+        guard canEditNotes(in: document), document.notes != notes else { return }
+        document.previousNotesBeforeEnhance = nil
+        setNotes(notes, in: document)
+        scheduleNoteSave(document, debounced: true)
+    }
+
+    func canEditNotes(in document: MeetingDocument) -> Bool {
+        storageReady && !isQuitting && captureState != .finalizing
+            && documents[document.manifest.meetingID] === document
+            && !deletingMeetingIDs.contains(document.manifest.meetingID)
+    }
+
+    private func setNotes(_ notes: String, in document: MeetingDocument) {
         document.notes = notes
+        document.notesRevision += 1
+        document.hasUnsavedNotes = true
+    }
+
+    @discardableResult
+    private func scheduleNoteSave(_ document: MeetingDocument, debounced: Bool) -> Task<Void, any Error> {
         let id = document.manifest.meetingID
-        noteWrites[id]?.cancel()
-        noteWrites[id] = Task { [weak self] in
-            do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
-            self?.noteWrites.removeValue(forKey: id)
-            await self?.persistNotes(document)
+        let previous = noteWrites[id]
+        previous?.cancel()
+        let write = Task { [weak self] in
+            _ = await previous?.result
+            if debounced {
+                do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+            }
+            guard let self else { return }
+            defer { if !Task.isCancelled { self.noteWrites.removeValue(forKey: id) } }
+            do { try await self.persistNotes(document) }
+            catch {
+                if debounced { self.error = "The notes could not be saved." }
+                throw error
+            }
         }
+        noteWrites[id] = write
+        return write
+    }
+
+    private func flushNotes(in document: MeetingDocument) async throws {
+        guard document.hasUnsavedNotes else { return }
+        try await scheduleNoteSave(document, debounced: false).value
+    }
+
+    func flushDirtyNotes() async throws {
+        for document in documents.values where document.hasUnsavedNotes {
+            try await flushNotes(in: document)
+        }
+    }
+
+    var hasDirtyNotes: Bool { documents.values.contains(where: \.hasUnsavedNotes) }
+
+    func beginQuitting() {
+        isQuitting = true
+        audioPlayer.stop()
+    }
+
+    func cancelQuitting(message: String) {
+        isQuitting = false
+        error = message
     }
 
     func refreshLocalModels() async {
@@ -1000,13 +1090,18 @@ final class AppModel {
     }
 
     func canEnhance(_ document: MeetingDocument) -> Bool {
-        !document.enhancing && !aiBlocked(for: document) && !aiDisabledLocalOnly(for: document)
+        canEditNotes(in: document) && !changingRecording && !document.enhancing
+            && !aiBlocked(for: document) && !aiDisabledLocalOnly(for: document)
             && (!document.notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !document.turns.isEmpty)
     }
 
     func enhance(_ document: MeetingDocument) async {
         guard canEnhance(document) else { return }
         let original = document.notes
+        let notesRevision = document.notesRevision
+        let transcriptRevision = document.transcriptRevision
+        let liveTranscriptSequence = document.liveTranscriptSequence
+        let recordingGeneration = document.recordingGeneration
         let privacyMode = document.manifest.privacyMode
         let localEndpoint = usesLocalLLM(forPrivacyMode: privacyMode) ? settings.localLLMEndpoint : nil
         document.enhancing = true
@@ -1016,22 +1111,25 @@ final class AppModel {
                 rawNotes: original, transcript: document.transcript, title: document.manifest.title,
                 privacyMode: privacyMode
             )
-            let id = document.manifest.meetingID
-            guard documents[id] === document, !deletingMeetingIDs.contains(id) else { return }
-            guard document.notes == original else {
+            guard canEditNotes(in: document), !changingRecording, document.recordingGeneration == recordingGeneration,
+                  document.transcriptRevision == transcriptRevision,
+                  document.liveTranscriptSequence == liveTranscriptSequence else { return }
+            guard document.notesRevision == notesRevision, document.notes == original else {
                 error = "Notes changed during enhancement. Run it again to include your edits."
                 return
             }
             document.previousNotesBeforeEnhance = original
-            document.notes = updated
-            await persistNotes(document)
+            setNotes(updated, in: document)
+            do { try await flushNotes(in: document) }
+            catch { self.error = "The notes could not be saved." }
         } catch {
             self.error = aiFailure(error, localEndpoint: localEndpoint)
         }
     }
 
     func restoreOriginalNotes(in document: MeetingDocument) {
-        guard !document.enhancing, let original = document.previousNotesBeforeEnhance else { return }
+        guard canEditNotes(in: document), !document.enhancing,
+              let original = document.previousNotesBeforeEnhance else { return }
         document.previousNotesBeforeEnhance = nil
         editNotes(original, in: document)
     }
@@ -1210,6 +1308,7 @@ final class AppModel {
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(20)) } catch { return }
                 guard let self, let document, self.recordingMeetingID == manifest.meetingID else { return }
+                guard self.elapsedRecordingTime() <= 900 else { return }
                 guard !self.isPaused, document.liveTranscriptSequence > self.liveSpeakerSequence else { continue }
                 // A live pass is opportunistic. The closed archive is analyzed at Stop.
                 guard let result = try? await speakerResolver.resolveLiveAndApply(to: manifest.meetingID,
@@ -1500,16 +1599,14 @@ final class AppModel {
         voiceSamples = samples
     }
 
-    private func persistNotes(_ document: MeetingDocument) async {
+    private func persistNotes(_ document: MeetingDocument) async throws {
+        guard document.hasUnsavedNotes else { return }
         let manifest = document.manifest
-        guard documents[manifest.meetingID] === document, let store else { return }
-        do {
-            let updated = try await store.saveNotes(document.notes, for: manifest.meetingID,
-                                                    privacyMode: manifest.privacyMode)
-            updateManifest(updated, in: document)
-        } catch {
-            self.error = "The notes could not be saved."
-        }
+        guard documents[manifest.meetingID] === document, let store else { throw CancellationError() }
+        let revision = document.notesRevision
+        let updated = try await store.saveNotes(document.notes, for: manifest.meetingID, privacyMode: manifest.privacyMode)
+        updateManifest(updated, in: document)
+        if document.notesRevision == revision { document.hasUnsavedNotes = false }
     }
 
     func llm(forPrivacyMode privacyMode: Bool = false) throws -> LLMDispatcher {
@@ -1519,7 +1616,8 @@ final class AppModel {
         case .localLoopback:
             guard let endpoint = URL(string: settings.localLLMEndpoint) else { throw LLMError.insecureEndpoint }
             let url = try LoopbackEndpointValidator.validated(endpoint)
-            return LLMDispatcher(provider: LocalLoopbackLLMProvider(model: settings.localLLMModel, endpoint: url))
+            return LLMDispatcher(provider: LocalLoopbackLLMProvider(model: settings.localLLMModel, endpoint: url,
+                                                                  requireLocalWeights: privacyMode))
         case .localNotesOnly:
             return LLMDispatcher(provider: LocalNotesOnlyProvider())
         case .cloudPrimary, .blockedCloud:
@@ -1543,6 +1641,7 @@ final class AppModel {
 
     private func aiFailure(_ error: any Error, localEndpoint: String?) -> String {
         if error is PrivacyModeBlockedError { return "Cloud AI is blocked for this private meeting." }
+        if let error = error as? LocalLoopbackLLMError { return error.localizedDescription }
         if error is AppError { return "Set the API endpoint, model and key in Settings." }
         if let error = error as? LLMError {
             switch error {
