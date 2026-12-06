@@ -5,8 +5,16 @@ import Foundation
 public enum DictationMode: String, CaseIterable, Codable, Identifiable, Sendable {
     case toggle = "Press to Toggle"
     case pushToTalk = "Hold to Dictate"
+    case smart = "smart"
 
     public var id: Self { self }
+    public var displayName: String {
+        switch self {
+        case .toggle: "Press to Start / Stop"
+        case .pushToTalk: rawValue
+        case .smart: "Smart (Hold or Tap)"
+        }
+    }
 }
 
 public struct DictationRecording: Sendable {
@@ -113,7 +121,7 @@ public actor DictationController {
     }
 
     public enum Action: Equatable, Sendable {
-        case hotkeyPressed, hotkeyReleased, menuToggle
+        case hotkeyPressed, hotkeyReleased, chordCancel, escapeCancel, menuToggle
     }
 
     public enum ConfigurationError: Error, Sendable {
@@ -133,7 +141,11 @@ public actor DictationController {
     private let textInserter: any TextInserting
     private let dispatcher: @Sendable (Bool) async throws -> STTDispatcher
     private let isPrivacyEnabled: @Sendable () async -> Bool
+    private let smartTapThresholdSec: TimeInterval
+    private let monotonicClock: @Sendable () -> TimeInterval
+    private let dictionary: @Sendable () async -> PersonalDictionary
     private var mode: DictationMode = .toggle
+    private var smartPressedAt: TimeInterval?
     private var privacyLatched = false
     private var transcribingCloud = false
     private var startup: Task<Void, any Error>?
@@ -143,11 +155,17 @@ public actor DictationController {
 
     public init(audio: any DictationAudioCapturer, textInserter: any TextInserting,
                 isPrivacyEnabled: @escaping @Sendable () async -> Bool = { false },
+                smartTapThresholdSec: TimeInterval = 0.35,
+                monotonicClock: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+                dictionary: @escaping @Sendable () async -> PersonalDictionary = { PersonalDictionary() },
                 dispatcher: @escaping @Sendable (Bool) async throws -> STTDispatcher) {
         self.audio = audio
         self.textInserter = textInserter
         self.dispatcher = dispatcher
         self.isPrivacyEnabled = isPrivacyEnabled
+        self.smartTapThresholdSec = smartTapThresholdSec
+        self.monotonicClock = monotonicClock
+        self.dictionary = dictionary
         let stream = AsyncStream<State>.makeStream(bufferingPolicy: .bufferingNewest(1))
         states = stream.stream
         updates = stream.continuation
@@ -155,19 +173,34 @@ public actor DictationController {
 
     deinit { updates.finish() }
 
-    public func handle(_ action: Action, mode: DictationMode = .toggle, privacyMode: Bool) {
+    public func handle(_ action: Action, mode: DictationMode = .toggle, privacyMode: Bool,
+                       timestamp: TimeInterval? = nil) async {
         guard !cancellingHotkey else { return }
         switch (state, action) {
         case (.idle, .hotkeyPressed), (.error, .hotkeyPressed),
              (.idle, .menuToggle), (.error, .menuToggle):
             startedFromHotkey = action == .hotkeyPressed
+            smartPressedAt = startedFromHotkey && mode == .smart ? timestamp ?? monotonicClock() : nil
             begin(mode: startedFromHotkey ? mode : .toggle, privacyMode: privacyMode)
-        case (.listening, .hotkeyReleased) where self.mode == .pushToTalk:
-            finish(privacyMode: privacyMode)
+        case (.listening, .hotkeyReleased):
+            if let pressedAt = smartPressedAt {
+                smartPressedAt = nil
+                if (timestamp ?? monotonicClock()) >= pressedAt + smartTapThresholdSec {
+                    finish(privacyMode: privacyMode)
+                }
+            } else if self.mode == .pushToTalk {
+                finish(privacyMode: privacyMode)
+            }
         case (.listening, .hotkeyPressed) where self.mode == .toggle:
+            finish(privacyMode: privacyMode)
+        case (.listening, .hotkeyPressed) where self.mode == .smart && smartPressedAt == nil:
             finish(privacyMode: privacyMode)
         case (.listening, .menuToggle):
             finish(privacyMode: privacyMode)
+        case (.listening, .escapeCancel):
+            await cancelActiveRecording()
+        case (_, .chordCancel):
+            await cancelHotkeySession()
         default:
             break
         }
@@ -175,25 +208,32 @@ public actor DictationController {
 
     public func cancelHotkeySession() async {
         guard startedFromHotkey, !cancellingHotkey else { return }
-        cancellingHotkey = true
-        defer { cancellingHotkey = false }
-        if let completion {
+        if state == .listening {
+            await cancelActiveRecording()
+        } else if let completion {
+            cancellingHotkey = true
+            defer { cancellingHotkey = false }
             completion.cancel()
             await completion.value
-        } else if let startup {
-            self.startup = nil
-            startup.cancel()
-            guard (try? await startup.value) != nil else {
-                state = .idle
-                return
-            }
-            do {
-                let recording = try await audio.stop()
-                try DictationRecording.remove(recording.wavURL)
-                state = .idle
-            } catch {
-                state = .error(Self.message(for: error))
-            }
+        }
+    }
+
+    public func cancelActiveRecording() async {
+        guard state == .listening, !cancellingHotkey, let startup else { return }
+        cancellingHotkey = true
+        defer { cancellingHotkey = false }
+        self.startup = nil
+        startup.cancel()
+        guard (try? await startup.value) != nil else {
+            state = .idle
+            return
+        }
+        do {
+            let recording = try await audio.stop()
+            try DictationRecording.remove(recording.wavURL)
+            state = .idle
+        } catch {
+            state = .error(Self.message(for: error))
         }
     }
 
@@ -279,7 +319,8 @@ public actor DictationController {
                 let text = response.turns.filter(\.isFinal).sorted { $0.startSec < $1.startSec }
                     .map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
                     .filter { !$0.isEmpty }.joined(separator: " ")
-                result = .success(text)
+                let dictionary = await self.dictionary()
+                result = .success(dictionary.applyingReplacements(to: text))
             } else {
                 result = .success("")
             }

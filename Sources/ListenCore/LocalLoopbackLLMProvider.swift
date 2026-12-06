@@ -78,9 +78,15 @@ public struct LocalLoopbackLLMProvider: LLMProvider {
     private let transport: any HTTPTransport
     private let localWeights: LocalWeightsCheck?
 
+    private let enhanceTemplate: EnhanceTemplate
+    private let vocabularyTerms: [String]
+
     public init(model: String = defaultModel, endpoint: URL = defaultEndpoint, temperature: Double = 0.1,
                 keepAlive: String = "2m", maxContext: Int = 65_536, requireLocalWeights: Bool = false,
-                transport: any HTTPTransport = LoopbackHTTPTransport()) {
+                transport: any HTTPTransport = LoopbackHTTPTransport(),
+                enhanceTemplate: EnhanceTemplate = .auto, vocabularyTerms: [String] = []) {
+        self.enhanceTemplate = enhanceTemplate
+        self.vocabularyTerms = vocabularyTerms
         self.model = model
         self.endpoint = endpoint
         self.temperature = temperature
@@ -92,13 +98,14 @@ public struct LocalLoopbackLLMProvider: LLMProvider {
 
     public func enhanceNotes(rawNotes: String, transcript: String, title: String,
                              privacyMode: Bool) async throws -> String {
-        try await complete(MeetingPromptText.enhance(notes: rawNotes, transcript: transcript, title: title))
+        try await complete(MeetingPromptText.enhance(notes: rawNotes, transcript: transcript, title: title,
+                                                     template: enhanceTemplate, vocabulary: vocabularyTerms))
     }
 
     public func chat(question: String, history: [ChatMessage], transcript: String, notes: String,
                      privacyMode: Bool) async throws -> String {
         try await complete(MeetingPromptText.chat(question: question, history: history, transcript: transcript,
-                                                  notes: notes))
+                                                  notes: notes, vocabulary: vocabularyTerms))
     }
 
     public func suggestTitle(transcript: String, notes: String, privacyMode: Bool) async throws -> String {

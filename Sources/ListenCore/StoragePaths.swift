@@ -15,6 +15,7 @@ public enum StoragePathError: Error, Equatable, Sendable {
 public struct StoragePaths: Sendable {
     public let exportRoot: URL
     public let privateRoot: URL
+    public var appSupportRoot: URL { privateRoot }
 
     public init(exportRoot: URL, privateRoot: URL = Self.defaultPrivateRoot) throws {
         self.exportRoot = try Self.resolve(exportRoot)

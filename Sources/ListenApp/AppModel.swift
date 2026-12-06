@@ -6,7 +6,7 @@ import ListenLocalANE
 import Observation
 
 enum SettingsTab: Hashable {
-    case general, engines, dictation, calendars, people
+    case general, engines, dictation, calendars, people, dictionary
 }
 
 @MainActor @Observable
@@ -23,6 +23,13 @@ final class SettingsDraft {
     var editingPerson: SpeakerProfile?
     var showingPersonName = false
     var pendingDeleteProfile: SpeakerProfile?
+    var vocabularyTerm = ""
+    var replacementSpoken = ""
+    var replacementWritten = ""
+    var recipeSlash = ""
+    var recipeTitle = ""
+    var recipePrompt = ""
+    var languageSettingsMessage: String?
 
     init(showAdvancedGoogleOAuth: Bool) {
         self.showAdvancedGoogleOAuth = showAdvancedGoogleOAuth
@@ -57,6 +64,8 @@ final class MeetingDocument {
     var enhancing: Bool { enhancementTask != nil }
     var suggestingTitle = false
     var previousNotesBeforeEnhance: String?
+    var previousBrief: PreviousMeetingBrief?
+    var showPreviousBrief = false
     var editingSpeaker = false
     var availableAudioTracks: Set<AudioTrack> = []
     var hasAudioArchive: Bool { !availableAudioTracks.isEmpty }
@@ -156,6 +165,8 @@ final class AppModel {
     private(set) var dictationError: String?
     private(set) var hotkeyError: String?
     private(set) var dictationAccessibility = false
+    private(set) var dictionary = PersonalDictionary()
+    private(set) var chatRecipes = ChatRecipe.builtIns
 
     @ObservationIgnored private var screenshotMonitor: ScreenShareMonitor?
     private let hotkey = GlobalHotkeyManager()
@@ -303,6 +314,7 @@ final class AppModel {
 
     func refreshDictationAccessibility() {
         dictationAccessibility = PasteboardTextInserter.hasAccessibilityAccess
+        if dictationAccessibility { hotkey.retryKeyboardTap() }
     }
 
     func setShortcutRecording(_ recording: Bool) {
@@ -343,9 +355,10 @@ final class AppModel {
         let previous = dictationCommand
         let mode = settings.dictationMode
         let privacy = privacyMode
+        let timestamp = ProcessInfo.processInfo.systemUptime
         dictationCommand = Task {
             await previous?.value
-            await dictation.handle(action, mode: mode, privacyMode: privacy)
+            await dictation.handle(action, mode: mode, privacyMode: privacy, timestamp: timestamp)
         }
     }
 
@@ -367,12 +380,21 @@ final class AppModel {
         let controller = DictationController(audio: audio, textInserter: PasteboardTextInserter(),
                                              isPrivacyEnabled: { [weak self] in
             await self?.privacyMode ?? true
+        }, dictionary: { [weak self] in
+            await self?.dictionary ?? PersonalDictionary()
         }) { [weak self] privacy in
             guard let self else { throw CancellationError() }
             return try await self.dictationDispatcher(privateSession: privacy)
         }
         dictationAudio = audio
         dictation = controller
+        hotkey.monitorKeyboard(onEscape: { [weak self] in
+            guard let self else { return false }
+            sendDictation(.escapeCancel)
+            return dictationState == .listening
+        }, onChordCancel: { [weak self] in
+            self?.sendDictation(.chordCancel)
+        })
         dictationUpdates = Task { [weak self, states = controller.states] in
             for await state in states {
                 guard let self else { return }
@@ -425,7 +447,7 @@ final class AppModel {
         }
         guard let key = try settings.assemblyAIKey(),
               !key.isEmpty else { throw DictationController.ConfigurationError.missingSpeechCredential }
-        return STTDispatcher(provider: AssemblyAIProvider(apiKey: key))
+        return STTDispatcher(provider: AssemblyAIProvider(apiKey: key, keytermsPrompt: dictionary.assemblyAIKeyterms()))
     }
 
     func startup() async {
@@ -509,6 +531,7 @@ final class AppModel {
         for document in documents.values { cancelEnhancement(in: document) }
         searchedMeetings = nil
         self.paths = paths
+        loadLanguageSettings(paths)
         let store = MeetingStore(paths: paths)
         self.store = store
         if let engine { await engine.configureStorage(paths) }
@@ -551,11 +574,50 @@ final class AppModel {
         }
     }
 
+    private func loadLanguageSettings(_ paths: StoragePaths) {
+        settingsDraft.languageSettingsMessage = nil
+        do { dictionary = try PersonalDictionaryStore(paths: paths).load() }
+        catch { settingsDraft.languageSettingsMessage = "The personal dictionary could not be opened." }
+        do { chatRecipes = try ChatRecipeStore(paths: paths).load() }
+        catch { settingsDraft.languageSettingsMessage = "Chat recipes could not be opened." }
+    }
+
+    func saveDictionary(_ updated: PersonalDictionary) -> Bool {
+        guard storageReady, let paths else { return false }
+        do {
+            let store = PersonalDictionaryStore(paths: paths)
+            _ = try store.load()
+            try store.save(updated)
+            dictionary = updated
+            settingsDraft.languageSettingsMessage = nil
+            return true
+        } catch {
+            settingsDraft.languageSettingsMessage = "The personal dictionary could not be saved."
+            return false
+        }
+    }
+
+    func saveChatRecipes(_ updated: [ChatRecipe]) -> Bool {
+        guard storageReady, let paths else { return false }
+        do {
+            let store = ChatRecipeStore(paths: paths)
+            _ = try store.load()
+            try store.save(updated)
+            chatRecipes = updated
+            settingsDraft.languageSettingsMessage = nil
+            return true
+        } catch {
+            settingsDraft.languageSettingsMessage = "Chat recipes could not be saved."
+            return false
+        }
+    }
+
     func select(_ id: MeetingID?) async {
         selectedID = id
         guard let id, !deletingMeetingIDs.contains(id) else { return }
         if let document = documents[id] {
             refreshAudioArchive(for: document)
+            if let store { await refreshPreviousBrief(for: document, store: store) }
             return
         }
         guard let store,
@@ -568,10 +630,35 @@ final class AppModel {
                 turns: details.turns, screenshotURLs: details.screenshotURLs)
             documents[id] = document
             refreshAudioArchive(for: document)
+            await refreshPreviousBrief(for: document, store: store)
         } catch {
             guard !deletingMeetingIDs.contains(id), meetings.contains(where: { $0.meetingID == id }) else { return }
             self.error = "The meeting could not be opened."
         }
+    }
+
+    private func refreshPreviousBrief(for document: MeetingDocument, store: MeetingStore) async {
+        let manifest = document.manifest
+        let brief = try? await store.previousBrief(for: manifest, among: meetings)
+        guard self.store === store, documents[manifest.meetingID] === document,
+              document.manifest.title == manifest.title else { return }
+        document.previousBrief = brief.flatMap { brief in
+            meetings.contains(where: { $0.meetingID == brief.meetingID }) ? brief : nil
+        }
+    }
+
+    func openPreviousMeeting(_ id: MeetingID) async {
+        guard meetings.contains(where: { $0.meetingID == id }), !deletingMeetingIDs.contains(id) else { return }
+        if !visibleMeetings.contains(where: { $0.meetingID == id }) { meetingSearchQuery = "" }
+        await select(id)
+    }
+
+    func carryForward(_ item: String, in document: MeetingDocument) {
+        let line = "- [ ] " + item
+        let notes = document.notes
+        guard !notes.split(whereSeparator: \.isNewline).contains(where: { $0 == line }) else { return }
+        let separator = notes.isEmpty || notes.hasSuffix("\n\n") ? "" : notes.hasSuffix("\n") ? "\n" : "\n\n"
+        editNotes(notes + separator + line + "\n", in: document)
     }
 
     func selectRecordingMeeting() {
@@ -651,6 +738,9 @@ final class AppModel {
             titleWrites.removeValue(forKey: id)?.cancel()
             documents.removeValue(forKey: id)
             meetings.removeAll { $0.meetingID == id }
+            for document in documents.values where document.previousBrief?.meetingID == id {
+                document.previousBrief = nil
+            }
             if selectedID == id { selectedID = nil }
             await refreshMeetings()
         }
@@ -779,21 +869,24 @@ final class AppModel {
             manualShareOverride = false
             startRecordingLevels(for: id, engine: engine)
             await startScreenshots(for: document, store: store)
+            let dictionary = self.dictionary
             transcriber = Task {
                 let provider: any STTProvider
-                if let key { provider = AssemblyAIProvider(apiKey: key) }
+                if let key { provider = AssemblyAIProvider(apiKey: key, keytermsPrompt: dictionary.assemblyAIKeyterms()) }
                 else {
                     provider = try await FluidAudioParakeetProvider(diarizeChunks: false,
                                                                    cachedModelsOnly: cachedModelsOnly)
                 }
                 return ArchiveTranscriber(paths: paths, meeting: manifest,
-                    dispatcher: STTDispatcher(provider: provider), store: store, initialOffsets: initialOffsets)
+                    dispatcher: STTDispatcher(provider: provider), store: store, initialOffsets: initialOffsets,
+                    dictionary: dictionary)
             }
             pipeline = Task { [weak self] in
                 await self?.transcribeWhileRecording(document, engine: engine)
             }
             startLiveSpeakers(for: document, paths: paths)
             await refreshMeetings()
+            await refreshPreviousBrief(for: document, store: store)
         } catch AudioCaptureError.microphoneDenied {
             self.error = "Allow microphone access in System Settings to record."
         } catch {
@@ -1224,8 +1317,9 @@ final class AppModel {
         let localEndpoint = usesLocalLLM(forPrivacyMode: privacyMode) ? settings.localLLMEndpoint : nil
         let transcript = document.transcript
         let title = document.manifest.title
+        let template = settings.defaultEnhanceTemplate
         let generation = Task {
-            try await llm(forPrivacyMode: privacyMode).enhanceNotes(
+            try await llm(forPrivacyMode: privacyMode, enhanceTemplate: template).enhanceNotes(
                 rawNotes: original, transcript: transcript, title: title,
                 privacyMode: privacyMode
             )
@@ -1289,9 +1383,10 @@ final class AppModel {
         editNotes(original, in: document)
     }
 
-    func ask(_ question: String, in document: MeetingDocument) async {
+    func askChat(_ question: String, in document: MeetingDocument) async {
         let question = question.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !question.isEmpty, !document.asking, !aiBlocked(for: document) else { return }
+        guard !question.isEmpty, !document.asking, !aiBlocked(for: document),
+              !aiDisabledLocalOnly(for: document) else { return }
         let privacyMode = document.manifest.privacyMode
         let localEndpoint = usesLocalLLM(forPrivacyMode: privacyMode) ? settings.localLLMEndpoint : nil
         let history = document.chat
@@ -1771,15 +1866,16 @@ final class AppModel {
         if document.notesRevision == revision { document.hasUnsavedNotes = false }
     }
 
-    func llm(forPrivacyMode privacyMode: Bool = false) throws -> LLMDispatcher {
+    func llm(forPrivacyMode privacyMode: Bool = false, enhanceTemplate: EnhanceTemplate = .auto) throws -> LLMDispatcher {
         let route = aiRoute(forPrivacyMode: privacyMode)
         try PrivacyGuard.assertCloudAllowed(privacyMode: route == .blockedCloud, operation: "Notes and chat")
+        let vocabulary = dictionary.assemblyAIKeyterms()
         switch route {
         case .localLoopback:
             guard let endpoint = URL(string: settings.localLLMEndpoint) else { throw LLMError.insecureEndpoint }
             let url = try LoopbackEndpointValidator.validated(endpoint)
             return LLMDispatcher(provider: LocalLoopbackLLMProvider(model: settings.localLLMModel, endpoint: url,
-                                                                  requireLocalWeights: privacyMode))
+                requireLocalWeights: privacyMode, enhanceTemplate: enhanceTemplate, vocabularyTerms: vocabulary))
         case .localNotesOnly:
             return LLMDispatcher(provider: LocalNotesOnlyProvider())
         case .cloudPrimary, .blockedCloud:
@@ -1787,7 +1883,8 @@ final class AppModel {
                 let path = (settings.codexPath as NSString).expandingTildeInPath
                 let configured = path.isEmpty ? nil : URL(fileURLWithPath: path)
                 return LLMDispatcher(provider: CodexCLIProvider(executable: configured, model: settings.codexModel,
-                                                                reasoningEffort: settings.codexReasoningEffort))
+                    reasoningEffort: settings.codexReasoningEffort, enhanceTemplate: enhanceTemplate,
+                    vocabularyTerms: vocabulary))
             }
             guard let endpoint = URL(string: settings.compatibleEndpoint),
                   let key = try settings.secret("openai-compatible") ?? ProcessInfo.processInfo.environment["OPENAI_API_KEY"],
@@ -1795,7 +1892,7 @@ final class AppModel {
                 throw AppError.configureCompatibleEngine
             }
             return LLMDispatcher(provider: OpenAICompatibleLLMProvider(apiKey: key, model: settings.compatibleModel,
-                                                                       endpoint: endpoint))
+                endpoint: endpoint, enhanceTemplate: enhanceTemplate, vocabularyTerms: vocabulary))
         }
     }
 

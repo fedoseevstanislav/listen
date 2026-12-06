@@ -220,7 +220,8 @@ public actor MeetingStore {
     }
 
     /// Replace the uncommitted transcript for one track in a single journal event.
-    func replaceLiveTurns(_ turns: [TranscriptTurn], on track: AudioTrack, in id: MeetingID) throws
+    func replaceLiveTurns(_ turns: [TranscriptTurn], on track: AudioTrack, in id: MeetingID,
+                          dictionary: PersonalDictionary = PersonalDictionary()) throws
         -> (turns: [TranscriptTurn], manifestError: (any Error)?) {
         var meeting = try recording(id)
         let drafts = meeting.journal.turns.filter { $0.track == track && meeting.journal.liveDraftIDs.contains($0.turnID) }
@@ -247,7 +248,8 @@ public actor MeetingStore {
                 Self.overlap($0, turn) < Self.overlap($1, turn)
             }
             if let previous { availableIDs.remove(previous.turnID) }
-            let identified = turn.withID(previous?.turnID ?? turn.turnID, isFinal: turn.isFinal)
+            let corrected = dictionary.applyingReplacements(to: turn)
+            let identified = corrected.withID(previous?.turnID ?? turn.turnID, isFinal: turn.isFinal)
             let best = overlaps.max {
                 Self.overlap($0, turn) < Self.overlap($1, turn)
             }
@@ -469,6 +471,18 @@ public actor MeetingStore {
                                turns: meeting.journal.turns, screenshotURLs: screenshotURLs(in: meeting),
                                liveTranscriptSequence: meeting.journal.liveTranscriptSequence)
         }
+    }
+
+    public func previousBrief(for current: MeetingManifest, among candidates: [MeetingManifest]) throws
+        -> PreviousMeetingBrief? {
+        let completed = candidates.filter { $0.endedAt != nil }
+        guard let previous = MeetingSeriesMatcher.findPreviousMeeting(for: current, among: completed) else { return nil }
+        let directory = try paths.validatedDirectory(
+            paths.meetingDirectory(id: previous.meetingID, privacyMode: previous.privacyMode))
+        guard let manifest = try readManifest(directory, id: previous.meetingID, privacyMode: previous.privacyMode),
+              manifest.endedAt != nil else { return nil }
+        let notes = try markdownNotes(at: directory.appendingPathComponent("meeting.md"))
+        return MeetingSeriesMatcher.extractBrief(notes: notes, manifest: manifest)
     }
 
     private func screenshotURLs(in meeting: Meeting) -> [URL] {
@@ -707,15 +721,23 @@ public actor MeetingStore {
            let draft = try DurableFile.readIfPresent(draftURL(meeting.manifest.meetingID)) {
             return String(decoding: draft, as: UTF8.self)
         }
-        guard let data = try DurableFile.readIfPresent(meeting.markdownURL) else { return "" }
+        return try markdownNotes(at: meeting.markdownURL, hasScreenshots: !meeting.journal.screenshots.isEmpty)
+    }
+
+    private func markdownNotes(at url: URL, hasScreenshots: Bool? = nil) throws -> String {
+        guard let data = try DurableFile.readIfPresent(url) else { return "" }
         let markdown = String(decoding: data, as: UTF8.self)
         guard let start = markdown.range(of: "\n---\n\n## Notes\n\n"),
               let transcript = markdown.range(of: "\n\n## Transcript\n\n", options: .backwards),
               start.upperBound <= transcript.lowerBound else { return "" }
         let body = markdown[start.upperBound..<transcript.lowerBound]
-        if !meeting.journal.screenshots.isEmpty,
-           let screenshots = body.range(of: "\n\n## Screenshots\n\n", options: .backwards) {
-            return String(body[..<screenshots.lowerBound])
+        if let screenshots = body.range(of: "\n\n## Screenshots\n\n", options: .backwards) {
+            let links = body[screenshots.upperBound...].split(whereSeparator: \.isNewline)
+            if hasScreenshots ?? (!links.isEmpty && links.allSatisfy {
+                $0.hasPrefix("![Screenshot](screenshots/shot_") && $0.hasSuffix(".png)")
+            }) {
+                return String(body[..<screenshots.lowerBound])
+            }
         }
         return String(body)
     }

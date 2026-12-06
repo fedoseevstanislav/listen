@@ -37,6 +37,9 @@ final class AppSettings {
     var hasAssemblyAIKey: Bool { environmentAssemblyAIKey != nil || hasSavedAssemblyAIKey }
     var notesEngine: NotesEngine { didSet { defaults.set(notesEngine.rawValue, forKey: "notesEngine") } }
     var autoEnhanceNotes: Bool { didSet { defaults.set(autoEnhanceNotes, forKey: "autoEnhanceNotes") } }
+    var defaultEnhanceTemplate: EnhanceTemplate {
+        didSet { defaults.set(defaultEnhanceTemplate.rawValue, forKey: "defaultEnhanceTemplate") }
+    }
     var defaultPrivacy: Bool { didSet { defaults.set(defaultPrivacy, forKey: "defaultPrivacy") } }
     var exportFolder: String { didSet { defaults.set(exportFolder, forKey: "exportFolder") } }
     var retention: AudioTTL { didSet { defaults.set(retention.rawValue, forKey: "retention") } }
@@ -78,6 +81,8 @@ final class AppSettings {
         speechEngine = defaults.string(forKey: "speechEngine").flatMap(SpeechEngine.init(rawValue:)) ?? .assemblyAI
         notesEngine = defaults.string(forKey: "notesEngine").flatMap(NotesEngine.init(rawValue:)) ?? .codex
         autoEnhanceNotes = defaults.object(forKey: "autoEnhanceNotes") as? Bool ?? true
+        defaultEnhanceTemplate = defaults.string(forKey: "defaultEnhanceTemplate").flatMap(EnhanceTemplate.init(rawValue:))
+            ?? .auto
         defaultPrivacy = defaults.bool(forKey: "defaultPrivacy")
         exportFolder = defaults.string(forKey: "exportFolder") ?? Self.defaultExport.path
         retention = defaults.string(forKey: "retention").flatMap(AudioTTL.init(rawValue:)) ?? .quarter

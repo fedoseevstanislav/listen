@@ -8,9 +8,15 @@ public struct OpenAICompatibleLLMProvider: LLMProvider {
     private let model: String
     private let transport: any HTTPTransport
 
+    private let enhanceTemplate: EnhanceTemplate
+    private let vocabularyTerms: [String]
+
     public init(apiKey: String, model: String,
                 endpoint: URL = URL(string: "https://api.openai.com/v1/chat/completions")!,
-                transport: any HTTPTransport = URLSessionHTTPTransport()) {
+                transport: any HTTPTransport = URLSessionHTTPTransport(),
+                enhanceTemplate: EnhanceTemplate = .auto, vocabularyTerms: [String] = []) {
+        self.enhanceTemplate = enhanceTemplate
+        self.vocabularyTerms = vocabularyTerms
         self.endpoint = endpoint
         self.apiKey = apiKey
         self.model = model
@@ -19,14 +25,15 @@ public struct OpenAICompatibleLLMProvider: LLMProvider {
 
     public func enhanceNotes(rawNotes: String, transcript: String, title: String,
                              privacyMode: Bool) async throws -> String {
-        try await complete(MeetingPromptText.enhance(notes: rawNotes, transcript: transcript, title: title),
+        try await complete(MeetingPromptText.enhance(notes: rawNotes, transcript: transcript, title: title,
+                                                     template: enhanceTemplate, vocabulary: vocabularyTerms),
                            privacyMode: privacyMode)
     }
 
     public func chat(question: String, history: [ChatMessage], transcript: String, notes: String,
                      privacyMode: Bool) async throws -> String {
         try await complete(MeetingPromptText.chat(question: question, history: history,
-                                                  transcript: transcript, notes: notes),
+                                                  transcript: transcript, notes: notes, vocabulary: vocabularyTerms),
                            privacyMode: privacyMode)
     }
 
