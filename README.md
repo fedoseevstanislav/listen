@@ -1,11 +1,11 @@
 # Listen
 
-Listen records meetings, transcribes them, and keeps your notes in a native macOS menu bar app. It’s built in Swift and SwiftUI for low idle power use.
+Listen records meetings, transcribes them, and keeps your notes in a native macOS app with a workspace window and menu bar recording controls. It’s built in Swift and SwiftUI for low idle power use.
 
 - Record microphone and system audio on separate tracks. Listen combines track separation, acoustic diarization, and local CAM++ voiceprints to identify speakers.
-- Transcribe with AssemblyAI or run Parakeet Ultra on the Apple Neural Engine. Choose **Start Privacy** for a local-only meeting.
+- Transcribe with AssemblyAI or run Parakeet Ultra on the Apple Neural Engine. Choose **Start Private Recording** for a local-only meeting.
 - Capture screen-share screenshots when a perceptual comparison detects a change. Enhance your notes or ask questions about the transcript using Codex CLI or an OpenAI-compatible API in Standard Mode.
-- Get recording prompts from multiple Google Calendar accounts and Apple Calendar via EventKit. Use **Dictate** to insert speech into the active app, or enable a global shortcut in Settings.
+- Get recording prompts from multiple Google Calendar accounts and Apple Calendar via EventKit. Use the global dictation shortcut to insert speech into the active app.
 
 ## Build and install
 
@@ -22,12 +22,12 @@ For command-line transcription, storage checks, or a short capture test, run `sw
 
 ## Use Listen
 
-1. Open **Settings → Engines & Codex** from the Listen menu bar icon. Choose **AssemblyAI** and save your API key, or choose **Parakeet Ultra** for on-device transcription. The first local run may download model weights.
-2. For AI notes and chat, select **Codex CLI** and sign in to Codex separately, or select **OpenAI-compatible API** and enter your chat completions endpoint, model, and API key. Choose **Local notes only** to keep manual notes without an AI provider.
-3. Choose **Start Standard** or **Start Privacy** in the menu bar, then **Stop Recording** when you finish. Choose **Open Listen** to read the transcript and edit notes.
-4. To dictate, focus a text field and choose **Dictate** in the menu. For a shortcut, turn on **Settings → Dictation → Enable Global Hotkey**. The hotkey starts disabled, leaving Option–Space available for its usual macOS behavior.
+1. Open **Settings → Engines** from the Listen menu bar icon. Choose **AssemblyAI** and save your API key, or choose **Parakeet Ultra** for on-device transcription. The first local run may download model weights.
+2. For AI notes and chat, select **Codex CLI** and sign in to Codex. Listen can use the CLI bundled with ChatGPT in `/Applications`. If you use an **OpenAI-compatible API**, enter your chat completions endpoint, model, and API key. Choose **Local notes only** to keep manual notes without an AI provider.
+3. Start and stop from the workspace toolbar or the Listen menu. Use **Privacy Mode** in the toolbar or **Start Private Recording** on the welcome screen for a private meeting.
+4. In **Settings → Dictation**, enable the global shortcut, choose a shortcut and behavior, and grant Accessibility access. Focus a text field in the app you want to type into, then use your shortcut. Dictation shortcuts start disabled.
 
-For recording prompts, connect Google accounts or enable **Read Apple Calendar** under **Settings → Calendars**. Set the location for standard meetings in **Settings → Export & Privacy**.
+For recording prompts, connect Google accounts or enable **Read Apple Calendar** under **Settings → Calendars**. Set the location for standard meetings under **Settings → General → Export Folder**.
 
 ### Permissions
 

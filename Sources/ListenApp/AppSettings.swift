@@ -15,12 +15,24 @@ enum NotesEngine: String, CaseIterable, Identifiable {
     var id: Self { self }
 }
 
+extension DictationShortcut {
+    var displayName: String {
+        switch self {
+        case .optionSpace: "Option + Space"
+        case .controlSpace: "Control + Space"
+        case .optionD: "Option + D"
+        default: "Custom shortcut"
+        }
+    }
+}
+
 @MainActor @Observable
 final class AppSettings {
     private let defaults: UserDefaults
     private let credentials = KeychainCredentials(service: "org.listen.app.engines")
 
     var speechEngine: SpeechEngine { didSet { defaults.set(speechEngine.rawValue, forKey: "speechEngine") } }
+    private(set) var hasAssemblyAIKey = false
     var notesEngine: NotesEngine { didSet { defaults.set(notesEngine.rawValue, forKey: "notesEngine") } }
     var defaultPrivacy: Bool { didSet { defaults.set(defaultPrivacy, forKey: "defaultPrivacy") } }
     var exportFolder: String { didSet { defaults.set(exportFolder, forKey: "exportFolder") } }
@@ -77,6 +89,16 @@ final class AppSettings {
         googleAccounts = defaults.data(forKey: "googleAccounts").flatMap {
             try? JSONDecoder().decode([CalendarAccount].self, from: $0)
         } ?? []
+        hasAssemblyAIKey = (try? assemblyAIKey())?.isEmpty == false
+    }
+
+    private var environmentAssemblyAIKey: String? {
+        guard let key = ProcessInfo.processInfo.environment["ASSEMBLYAI_API_KEY"], !key.isEmpty else { return nil }
+        return key
+    }
+
+    func assemblyAIKey() throws -> String? {
+        try environmentAssemblyAIKey ?? secret("assemblyai")
     }
 
     func secret(_ account: String) throws -> String? {
@@ -88,6 +110,9 @@ final class AppSettings {
             try credentials.remove(account: account)
         } else {
             try credentials.save(Data(value.utf8), account: account)
+        }
+        if account == "assemblyai" {
+            hasAssemblyAIKey = environmentAssemblyAIKey != nil || !value.isEmpty
         }
     }
 }
