@@ -24,7 +24,7 @@ struct ListenApp: App {
             ListenMenu(model: model)
         } label: {
             Image(systemName: menuIcon)
-                .accessibilityLabel(model.dictationStatus ?? (model.isRecording ? "Listen is recording" : "Listen"))
+                .accessibilityLabel(model.dictationStatus ?? (model.isPaused ? "Listen recording paused" : model.isRecording ? "Listen is recording" : "Listen"))
         }
 
         Settings {
@@ -36,7 +36,9 @@ struct ListenApp: App {
         switch model.dictationState {
         case .listening: return "mic.circle.fill"
         case .transcribing: return "ellipsis.circle.fill"
-        default: return model.isRecording ? "record.circle.fill" : "waveform.circle"
+        default:
+            if model.isPaused { return "pause.circle.fill" }
+            return model.isRecording ? "record.circle.fill" : "waveform.circle"
         }
     }
 }
@@ -59,6 +61,15 @@ private struct ListenMenu: View {
             Text("\(event.title) · \(event.startsAt.formatted(date: .omitted, time: .shortened))")
         }
         if model.isRecording {
+            if model.recordingMeetingID != nil {
+                Button(model.isPaused ? "Resume Recording" : "Pause Recording") {
+                    Task {
+                        if model.isPaused { await model.resumeRecording() }
+                        else { await model.pauseRecording() }
+                    }
+                }
+                .disabled(model.changingRecording)
+            }
             Button("Stop Recording") {
                 Task {
                     await model.stop()

@@ -14,11 +14,14 @@ public actor ArchiveTranscriber {
     private static let minimumLocalAdvance = 4 * bytesPerSecond
     private static let localWindowBytes = tailBytes + 8 * bytesPerSecond
 
-    public init(paths: StoragePaths, meeting: MeetingManifest, dispatcher: STTDispatcher, store: MeetingStore) {
+    public init(paths: StoragePaths, meeting: MeetingManifest, dispatcher: STTDispatcher, store: MeetingStore,
+                initialOffsets: [AudioTrack: Int] = [:]) {
         self.paths = paths
         self.meeting = meeting
         self.dispatcher = dispatcher
         self.store = store
+        offsets = initialOffsets
+        tailAnchors = initialOffsets
     }
 
     /// The session calls this serially while recording and once after the writer has closed.

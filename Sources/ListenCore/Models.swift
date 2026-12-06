@@ -221,6 +221,7 @@ public struct LiveEvent: Codable, Sendable {
         case replaceTurns(TurnReplacement)
         case screenshot(Screenshot)
         case end(End)
+        case resume
     }
 
     public struct TurnReplacement: Codable, Sendable {
@@ -287,7 +288,7 @@ public struct LiveEvent: Codable, Sendable {
 
     enum CodingKeys: String, CodingKey { case seq, ts, type }
     enum Kind: String, Codable {
-        case start, turn, screenshot, end
+        case start, turn, screenshot, end, resume
         case replaceTurns = "replace_turns"
     }
 
@@ -307,6 +308,7 @@ public struct LiveEvent: Codable, Sendable {
         case .replaceTurns: payload = .replaceTurns(try TurnReplacement(from: decoder))
         case .screenshot: payload = .screenshot(try Screenshot(from: decoder))
         case .end: payload = .end(try End(from: decoder))
+        case .resume: payload = .resume
         }
     }
 
@@ -330,6 +332,8 @@ public struct LiveEvent: Codable, Sendable {
         case .end(let value):
             try container.encode(Kind.end, forKey: .type)
             try value.encode(to: encoder)
+        case .resume:
+            try container.encode(Kind.resume, forKey: .type)
         }
     }
 }

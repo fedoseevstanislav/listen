@@ -1,19 +1,31 @@
 import Synchronization
 
+final class CapturePause: Sendable {
+    private let paused = Atomic<Bool>(false)
+
+    var isPaused: Bool { paused.load(ordering: .acquiring) }
+
+    func set(_ value: Bool) {
+        paused.store(value, ordering: .releasing)
+    }
+}
+
 final class CaptureFeed: Sendable {
     let rate: Double
     let ring: SPSCRingBuffer<Float>
     private let meter = Atomic<UInt64>(0)
+    private let pause: CapturePause?
 
-    init(rate: Double) {
+    init(rate: Double, pause: CapturePause? = nil) {
         self.rate = rate
+        self.pause = pause
         ring = SPSCRingBuffer(capacity: max(4_096, Int(rate * 4)))
     }
 
     // Called by the ring's single producer. The meter owns no sample storage.
     @discardableResult
     func write(from samples: UnsafePointer<Float>, count: Int) -> Float {
-        guard count > 0 else { return 0 }
+        guard count > 0, pause?.isPaused != true else { return 0 }
         ring.write(from: samples, count: count)
         var energy: Double = 0
         var peak: Float = 0
@@ -41,6 +53,7 @@ final class CaptureFeed: Sendable {
     func takeLevels() -> (rms: Float, peak: Float) {
         // A stalled or detached source contributes no stale level on the next tick.
         let bits = meter.exchange(0, ordering: .relaxed)
+        guard pause?.isPaused != true else { return (0, 0) }
         return (Float(bitPattern: UInt32(bits >> 32)), Float(bitPattern: UInt32(truncatingIfNeeded: bits)))
     }
 }

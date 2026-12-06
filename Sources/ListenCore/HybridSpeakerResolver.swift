@@ -55,28 +55,31 @@ public struct HybridSpeakerResolver: Sendable {
 
     public func resolveAndApply(to id: MeetingID, privacyMode: Bool, tracks: [AudioTrack: URL],
                                 attendeeHints: [String] = [], zoomHints: [String],
-                                threshold: Double = VoiceprintStore.defaultMatchThreshold)
+                                threshold: Double = VoiceprintStore.defaultMatchThreshold, startingAt: Double? = nil)
         async throws -> (meeting: MeetingDetails, resolution: Resolution)? {
-        guard let meeting = try await meetings.details(for: id, privacyMode: privacyMode),
-              !meeting.turns.isEmpty else { return nil }
-        return try await resolveAndApply(meeting, tracks: tracks, attendeeHints: attendeeHints,
+        guard let meeting = try await meetings.details(for: id, privacyMode: privacyMode) else { return nil }
+        let turns = Self.turns(in: meeting, startingAt: startingAt)
+        guard !turns.isEmpty else { return nil }
+        return try await resolveAndApply(meeting, turns: turns, tracks: tracks, attendeeHints: attendeeHints,
                                          zoomHints: zoomHints, threshold: threshold)
     }
 
     @concurrent
     public func resolveLiveAndApply(to id: MeetingID, privacyMode: Bool, paths: StoragePaths,
                                     attendeeHints: [String], zoomHints: [String]?,
-                                    threshold: Double) async throws
+                                    threshold: Double, startingAt: Double? = nil) async throws
         -> (meeting: MeetingDetails, resolution: Resolution, analyzedSequence: Int)? {
         guard let meeting = try await meetings.details(for: id, privacyMode: privacyMode),
-              meeting.manifest.status == .recording, !meeting.turns.isEmpty else { return nil }
+              meeting.manifest.status == .recording else { return nil }
+        let turns = Self.turns(in: meeting, startingAt: startingAt)
+        guard !turns.isEmpty else { return nil }
         let directory = try paths.validatedDirectory(paths.audioDirectory(id: id))
         var snapshots: [AudioTrack: URL] = [:]
         defer {
             for url in snapshots.values { try? FileManager.default.removeItem(at: url) }
         }
         for (track, filename) in [(AudioTrack.mic, WavChunkWriter.Track.mic), (.system, .system)]
-            where meeting.manifest.captureMode.needsDiarization(on: track) && meeting.turns.contains(where: { $0.track == track }) {
+            where meeting.manifest.captureMode.needsDiarization(on: track) && turns.contains(where: { $0.track == track }) {
             try Task.checkCancellation()
             guard let wav = try FlushedWAV(directory.appendingPathComponent(filename.rawValue)),
                   wav.byteCount >= 2 * FlushedWAV.bytesPerSecond else { continue }
@@ -84,19 +87,25 @@ public struct HybridSpeakerResolver: Sendable {
             try wav.writeSnapshot(to: url)
             snapshots[track] = url
         }
-        let result = try await resolveAndApply(meeting, tracks: snapshots, attendeeHints: attendeeHints,
+        let result = try await resolveAndApply(meeting, turns: turns, tracks: snapshots, attendeeHints: attendeeHints,
                                                zoomHints: zoomHints, threshold: threshold)
         return (result.meeting, result.resolution, meeting.liveTranscriptSequence)
     }
 
-    private func resolveAndApply(_ meeting: MeetingDetails, tracks: [AudioTrack: URL], attendeeHints: [String],
+    private static func turns(in meeting: MeetingDetails, startingAt: Double?) -> [TranscriptTurn] {
+        guard let startingAt else { return meeting.turns }
+        return meeting.turns.filter { $0.startSec >= startingAt && $0.endSec > startingAt }
+    }
+
+    private func resolveAndApply(_ meeting: MeetingDetails, turns: [TranscriptTurn], tracks: [AudioTrack: URL],
+                                 attendeeHints: [String],
                                  zoomHints: [String]?, threshold: Double)
         async throws -> (meeting: MeetingDetails, resolution: Resolution) {
-        let resolution = try await resolve(mode: meeting.manifest.captureMode, tracks: tracks, turns: meeting.turns,
+        let resolution = try await resolve(mode: meeting.manifest.captureMode, tracks: tracks, turns: turns,
                                            attendeeHints: attendeeHints, zoomHints: zoomHints, threshold: threshold)
         try Task.checkCancellation()
         let updated = try await meetings.applyResolvedSpeakers(resolution.replacements, to: meeting.manifest.meetingID,
-            privacyMode: meeting.manifest.privacyMode, basedOn: meeting.turns)
+            privacyMode: meeting.manifest.privacyMode, basedOn: turns)
         return (updated, resolution)
     }
 

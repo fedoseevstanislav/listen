@@ -35,7 +35,7 @@ public struct ScreenshotFrame: Sendable {
     }
 }
 
-private final class MeetingLock: Sendable {
+final class MeetingLock: Sendable {
     private let descriptor: Int32
 
     private init(descriptor: Int32) { self.descriptor = descriptor }
@@ -124,6 +124,10 @@ public actor MeetingStore {
             case .end(let event):
                 end = event
                 endSequence = seq
+            case .resume:
+                end = nil
+                endSequence = nil
+                revision += 1
             }
         }
     }
@@ -167,6 +171,32 @@ public actor MeetingStore {
         close(descriptor)
         try append(.start(.init(meetingID: id, title: title, captureMode: captureMode, sttEngine: sttEngine)),
                    at: date, to: &meeting)
+        active[id] = meeting
+        return meeting.manifest
+    }
+
+    public func reopenMeeting(id: MeetingID, privacyMode: Bool, at date: Date = Date()) throws -> MeetingManifest {
+        guard active[id] == nil, var meeting = try completedMeeting(id, privacyMode: privacyMode),
+              meeting.manifest.endedAt != nil, meeting.journal.end != nil else {
+            throw MeetingStoreError.notRecording
+        }
+        let draft = try draftURL(id)
+        // A completed meeting's notes are in Markdown. Discard a draft left after its final write.
+        if unlink(draft.path) != 0, errno != ENOENT { throw DurableFile.error() }
+        let completed = meeting.manifest
+        meeting.manifest.status = .recording
+        meeting.manifest.endedAt = nil
+        meeting.manifest.heartbeatAt = max(meeting.manifest.heartbeatAt, date)
+        meeting.manifest.revision += 1
+        do {
+            // Until the resume event is durable, recovery uses the previous end event.
+            try writeManifest(meeting)
+            try append(.resume, at: date, to: &meeting)
+        } catch {
+            meeting.manifest = completed
+            try? writeManifest(meeting)
+            throw error
+        }
         active[id] = meeting
         return meeting.manifest
     }
@@ -578,7 +608,7 @@ public actor MeetingStore {
 
     private func publishSpeakerAmendments(_ meeting: inout Meeting) throws {
         guard let end = meeting.journal.endSequence else { return }
-        let committed = meeting.manifest.speakerRevisionThrough ?? end
+        let committed = max(meeting.manifest.speakerRevisionThrough ?? end, end)
         guard meeting.journal.seq > committed else { return }
         let notes = try savedNotes(meeting)
         updateParticipants(&meeting)
@@ -790,12 +820,14 @@ public actor MeetingStore {
                     && !replacement.removedTurnIDs.isEmpty && !replacement.turns.isEmpty
                     && replacement.turns.allSatisfy({ $0.speakerCluster != nil }):
                     break
+                case .resume: break
                 default: throw MeetingStoreError.invalidJournal
                 }
             }
             switch event.payload {
             case .start where event.seq == 1: break
             case .start: throw MeetingStoreError.invalidJournal
+            case .resume where journal.end == nil: throw MeetingStoreError.invalidJournal
             default: guard event.seq > 1 else { throw MeetingStoreError.invalidJournal }
             }
             if case .replaceTurns(let replacement) = event.payload {

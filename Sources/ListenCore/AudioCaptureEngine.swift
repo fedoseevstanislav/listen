@@ -24,14 +24,14 @@ final class MicrophoneSource {
     private var observer: (any NSObjectProtocol)?
     let feed: CaptureFeed
 
-    init() throws {
+    init(pause: CapturePause? = nil) throws {
         let input = engine.inputNode
         let format = input.outputFormat(forBus: 0)
         guard format.commonFormat == .pcmFormatFloat32, !format.isInterleaved,
               format.channelCount > 0, (8_000...384_000).contains(format.sampleRate) else {
             throw AudioCaptureError.unsupportedFormat
         }
-        let feed = CaptureFeed(rate: format.sampleRate)
+        let feed = CaptureFeed(rate: format.sampleRate, pause: pause)
         self.feed = feed
         input.installTap(onBus: 0, bufferSize: 1_024, format: nil) { buffer, _ in
             guard let channels = buffer.floatChannelData else { return }
@@ -58,9 +58,15 @@ final class MicrophoneSource {
 }
 
 private final class ScreenAudioSink: NSObject, SCStreamOutput, SCStreamDelegate, Sendable {
-    let feed = CaptureFeed(rate: 48_000)
+    let feed: CaptureFeed
+    let pause: CapturePause
     let failed = Atomic<Bool>(false)
     let accepting = Atomic<Bool>(true)
+
+    init(pause: CapturePause) {
+        self.pause = pause
+        feed = CaptureFeed(rate: 48_000, pause: pause)
+    }
 
     func stream(_ stream: SCStream, didStopWithError error: any Error) {
         failed.store(true, ordering: .releasing)
@@ -68,7 +74,8 @@ private final class ScreenAudioSink: NSObject, SCStreamOutput, SCStreamDelegate,
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
                 of type: SCStreamOutputType) {
-        guard type == .audio, sampleBuffer.isValid, accepting.load(ordering: .acquiring) else { return }
+        guard type == .audio, !pause.isPaused, sampleBuffer.isValid,
+              accepting.load(ordering: .acquiring) else { return }
         do {
             try sampleBuffer.withAudioBufferList { buffers, _ in
                 guard let buffer = buffers.first, let data = buffer.mData, buffer.mNumberChannels == 1 else {
@@ -92,8 +99,8 @@ private final class ScreenAudioSource: @unchecked Sendable {
     var feed: CaptureFeed { sink.feed }
     var failed: Bool { sink.failed.load(ordering: .acquiring) }
 
-    init(display: SCDisplay) throws {
-        let sink = ScreenAudioSink()
+    init(display: SCDisplay, pause: CapturePause) throws {
+        let sink = ScreenAudioSink(pause: pause)
         self.sink = sink
         let configuration = SCStreamConfiguration()
         configuration.capturesAudio = true
@@ -105,13 +112,13 @@ private final class ScreenAudioSource: @unchecked Sendable {
         try stream.addStreamOutput(sink, type: .audio, sampleHandlerQueue: queue)
     }
 
-    static func start() async throws -> ScreenAudioSource {
+    static func start(pause: CapturePause) async throws -> ScreenAudioSource {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
         guard let display = content.displays.first(where: { $0.displayID == CGMainDisplayID() })
                 ?? content.displays.first else {
             throw AudioCaptureError.noScreen
         }
-        let source = try ScreenAudioSource(display: display)
+        let source = try ScreenAudioSource(display: display, pause: pause)
         try await source.stream.startCapture()
         return source
     }
@@ -132,7 +139,7 @@ public actor AudioCaptureEngine {
     public private(set) var machine = CaptureStateMachine()
     private var paths: StoragePaths
     private var session: MeetingID?
-    private var startedAt: ContinuousClock.Instant?
+    private let pause = CapturePause()
     private var micMeter = AudioMeterLevel()
     private var systemMeter = AudioMeterLevel()
     private var mic: MicrophoneSource?
@@ -164,11 +171,27 @@ public actor AudioCaptureEngine {
         expectsSystemAudio = expected
     }
 
-    public func takeRecordingLevels(for id: MeetingID) -> (mic: Double, system: Double, elapsed: Duration)? {
-        guard session == id, let startedAt else { return nil }
+    public func takeRecordingLevels(for id: MeetingID) -> (mic: Double, system: Double)? {
+        guard session == id else { return nil }
+        guard !pause.isPaused else { return (0, 0) }
         return (micMeter.update(from: mic?.feed),
-                systemMeter.update(from: tap?.feed ?? screen?.feed),
-                startedAt.duration(to: .now))
+                systemMeter.update(from: tap?.feed ?? screen?.feed))
+    }
+
+    public func setPaused(_ paused: Bool, for id: MeetingID) -> ContinuousClock.Instant? {
+        guard session == id, !starting else { return nil }
+        if paused { pause.set(true) }
+        let transition = ContinuousClock.now
+        _ = mic?.feed.takeLevels()
+        _ = (tap?.feed ?? screen?.feed)?.takeLevels()
+        micMeter = AudioMeterLevel()
+        systemMeter = AudioMeterLevel()
+        if paused {
+            _ = tap?.silenceWatchdogFired(expectsSystemAudio: false, now: transition)
+            return transition
+        }
+        pause.set(false)
+        return .now
     }
 
     public func updateTriggers(events: [CalendarEvent], callActive: Bool, at date: Date = Date()) -> MeetingPrompt? {
@@ -179,7 +202,10 @@ public actor AudioCaptureEngine {
         triggers.dismiss(machine: &machine)
     }
 
-    public func start(id: MeetingID, mode: CaptureMode = .onlineSolo) async throws {
+    @discardableResult
+    public func start(id: MeetingID, mode: CaptureMode = .onlineSolo,
+                      appending: Bool = false, minimumStartSec: Double = 0)
+        async throws -> (initialOffsets: [AudioTrack: Int], startedAt: ContinuousClock.Instant) {
         guard (machine.state == .idle || machine.state == .armed), !starting else {
             throw AudioCaptureError.alreadyRecording
         }
@@ -187,12 +213,14 @@ public actor AudioCaptureEngine {
         defer { starting = false }
         guard await AVCaptureDevice.requestAccess(for: .audio) else { throw AudioCaptureError.microphoneDenied }
 
-        let microphone = try MicrophoneSource()
+        pause.set(false)
+        let microphone = try MicrophoneSource(pause: pause)
         let systemEnabled = mode.permits(.system)
         let writer = try AudioArchiveDrain(paths: paths, id: id, micFeed: microphone.feed,
-                                           systemEnabled: systemEnabled)
+                                           systemEnabled: systemEnabled, appending: appending,
+                                           minimumStartSec: minimumStartSec)
         try microphone.start()
-        startedAt = .now
+        let startedAt = ContinuousClock.now
         self.systemEnabled = systemEnabled
         setSystemAudioExpected(systemEnabled)
         session = id
@@ -208,7 +236,7 @@ public actor AudioCaptureEngine {
             _ = try? await finishCapture(error: error)
             throw error
         }
-        guard session == id else { return }
+        guard session == id else { throw captureFailure ?? AudioCaptureError.microphoneStopped }
         polling = Task { [weak self] in
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .milliseconds(100)) } catch { break }
@@ -216,12 +244,13 @@ public actor AudioCaptureEngine {
                 await self.poll(id: id)
             }
         }
+        return (writer.initialOffsets, startedAt)
     }
 
     private func startSystemAudio(enabled: Bool, writer: AudioArchiveDrain, id: MeetingID) async throws {
         if enabled {
             outputMonitor = try? OutputDeviceMonitor()
-            if let source = try? ProcessTap() {
+            if let source = try? ProcessTap(pause: pause) {
                 tap = source
                 try writer.setSystemFeed(source.feed)
                 beginCapture(using: .tap)
@@ -263,7 +292,8 @@ public actor AudioCaptureEngine {
             case .recordingTap:
                 if outputChanged || tap?.clockRateChanged() == true {
                     machine.handle(.outputChanged, at: now)
-                } else if tap?.silenceWatchdogFired(expectsSystemAudio: expectsSystemAudio, now: .now) == true {
+                } else if !pause.isPaused,
+                          tap?.silenceWatchdogFired(expectsSystemAudio: expectsSystemAudio, now: .now) == true {
                     machine.handle(.silenceWatchdog, at: now)
                 }
                 if machine.state == .reconnectingTap {
@@ -281,7 +311,7 @@ public actor AudioCaptureEngine {
                     previous?.deactivate()
                     try drain?.setSystemFeed(nil)
                     await previous?.stop()
-                } else if outputChanged, let restored = try? ProcessTap() {
+                } else if outputChanged, let restored = try? ProcessTap(pause: pause) {
                     let previous = screen
                     screen = nil
                     previous?.deactivate()
@@ -311,7 +341,7 @@ public actor AudioCaptureEngine {
         }
         if let retryAt = micRetryAt, now < retryAt { return }
         do {
-            let replacement = try MicrophoneSource()
+            let replacement = try MicrophoneSource(pause: pause)
             try replacement.start()
             mic = replacement
         } catch {
@@ -326,7 +356,7 @@ public actor AudioCaptureEngine {
     private func reconnect(id: MeetingID) async throws {
         let now = CaptureStateMachineClock.now
         if machine.handle(.retryTap, at: now),
-           let restored = try? ProcessTap(),
+           let restored = try? ProcessTap(pause: pause),
            machine.handle(.tapRebuilt, at: CaptureStateMachineClock.now) {
             try drain?.setSystemFeed(restored.feed)
             tap = restored
@@ -341,7 +371,7 @@ public actor AudioCaptureEngine {
     private func startScreen(for id: MeetingID) async throws {
         let source: ScreenAudioSource
         do {
-            source = try await ScreenAudioSource.start()
+            source = try await ScreenAudioSource.start(pause: pause)
         } catch {
             if session == id { machine.handle(.screenStreamFailed) }
             return
@@ -356,7 +386,6 @@ public actor AudioCaptureEngine {
 
     private func finishCapture(error: (any Error)?) async throws -> MeetingStatus {
         session = nil
-        startedAt = nil
         micMeter = AudioMeterLevel()
         systemMeter = AudioMeterLevel()
         polling?.cancel()

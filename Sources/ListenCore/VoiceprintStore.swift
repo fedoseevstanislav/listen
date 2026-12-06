@@ -263,7 +263,7 @@ public actor VoiceprintStore {
         }
     }
 
-    func sweepArchives(now: Date, remove: @Sendable (MeetingID, URL) throws -> Void) throws {
+    func sweepArchives(now: Date, remove: @Sendable (MeetingID, URL) throws -> Bool) throws {
         let expired = try db.query("SELECT meeting_id, dir_path FROM audio_archives WHERE expires_at <= ?",
                                    [.text(Self.timestamp(now))]) { (Self.text($0, 0), Self.text($0, 1)) }
         var firstError: (any Error)?
@@ -278,7 +278,7 @@ public actor VoiceprintStore {
                     guard let meetingID = MeetingID(rawValue: id), path.hasPrefix("/") else {
                         throw StoragePathError.redirectedDirectory
                     }
-                    try remove(meetingID, URL(fileURLWithPath: path, isDirectory: true))
+                    guard try remove(meetingID, URL(fileURLWithPath: path, isDirectory: true)) else { return }
                     try db.change("DELETE FROM audio_archives WHERE meeting_id = ?", [.text(id)])
                 }
             } catch {

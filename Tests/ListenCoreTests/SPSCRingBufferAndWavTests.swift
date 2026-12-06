@@ -82,6 +82,71 @@ struct SPSCRingBufferAndWavTests {
         #expect(!FileManager.default.fileExists(atPath: paths.exportRoot.path))
     }
 
+    @Test
+    func appendStartsAtPublishedHeaderAndTrimsUnflushedTail() throws {
+        let fixture = TestPaths()
+        defer { fixture.remove() }
+        let paths = try fixture.make()
+        let id = MeetingID()
+        let first = try WavChunkWriter(paths: paths, id: id, track: .mic)
+        try [Int16(1), -2].withUnsafeBufferPointer { try first.append($0) }
+        try first.close()
+        let handle = try FileHandle(forWritingTo: first.url)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data(repeating: 255, count: 16))
+        try handle.close()
+
+        let second = try WavChunkWriter(paths: paths, id: id, track: .mic, appending: true)
+        #expect(second.existingDataBytes == 4)
+        try [Int16(3)].withUnsafeBufferPointer { try second.append($0) }
+        try second.close()
+        let bytes = try Data(contentsOf: first.url)
+        #expect(readUInt32(bytes, at: 4) == 42)
+        #expect(readUInt32(bytes, at: 40) == 6)
+        #expect(Array(bytes.dropFirst(44)) == [1, 0, 254, 255, 3, 0])
+    }
+
+    @Test
+    func appendRejectsInvalidHeaderAndSymbolicLink() throws {
+        let fixture = TestPaths()
+        defer { fixture.remove() }
+        let paths = try fixture.make()
+        let id = MeetingID()
+        let writer = try WavChunkWriter(paths: paths, id: id, track: .mic)
+        try writer.close()
+        let link = writer.url.deletingLastPathComponent().appendingPathComponent(WavChunkWriter.Track.system.rawValue)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: writer.url)
+        #expect(throws: POSIXError.self) {
+            try WavChunkWriter(paths: paths, id: id, track: .system, appending: true)
+        }
+        var malformed = try Data(contentsOf: writer.url)
+        malformed[22] = 2 // Stereo, with the same published sizes.
+        try malformed.write(to: writer.url)
+        #expect(throws: WavChunkWriter.WriterError.invalidArchive) {
+            try WavChunkWriter(paths: paths, id: id, track: .mic, appending: true)
+        }
+        #expect(try Data(contentsOf: writer.url) == malformed)
+    }
+
+    @Test
+    func continuationAlignsMissingTracksToTranscriptEnd() throws {
+        let fixture = TestPaths()
+        defer { fixture.remove() }
+        let paths = try fixture.make()
+        let id = MeetingID()
+        let mic = CaptureFeed(rate: 16_000)
+        let writer = try AudioArchiveDrain(paths: paths, id: id, micFeed: mic, systemEnabled: true,
+                                           appending: true, minimumStartSec: 1.5)
+        #expect(writer.initialOffsets == [.mic: 48_000, .system: 48_000])
+        _ = [Float(0.5)].withUnsafeBufferPointer { mic.write(from: $0.baseAddress!, count: $0.count) }
+        try writer.stop()
+        let micURL = paths.audioDirectory(id: id).appendingPathComponent("mic.wav")
+        let bytes = try Data(contentsOf: micURL)
+        #expect(readUInt32(bytes, at: 40) == 48_002)
+        #expect(bytes[44..<48_044].allSatisfy { $0 == 0 })
+        #expect(Array(bytes.suffix(2)) == [0, 64])
+    }
+
     private func readUInt32(_ data: Data, at offset: Int) -> UInt32 {
         data[offset..<(offset + 4)].reversed().reduce(0) { ($0 << 8) | UInt32($1) }
     }
