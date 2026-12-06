@@ -416,8 +416,13 @@ final class AppModel {
     private func startRecordingLevels(for id: MeetingID, engine: AudioCaptureEngine) {
         recordingLevels = Task { [weak self] in
             while !Task.isCancelled {
-                guard let levels = await engine.takeRecordingLevels(for: id), !Task.isCancelled,
-                      let self, self.recordingMeetingID == id else { return }
+                let levels = await engine.takeRecordingLevels(for: id)
+                guard !Task.isCancelled, let self, self.recordingMeetingID == id else { return }
+                guard let levels else {
+                    self.micLevel = 0
+                    self.systemLevel = 0
+                    return
+                }
                 self.micLevel = levels.mic
                 self.systemLevel = levels.system
                 let elapsed = levels.elapsed.components

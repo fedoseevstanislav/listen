@@ -77,7 +77,7 @@ struct WorkspaceView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-            .background(.background, ignoresSafeAreaEdges: .top)
+            .background(.background)
             .toolbar {
                 if model.currentDocument != nil {
                     ToolbarItemGroup {
@@ -123,22 +123,22 @@ struct WorkspaceView: View {
                     } label: {
                         Label(model.isRecording ? "Stop" : "Start",
                               systemImage: model.isRecording ? "stop.fill" : "record.circle")
-                            .labelStyle(.titleAndIcon)
-                            .font(.callout.weight(.semibold))
-                            .foregroundStyle(.white)
                             .frame(width: 96, height: 26)
-                            .background(model.isRecording ? Color(red: 0.78, green: 0.10, blue: 0.14) : .accentColor,
-                                        in: Capsule())
-                            .opacity(model.changingRecording ? 0.55 : 1)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(RecordingButtonStyle(
+                        tint: model.isRecording ? Color(red: 0.78, green: 0.10, blue: 0.14) : .accentColor
+                    ))
                     .disabled(model.changingRecording)
                     .help(status)
                 }
             }
         }
         .navigationTitle("Listen")
+        .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
         .frame(minWidth: 770, minHeight: 470)
+        .background {
+            TitlebarSeparatorHider().frame(width: 0, height: 0)
+        }
         .task(id: model.selectedID) { await model.select(model.selectedID) }
         .onChange(of: chatBlocked) { _, blocked in
             if blocked { model.showChat = false }
@@ -152,16 +152,19 @@ struct WorkspaceView: View {
                 Text("Record a meeting or choose one from the sidebar.")
                     .foregroundStyle(.secondary)
             }
-            Button("Start Recording", systemImage: model.privacyMode ? "lock.fill" : "record.circle") {
+            Button {
                 Task { await model.start(privacy: model.privacyMode) }
+            } label: {
+                Label("Start Recording", systemImage: model.privacyMode ? "lock.fill" : "record.circle")
+                    .padding(.horizontal, 12)
+                    .frame(height: 26)
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(RecordingButtonStyle())
             .disabled(model.isRecording || model.changingRecording)
             setupChecklist
         }
         .padding(24)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(.background)
     }
 
     private var setupChecklist: some View {
@@ -462,6 +465,50 @@ struct WorkspaceView: View {
         .font(.caption.weight(.semibold))
         .disabled(!model.canLabelSpeakers || document.editingSpeaker
                   || (document.manifest.endedAt == nil && model.changingRecording))
+    }
+}
+
+private struct TitlebarSeparatorHider: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView { ProbeView() }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        if let window = nsView.window, window.titlebarSeparatorStyle != .none {
+            window.titlebarSeparatorStyle = .none
+        }
+    }
+
+    private final class ProbeView: NSView {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            window?.titlebarSeparatorStyle = .none
+        }
+    }
+}
+
+private struct RecordingButtonStyle: ButtonStyle {
+    var tint: Color = .accentColor
+
+    func makeBody(configuration: Configuration) -> some View {
+        Content(configuration: configuration, tint: tint)
+    }
+
+    private struct Content: View {
+        let configuration: Configuration
+        let tint: Color
+        @Environment(\.isEnabled) private var isEnabled
+
+        var body: some View {
+            let foreground: Color = tint == .accentColor
+                ? Color(nsColor: .alternateSelectedControlTextColor)
+                : .white
+            configuration.label
+                .labelStyle(.titleAndIcon)
+                .font(.callout.weight(.semibold))
+                .foregroundStyle(foreground)
+                .background(tint, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .brightness(configuration.isPressed ? -0.1 : 0)
+                .opacity(isEnabled ? 1 : 0.55)
+        }
     }
 }
 
