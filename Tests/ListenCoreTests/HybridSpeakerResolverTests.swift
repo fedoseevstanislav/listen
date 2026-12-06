@@ -7,15 +7,23 @@ struct HybridSpeakerResolverTests {
     private static let vector: [Float] = [1] + Array(repeating: 0, count: VoiceprintStore.dim - 1)
 
     private actor Diarizer: DiarizationProvider {
+        enum Failure: Error { case unavailable }
+
         private(set) var tracks: [AudioTrack] = []
         private let hasSecondMicSpeaker: Bool
+        private let hasMicSegment: Bool
+        private let systemFails: Bool
 
-        init(hasSecondMicSpeaker: Bool = false) {
+        init(hasSecondMicSpeaker: Bool = false, hasMicSegment: Bool = true, systemFails: Bool = false) {
             self.hasSecondMicSpeaker = hasSecondMicSpeaker
+            self.hasMicSegment = hasMicSegment
+            self.systemFails = systemFails
         }
 
-        func diarize(wavURL: URL, track: AudioTrack) -> DiarizationResult {
+        func diarize(wavURL: URL, track: AudioTrack) throws -> DiarizationResult {
             tracks.append(track)
+            if track == .system, systemFails { throw Failure.unavailable }
+            if track == .mic, !hasMicSegment { return .init(segments: []) }
             var segments = [DiarizedSegment(startSec: 0, endSec: 3, clusterLabel: "S1")]
             if track == .mic, hasSecondMicSpeaker {
                 segments.append(.init(startSec: 3, endSec: 6, clusterLabel: "S2"))
@@ -23,6 +31,54 @@ struct HybridSpeakerResolverTests {
             return .init(segments: segments,
                          clusterEmbeddings: ["S1": (HybridSpeakerResolverTests.vector, 3)])
         }
+    }
+
+    @Test(arguments: [false, true], [false, true])
+    func finalizationPublishesMicSpeakersEvenWhenTheSystemTrackIsUnusable(hasMicSegment: Bool,
+                                                                         hasSystemTurn: Bool) async throws {
+        let fixture = TestPaths()
+        defer { fixture.remove() }
+        let paths = try fixture.make()
+        let store = MeetingStore(paths: paths)
+        let diarizer = Diarizer(hasMicSegment: hasMicSegment, systemFails: true)
+        let resolver = HybridSpeakerResolver(diarizer: diarizer, voiceprints: try VoiceprintStore(paths: paths),
+                                             meetings: store)
+        let meeting = try await store.startMeeting(title: "Meeting", captureMode: .onlineSharedMic,
+                                                   sttEngine: "fixture", privacyMode: true)
+        let id = meeting.meetingID
+        let samples = [Int16](repeating: 8_000, count: WavChunkWriter.sampleRate * 3)
+        for track in WavChunkWriter.Track.allCases {
+            let writer = try WavChunkWriter(paths: paths, id: id, track: track)
+            try samples.withUnsafeBufferPointer { try writer.append($0) }
+            try writer.close()
+        }
+        let input = Array(turns().prefix(hasSystemTurn ? 2 : 1))
+        for turn in input { try await store.appendTurn(turn, to: id) }
+
+        let resolution = try await resolver.resolve(mode: meeting.captureMode, tracks: paths.archiveTracks(for: id),
+                                                     turns: input)
+        #expect(await diarizer.tracks == (hasSystemTurn ? [.mic, .system] : [.mic]))
+        #expect(resolution.failedTracks == (hasSystemTurn ? [.system] : []))
+        #expect(resolution.turns.first?.speakerGroup == (hasMicSegment ? "mic:cluster:S1" : "mic:Unknown"))
+        _ = try await store.applyResolvedSpeakers(resolution.turns, to: id, privacyMode: true)
+        _ = try await store.finalizeMeeting(id, notes: "Keep this note.")
+
+        let reopened = try #require(try await MeetingStore(paths: paths).details(for: id, privacyMode: true))
+        #expect(reopened.turns.map(\.turnID) == input.map(\.turnID))
+        #expect(reopened.turns.map(\.speaker) == (hasSystemTurn ? ["Me", "Remote"] : ["Me"]))
+        #expect(reopened.notes == "Keep this note.")
+        let directory = paths.meetingDirectory(id: id, privacyMode: true)
+        let journal = try Data(contentsOf: directory.appendingPathComponent("live.jsonl"))
+        let labels = try journal.split(separator: 10).compactMap { line -> String? in
+            let event = try MeetingStore.decoder().decode(LiveEvent.self, from: Data(line))
+            guard case .turn(let turn) = event.payload, turn.track == .mic else { return nil }
+            return turn.speaker
+        }
+        #expect(labels == ["Unknown", "Me"])
+        let markdown = try String(contentsOf: directory.appendingPathComponent("meeting.md"), encoding: .utf8)
+        #expect(markdown.contains("Me: Local"))
+        #expect(!markdown.contains("Unknown"))
+        #expect(!FileManager.default.fileExists(atPath: paths.exportRoot.path))
     }
 
     private actor Zoom: ZoomSpeakerHintProviding {

@@ -162,6 +162,7 @@ public actor ScreenShareMonitor {
     private let interval: TimeInterval
     private let threshold: Int
     private var manualShareOverride = false
+    private var shareDetected = false
     private var stopped = false
     private var sampling = false
     private var lastSampleAt: Date?
@@ -187,7 +188,8 @@ public actor ScreenShareMonitor {
     }
 
     public func start(onSaved: @escaping @Sendable () async -> Void,
-                      onError: @escaping @Sendable (any Error) async -> Void) {
+                      onError: @escaping @Sendable (any Error) async -> Void,
+                      onShareChanged: @escaping @Sendable (Bool) async -> Void = { _ in }) {
         guard worker == nil, !stopped else { return }
         let interval = self.interval
         worker = Task { [weak self] in
@@ -195,7 +197,7 @@ public actor ScreenShareMonitor {
                 do { try await Task.sleep(for: .seconds(interval)) } catch { break }
                 guard let self else { break }
                 do {
-                    if try await self.sample(at: Date()) { await onSaved() }
+                    if try await self.sample(at: Date(), onShareChanged: onShareChanged) { await onSaved() }
                 } catch {
                     if !Task.isCancelled { await onError(error) }
                 }
@@ -211,7 +213,7 @@ public actor ScreenShareMonitor {
     }
 
     @discardableResult
-    func sample(at date: Date) async throws -> Bool {
+    func sample(at date: Date, onShareChanged: @Sendable (Bool) async -> Void = { _ in }) async throws -> Bool {
         guard !stopped, !sampling, !Task.isCancelled else { return false }
         if let lastSampleAt, date.timeIntervalSince(lastSampleAt) < interval { return false }
         sampling = true
@@ -219,6 +221,11 @@ public actor ScreenShareMonitor {
         lastSampleAt = date
         guard await store.isRecording(meetingID), !stopped, !Task.isCancelled else { return false }
         let detected = await detector.detectActiveShare()
+        guard !stopped, !Task.isCancelled else { return false }
+        if shareDetected != (detected != nil) {
+            shareDetected = detected != nil
+            await onShareChanged(shareDetected)
+        }
         guard !stopped, !Task.isCancelled,
               let share = detected ?? (manualShareOverride ? ActiveScreenShare(appBundle: "manual") : nil)
         else { return false }

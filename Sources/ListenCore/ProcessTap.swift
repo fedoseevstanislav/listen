@@ -11,16 +11,6 @@ struct CoreAudioStatusError: Error, Sendable {
     }
 }
 
-struct CaptureFeed: Sendable {
-    let rate: Double
-    let ring: SPSCRingBuffer<Float>
-
-    init(rate: Double) {
-        self.rate = rate
-        ring = SPSCRingBuffer(capacity: max(4_096, Int(rate * 4)))
-    }
-}
-
 private final class PropertyChangeFlag: Sendable {
     let changed = Atomic<Bool>(false)
 }
@@ -121,12 +111,8 @@ private let listenTapIOProc: AudioDeviceIOProc = { _, _, input, inputTime, _, _,
     guard let data = buffer.mData, buffer.mNumberChannels == 1 else { return noErr }
     let samples = UnsafePointer(data.assumingMemoryBound(to: Float.self))
     let count = Int(buffer.mDataByteSize) / MemoryLayout<Float>.stride
-    state.feed.ring.write(from: samples, count: count)
-    for index in 0..<count {
-        if samples[index] != 0 {
-            state.nonSilentBuffers.wrappingAdd(1, ordering: .relaxed)
-            break
-        }
+    if state.feed.write(from: samples, count: count) > 0 {
+        state.nonSilentBuffers.wrappingAdd(1, ordering: .relaxed)
     }
 
     let time = inputTime.pointee

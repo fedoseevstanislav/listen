@@ -4,6 +4,7 @@ import Foundation
 public final class WavChunkWriter {
     public static let sampleRate = 16_000
     public static let maximumFlushInterval: TimeInterval = 2
+    static let headerByteCount = 44
 
     public enum Track: String, CaseIterable, Sendable {
         case mic = "mic.wav"
@@ -54,7 +55,7 @@ public final class WavChunkWriter {
         // Apple Silicon stores Int16 in WAV's little-endian byte order.
         let bytes = UnsafeRawBufferPointer(samples)
         guard bytes.count <= Int(UInt32.max - 36 - dataBytes) else { throw WriterError.fileTooLarge }
-        try DurableFile.write(bytes, to: descriptor, at: 44 + Int64(dataBytes))
+        try DurableFile.write(bytes, to: descriptor, at: Int64(Self.headerByteCount) + Int64(dataBytes))
         dataBytes += UInt32(bytes.count)
         try flushIfDue(now: now)
     }

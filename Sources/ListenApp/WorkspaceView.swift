@@ -6,6 +6,7 @@ struct WorkspaceView: View {
     @Bindable var model: AppModel
 
     var body: some View {
+        let chatBlocked = model.currentDocument.map { model.aiBlocked(for: $0) } ?? false
         NavigationSplitView {
             List(selection: $model.selectedID) {
                 let events = model.calendar.events.filter { !$0.isAllDay && $0.endsAt > Date() }
@@ -24,14 +25,19 @@ struct WorkspaceView: View {
                 }
                 Section("Recent Meetings") {
                     ForEach(model.meetings, id: \.meetingID) { meeting in
+                        let date = meeting.startedAt.formatted(date: .abbreviated, time: .shortened)
                         HStack {
                             VStack(alignment: .leading, spacing: 4) {
                                 Text(meeting.title).lineLimit(1)
-                                Text(meeting.startedAt.formatted(date: .abbreviated, time: .shortened))
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
+                                if meeting.title != date {
+                                    Text(date).font(.caption).foregroundStyle(.secondary)
+                                }
                             }
                             Spacer()
+                            if meeting.meetingID == model.recordingMeetingID {
+                                Circle().fill(.red).frame(width: 7, height: 7)
+                                    .accessibilityLabel("Recording")
+                            }
                             if meeting.privacyMode {
                                 Image(systemName: "lock.fill")
                                     .font(.caption2)
@@ -62,7 +68,7 @@ struct WorkspaceView: View {
                         if model.showTranscript { transcript(document).frame(minWidth: 230, idealWidth: 300) }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    if model.showChat {
+                    if model.showChat && !chatBlocked {
                         Divider()
                         TranscriptChat(model: model, document: document)
                     }
@@ -71,7 +77,7 @@ struct WorkspaceView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-            .background(.background)
+            .background(.background, ignoresSafeAreaEdges: .top)
             .toolbar {
                 if model.currentDocument != nil {
                     ToolbarItemGroup {
@@ -87,6 +93,7 @@ struct WorkspaceView: View {
                         .toggleStyle(.button)
                         .labelStyle(.iconOnly)
                         .help("Chat with Transcript")
+                        .disabled(chatBlocked)
                     }
                 }
                 ToolbarItem {
@@ -102,6 +109,11 @@ struct WorkspaceView: View {
                     .toggleStyle(.button)
                     .disabled(model.isRecording || model.changingRecording)
                 }
+                if model.recordingMeetingID != nil {
+                    ToolbarItem(placement: .primaryAction) {
+                        RecordingHUD(model: model)
+                    }
+                }
                 ToolbarItem(placement: .primaryAction) {
                     Button {
                         Task {
@@ -112,10 +124,14 @@ struct WorkspaceView: View {
                         Label(model.isRecording ? "Stop" : "Start",
                               systemImage: model.isRecording ? "stop.fill" : "record.circle")
                             .labelStyle(.titleAndIcon)
-                            .frame(width: 96)
+                            .font(.callout.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .frame(width: 96, height: 26)
+                            .background(model.isRecording ? Color(red: 0.78, green: 0.10, blue: 0.14) : .accentColor,
+                                        in: Capsule())
+                            .opacity(model.changingRecording ? 0.55 : 1)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(model.isRecording ? .red : .accentColor)
+                    .buttonStyle(.plain)
                     .disabled(model.changingRecording)
                     .help(status)
                 }
@@ -124,6 +140,9 @@ struct WorkspaceView: View {
         .navigationTitle("Listen")
         .frame(minWidth: 770, minHeight: 470)
         .task(id: model.selectedID) { await model.select(model.selectedID) }
+        .onChange(of: chatBlocked) { _, blocked in
+            if blocked { model.showChat = false }
+        }
     }
 
     private var welcome: some View {
@@ -133,16 +152,10 @@ struct WorkspaceView: View {
                 Text("Record a meeting or choose one from the sidebar.")
                     .foregroundStyle(.secondary)
             }
-            HStack(spacing: 12) {
-                Button("Start Recording", systemImage: "record.circle") {
-                    Task { await model.start(privacy: model.privacyMode) }
-                }
-                .buttonStyle(.borderedProminent)
-                Button("Start Private Recording", systemImage: "lock.fill") {
-                    Task { await model.start(privacy: true) }
-                }
-                .buttonStyle(.bordered)
+            Button("Start Recording", systemImage: model.privacyMode ? "lock.fill" : "record.circle") {
+                Task { await model.start(privacy: model.privacyMode) }
             }
+            .buttonStyle(.borderedProminent)
             .disabled(model.isRecording || model.changingRecording)
             setupChecklist
         }
@@ -273,8 +286,8 @@ struct WorkspaceView: View {
                     .foregroundStyle(.secondary)
                 Text(prompt.title).font(.callout.weight(.medium)).lineLimit(1)
                 Spacer()
-                Button("Start Standard") { Task { await model.start(privacy: false) } }
-                Button("Start Privacy") { Task { await model.start(privacy: true) } }
+                Button("Start Recording") { Task { await model.start(privacy: model.privacyMode) } }
+                    .buttonStyle(.borderedProminent)
                 Button("Dismiss") { Task { await model.dismissPrompt() } }
             }
             .disabled(model.changingRecording)
@@ -302,8 +315,12 @@ struct WorkspaceView: View {
                     Label("Cloud AI blocked", systemImage: "lock.fill").font(.caption).foregroundStyle(.secondary)
                 }
                 if document.enhancing { ProgressView().controlSize(.small) }
+                if model.canControlScreenCapture(for: document) {
+                    screenCaptureMenu
+                }
             }
-            if model.showsScreenshotControls(for: document) || !document.screenshotURLs.isEmpty {
+            if !document.screenshotURLs.isEmpty || (model.canControlScreenCapture(for: document)
+                && (model.screenShareDetected || model.manualShareOverride)) {
                 screenshots(document)
             }
             Divider()
@@ -327,22 +344,44 @@ struct WorkspaceView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
+    private var screenCaptureMenu: some View {
+        Menu {
+            screenCaptureOption("Auto (on screen share)", forced: false)
+            screenCaptureOption("Always capture display changes", forced: true)
+            if !model.screenshotAccess {
+                Divider()
+                Button("Allow Screen Recording…", action: model.requestScreenshotAccess)
+            }
+        } label: {
+            Label("Screen Capture", systemImage: "display")
+        }
+        .menuStyle(.borderlessButton)
+        .controlSize(.small)
+        .fixedSize()
+        .help("Captures slides automatically when screen sharing is detected.")
+    }
+
+    private func screenCaptureOption(_ title: LocalizedStringKey, forced: Bool) -> some View {
+        Button {
+            model.setManualShareOverride(forced)
+        } label: {
+            if model.manualShareOverride == forced { Label(title, systemImage: "checkmark") }
+            else { Text(title) }
+        }
+    }
+
     private func screenshots(_ document: MeetingDocument) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack {
+            if document.screenshotURLs.isEmpty {
+                Label(model.screenShareDetected ? "Screen sharing detected" : "Display capture enabled",
+                      systemImage: "photo.on.rectangle")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else {
                 Label("\(document.screenshotURLs.count) screenshots", systemImage: "photo.on.rectangle")
                     .font(.caption)
-                Spacer()
-                if model.showsScreenshotControls(for: document) {
-                    Toggle("Force Screen Capture", isOn: Binding(get: { model.manualShareOverride },
-                                                                 set: model.setManualShareOverride))
-                        .help("Capture the main display when Listen cannot detect a shared window.")
-                    if !model.screenshotAccess {
-                        Button("Allow Screen Recording…", action: model.requestScreenshotAccess)
-                    }
-                }
             }
-            if model.showsScreenshotControls(for: document), let error = model.screenshotError {
+            if model.canControlScreenCapture(for: document), let error = model.screenshotError {
                 Text(error).font(.caption).foregroundStyle(.secondary)
             }
             if !document.screenshotURLs.isEmpty {
@@ -374,10 +413,10 @@ struct WorkspaceView: View {
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 14) {
-                        ForEach(document.turns.sorted { $0.startSec < $1.startSec }, id: \.turnID) { turn in
+                        ForEach(TranscriptParagraph.coalescing(document.turns)) { paragraph in
                             VStack(alignment: .leading, spacing: 4) {
-                                speakerMenu(for: turn, in: document)
-                                Text(turn.text)
+                                speakerMenu(for: paragraph, in: document)
+                                Text(paragraph.text).lineSpacing(3)
                             }
                         }
                     }
@@ -403,19 +442,19 @@ struct WorkspaceView: View {
         }
     }
 
-    private func speakerMenu(for turn: TranscriptTurn, in document: MeetingDocument) -> some View {
-        Menu(turn.speaker) {
+    private func speakerMenu(for paragraph: TranscriptParagraph, in document: MeetingDocument) -> some View {
+        Menu(paragraph.speaker) {
             Button("This is Me") {
-                Task { await model.labelSpeaker(turn.speakerGroup, in: document) }
+                Task { await model.labelSpeaker(paragraph.speakerGroup, in: document) }
             }
             ForEach(model.people.filter { !$0.isSelf }) { person in
                 Button(person.displayName) {
-                    Task { await model.labelSpeaker(turn.speakerGroup, in: document, person: person) }
+                    Task { await model.labelSpeaker(paragraph.speakerGroup, in: document, person: person) }
                 }
             }
             Button("New Person…") {
                 document.newPersonName = ""
-                document.newPersonCluster = turn.speakerGroup
+                document.newPersonCluster = paragraph.speakerGroup
             }
         }
         .menuStyle(.borderlessButton)
@@ -426,6 +465,44 @@ struct WorkspaceView: View {
     }
 }
 
+private struct RecordingHUD: View {
+    let model: AppModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private static let barWeights = [0.46, 0.73, 1.0, 0.79, 0.48]
+
+    var body: some View {
+        let elapsed = model.recordingElapsedSec
+        let seconds = Int(elapsed)
+        let timer = String(format: "%02d:%02d", seconds / 60, seconds % 60)
+        let level = max(model.micLevel, model.systemLevel)
+        HStack(spacing: 8) {
+            Circle().fill(.red)
+                .frame(width: 8, height: 8)
+                .opacity(reduceMotion ? 1 : 0.74 + 0.26 * cos(elapsed * .pi * 1.6))
+            Text(timer).font(.system(.callout, design: .monospaced).weight(.semibold))
+                .frame(minWidth: 42)
+                .fixedSize()
+            HStack(spacing: 2) {
+                ForEach(Self.barWeights.indices, id: \.self) { index in
+                    let motion = reduceMotion ? 1 : 0.76 + 0.24 * sin(elapsed * 17 + Double(index) * 1.7)
+                    Capsule().fill(.red)
+                        .frame(width: 3, height: 3 + 13 * Self.barWeights[index] * level * motion)
+                }
+            }
+            .frame(height: 16)
+            .animation(reduceMotion ? nil : .linear(duration: 0.07), value: elapsed)
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 5)
+        .background(.red.opacity(0.09), in: Capsule())
+        .fixedSize()
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Recording")
+        .accessibilityValue(Text(timer))
+    }
+}
+
 private struct TranscriptChat: View {
     let model: AppModel
     @Bindable var document: MeetingDocument
@@ -433,8 +510,8 @@ private struct TranscriptChat: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Chat with Transcript").font(.headline)
-            if model.aiBlocked(for: document) || model.settings.notesEngine == .local {
-                Text(model.aiBlocked(for: document) ? "Cloud AI is blocked for this meeting." : "Choose an AI engine in Settings to use chat.")
+            if model.settings.notesEngine == .local {
+                Text("Choose an AI engine in Settings to use chat.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             } else {

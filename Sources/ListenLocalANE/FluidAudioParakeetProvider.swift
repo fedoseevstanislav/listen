@@ -37,41 +37,19 @@ public struct FluidAudioParakeetProvider: STTProvider {
         let result = try await manager.transcribe(input, decoderState: &decoder)
         guard !result.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return [] }
         let duration = Double(samples.count) / 16_000
+        if !diarizeChunks {
+            let words = buildWordTimings(from: result.tokenTimings ?? []).map {
+                ProvisionalTranscript.Word(text: $0.word, startSec: $0.startTime, endSec: $0.endTime)
+            }
+            return ProvisionalTranscript.turns(words: words, text: result.text, track: track, duration: duration)
+        }
         guard captureMode.needsDiarization(on: track) else {
             return [TranscriptTurn(startSec: 0, endSec: duration, track: track,
                                    speaker: "Me", speakerSource: .trackDefault, text: result.text)]
         }
-        if !diarizeChunks { return Self.provisionalTurns(result, track: track, duration: duration) }
         let segments = try await Self.diarize(samples)
         let turns = Self.align(result, to: segments, track: track, duration: duration)
         if let voiceprints { return try await voiceprints.match(wavURL: wavURL, turns: turns) }
-        return turns
-    }
-
-    private static func provisionalTurns(_ result: ASRResult, track: AudioTrack, duration: Double) -> [TranscriptTurn] {
-        let words = buildWordTimings(from: result.tokenTimings ?? [])
-        guard !words.isEmpty else {
-            return [TranscriptTurn(startSec: 0, endSec: duration, track: track, speaker: "Unknown",
-                                   speakerSource: .trackDefault, text: result.text)]
-        }
-        var turns: [TranscriptTurn] = []
-        var start = words[0].startTime
-        var end = start
-        var line: [String] = []
-        for word in words {
-            if !line.isEmpty && (word.startTime - end > 0.6 || word.endTime - start > 3) {
-                turns.append(TranscriptTurn(startSec: min(duration, start), endSec: min(duration, end),
-                                            track: track, speaker: "Unknown", speakerSource: .trackDefault,
-                                            text: line.joined(separator: " ")))
-                start = word.startTime
-                line.removeAll(keepingCapacity: true)
-            }
-            line.append(word.word)
-            end = word.endTime
-        }
-        turns.append(TranscriptTurn(startSec: min(duration, start), endSec: min(duration, end),
-                                    track: track, speaker: "Unknown", speakerSource: .trackDefault,
-                                    text: line.joined(separator: " ")))
         return turns
     }
 

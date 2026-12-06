@@ -4,10 +4,19 @@ import Testing
 
 @Suite
 struct ScreenShareCaptureTests {
-    private struct Detector: ScreenShareDetector {
-        let share: ActiveScreenShare?
+    private actor Detector: ScreenShareDetector {
+        private var share: ActiveScreenShare?
 
-        func detectActiveShare() async -> ActiveScreenShare? { share }
+        init(share: ActiveScreenShare?) { self.share = share }
+
+        func detectActiveShare() -> ActiveScreenShare? { share }
+        func endShare() { share = nil }
+    }
+
+    private actor ShareChanges {
+        private(set) var values: [Bool] = []
+
+        func record(_ active: Bool) { values.append(active) }
     }
 
     private actor Capturer: ScreenFrameCapturer {
@@ -64,10 +73,13 @@ struct ScreenShareCaptureTests {
         let id = meeting.meetingID
         let share = ActiveScreenShare(appBundle: "us.zoom.xos", windowID: 42, title: "Zoom Sharing")
         let capturer = try Capturer(hashes: [0, 0b1111, 0b11111])
-        let monitor = ScreenShareMonitor(meetingID: id, store: store, detector: Detector(share: share),
-                                         capturer: capturer)
+        let detector = Detector(share: share)
+        let changes = ShareChanges()
+        let monitor = ScreenShareMonitor(meetingID: id, store: store, detector: detector, capturer: capturer)
 
-        let first = try await monitor.sample(at: epoch)
+        let first = try await monitor.sample(at: epoch) { active in
+            await changes.record(active)
+        }
         let early = try await monitor.sample(at: epoch.addingTimeInterval(4))
         let near = try await monitor.sample(at: epoch.addingTimeInterval(5))
         let secondEarly = try await monitor.sample(at: epoch.addingTimeInterval(9))
@@ -78,8 +90,14 @@ struct ScreenShareCaptureTests {
         #expect(!secondEarly)
         #expect(distinct)
         #expect(await capturer.shares == [share, share, share])
+        await detector.endShare()
+        let shareEnded = try await monitor.sample(at: epoch.addingTimeInterval(15)) { active in
+            await changes.record(active)
+        }
+        #expect(!shareEnded)
+        #expect(await changes.values == [true, false])
         await monitor.stop()
-        let afterStop = try await monitor.sample(at: epoch.addingTimeInterval(15))
+        let afterStop = try await monitor.sample(at: epoch.addingTimeInterval(20))
         #expect(!afterStop)
 
         let completion = try await store.finalizeMeeting(id)

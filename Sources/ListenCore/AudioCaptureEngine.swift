@@ -35,7 +35,7 @@ final class MicrophoneSource {
         self.feed = feed
         input.installTap(onBus: 0, bufferSize: 1_024, format: nil) { buffer, _ in
             guard let channels = buffer.floatChannelData else { return }
-            feed.ring.write(from: channels[0], count: Int(buffer.frameLength))
+            feed.write(from: channels[0], count: Int(buffer.frameLength))
         }
     }
 
@@ -75,8 +75,8 @@ private final class ScreenAudioSink: NSObject, SCStreamOutput, SCStreamDelegate,
                     failed.store(true, ordering: .releasing)
                     return
                 }
-                feed.ring.write(from: data.assumingMemoryBound(to: Float.self),
-                                count: Int(buffer.mDataByteSize) / MemoryLayout<Float>.stride)
+                feed.write(from: data.assumingMemoryBound(to: Float.self),
+                           count: Int(buffer.mDataByteSize) / MemoryLayout<Float>.stride)
             }
         } catch {
             failed.store(true, ordering: .releasing)
@@ -132,6 +132,9 @@ public actor AudioCaptureEngine {
     public private(set) var machine = CaptureStateMachine()
     private var paths: StoragePaths
     private var session: MeetingID?
+    private var startedAt: ContinuousClock.Instant?
+    private var micMeter = AudioMeterLevel()
+    private var systemMeter = AudioMeterLevel()
     private var mic: MicrophoneSource?
     private var tap: ProcessTap?
     private var screen: ScreenAudioSource?
@@ -161,6 +164,13 @@ public actor AudioCaptureEngine {
         expectsSystemAudio = expected
     }
 
+    public func takeRecordingLevels(for id: MeetingID) -> (mic: Double, system: Double, elapsed: Duration)? {
+        guard session == id, let startedAt else { return nil }
+        return (micMeter.update(from: mic?.feed),
+                systemMeter.update(from: tap?.feed ?? screen?.feed),
+                startedAt.duration(to: .now))
+    }
+
     public func updateTriggers(events: [CalendarEvent], callActive: Bool, at date: Date = Date()) -> MeetingPrompt? {
         triggers.update(events: events, callActive: callActive, machine: &machine, at: date)
     }
@@ -182,6 +192,7 @@ public actor AudioCaptureEngine {
         let writer = try AudioArchiveDrain(paths: paths, id: id, micFeed: microphone.feed,
                                            systemEnabled: systemEnabled)
         try microphone.start()
+        startedAt = .now
         self.systemEnabled = systemEnabled
         setSystemAudioExpected(systemEnabled)
         session = id
@@ -345,6 +356,9 @@ public actor AudioCaptureEngine {
 
     private func finishCapture(error: (any Error)?) async throws -> MeetingStatus {
         session = nil
+        startedAt = nil
+        micMeter = AudioMeterLevel()
+        systemMeter = AudioMeterLevel()
         polling?.cancel()
         polling = nil
         outputMonitor = nil

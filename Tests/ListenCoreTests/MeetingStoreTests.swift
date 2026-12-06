@@ -7,6 +7,28 @@ import Testing
 struct MeetingStoreTests {
     private let epoch = Date(timeIntervalSince1970: 1_700_000_000)
 
+    @Test
+    func archiveValidationAcceptsRegularWAVsAndRejectsRedirectedOrEmptyTracks() throws {
+        let temp = TestPaths()
+        defer { temp.remove() }
+        let paths = try temp.make()
+        let id = MeetingID()
+        #expect(try paths.archiveTracks(for: id).isEmpty)
+        let mic = try WavChunkWriter(paths: paths, id: id, track: .mic)
+        let system = try WavChunkWriter(paths: paths, id: id, track: .system)
+        let samples: [Int16] = [8_000, -8_000]
+        try samples.withUnsafeBufferPointer { try mic.append($0) }
+        try mic.close()
+        try system.close()
+
+        #expect(try paths.validatedDirectory(mic.url) == mic.url)
+        #expect(try paths.archiveTracks(for: id) == [.mic: mic.url])
+
+        try FileManager.default.removeItem(at: system.url)
+        try FileManager.default.createSymbolicLink(at: system.url, withDestinationURL: mic.url)
+        #expect(throws: StoragePathError.redirectedDirectory) { try paths.archiveTracks(for: id) }
+    }
+
     @Test(arguments: [false, true])
     func testSymlinkedParentAllowsMeetingsAndRejectsInternalLinks(privacyMode: Bool) async throws {
         let temp = TestPaths(parent: URL(fileURLWithPath: "/tmp", isDirectory: true))

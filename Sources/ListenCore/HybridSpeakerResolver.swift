@@ -48,6 +48,7 @@ public struct HybridSpeakerResolver: Sendable {
     public struct Resolution: Sendable {
         public let turns: [TranscriptTurn]
         public let clusterEmbeddings: [String: DiarizationResult.Embedding]
+        public let failedTracks: Set<AudioTrack>
     }
 
     public func resolve(mode: CaptureMode, tracks: [AudioTrack: URL], turns: [TranscriptTurn],
@@ -57,8 +58,10 @@ public struct HybridSpeakerResolver: Sendable {
         var embeddings: [String: DiarizationResult.Embedding] = [:]
         var clusterByTurnID: [String: String] = [:]
         var unresolvedSystemClusters: Set<String> = []
+        var failedTracks: Set<AudioTrack> = []
         for track in [AudioTrack.mic, .system] where mode.permits(track) {
             let trackTurns = turns.filter { $0.track == track }
+            guard !trackTurns.isEmpty else { continue }
             if !mode.needsDiarization(on: track) {
                 let key = "mic:me"
                 assignments[key] = ("Me", .trackDefault)
@@ -66,7 +69,16 @@ public struct HybridSpeakerResolver: Sendable {
                 continue
             }
             guard let url = tracks[track] else { continue }
-            let result = try await diarizer.diarize(wavURL: url, track: track)
+            let result: DiarizationResult
+            do {
+                result = try await diarizer.diarize(wavURL: url, track: track)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                try Task.checkCancellation()
+                failedTracks.insert(track)
+                continue
+            }
             for (label, embedding) in result.clusterEmbeddings {
                 let key = Self.clusterKey(track, label)
                 embeddings[key] = embedding
@@ -120,13 +132,21 @@ public struct HybridSpeakerResolver: Sendable {
             }
         }
         let resolved = turns.map { turn in
-            guard let key = clusterByTurnID[turn.turnID], let assignment = assignments[key] else { return turn }
-            if turn.speakerSource == .manual {
-                return turn.assigningSpeaker(turn.speaker, source: .manual, cluster: key)
+            if let key = clusterByTurnID[turn.turnID], let assignment = assignments[key] {
+                if turn.speakerSource == .manual {
+                    return turn.assigningSpeaker(turn.speaker, source: .manual, cluster: key)
+                }
+                return turn.assigningSpeaker(assignment.name, source: assignment.source, cluster: key)
             }
-            return turn.assigningSpeaker(assignment.name, source: assignment.source, cluster: key)
+            // Earlier live clients persisted Unknown even when the track was known.
+            if turn.speaker == "Unknown", turn.speakerSource == .trackDefault,
+               turn.track != .mixed, mode.permits(turn.track), tracks[turn.track] != nil {
+                return turn.assigningSpeaker(ProvisionalTranscript.speaker(for: turn.track), source: .trackDefault,
+                                             cluster: turn.speakerGroup)
+            }
+            return turn
         }
-        return Resolution(turns: resolved, clusterEmbeddings: embeddings)
+        return Resolution(turns: resolved, clusterEmbeddings: embeddings, failedTracks: failedTracks)
     }
 
     public func relabelSpeaker(meetingID: MeetingID, clusterLabel: String, targetProfile: SpeakerProfile,

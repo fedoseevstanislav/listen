@@ -35,6 +35,27 @@ public struct StoragePaths: Sendable {
             .appendingPathComponent(id.description, isDirectory: true)
     }
 
+    public func archiveTracks(for id: MeetingID) throws -> [AudioTrack: URL] {
+        let directory = try validatedDirectory(audioDirectory(id: id))
+        var tracks: [AudioTrack: URL] = [:]
+        for (track, filename) in [(AudioTrack.mic, WavChunkWriter.Track.mic), (.system, .system)] {
+            let url = directory.appendingPathComponent(filename.rawValue, isDirectory: false)
+            var info = stat()
+            guard lstat(url.path, &info) == 0 else {
+                if errno == ENOENT { continue }
+                throw DurableFile.error()
+            }
+            guard info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1 else {
+                throw StoragePathError.redirectedDirectory
+            }
+            // Online capture can create a WAV header before a system audio source is available.
+            if info.st_size >= Int64(WavChunkWriter.headerByteCount + 2) {
+                tracks[track] = try validatedDirectory(url)
+            }
+        }
+        return tracks
+    }
+
     var dictationTempDirectory: URL {
         privateRoot.appendingPathComponent("dictation-tmp", isDirectory: true)
     }
