@@ -124,7 +124,10 @@ struct SettingsView: View {
                         }
                     }
                     .help("Choose whether the shortcut starts and stops dictation or listens while held")
-                    if let error = model.hotkeyError { Text(error).foregroundStyle(.secondary) }
+                    if let error = model.hotkeyError {
+                        Label(error, systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(.orange)
+                    }
                 }
                 .disabled(!settings.dictationHotkeyEnabled)
                 Section("3. Allow Accessibility Access") {
@@ -381,12 +384,22 @@ struct SettingsView: View {
                 .help(active ? "Listen is adding a voice sample" : "Record five seconds of speech from the microphone")
                 Button("Import Audio…") { chooseVoiceSample(for: person) }
                     .help("Choose an audio file to use as a voice sample")
-                Button("Rename…") { editPersonName(person) }
-                    .help("Edit this speaker’s display name")
-                Button("Delete Profile", role: .destructive) {
-                    model.settingsDraft.pendingDeleteProfile = person
+                Menu {
+                    Button("Rename…") { editPersonName(person) }
+                        .help("Edit this speaker’s display name")
+                    Button("Delete Profile", role: .destructive) {
+                        model.settingsDraft.pendingDeleteProfile = person
+                    }
+                    .help("Review deletion of this profile and its samples")
+                } label: {
+                    Label("More profile actions", systemImage: "ellipsis.circle")
+                        .labelStyle(.iconOnly)
                 }
-                .help("Review deletion of this profile and its samples")
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .controlSize(.small)
+                .fixedSize()
+                .help("More profile actions")
             }
             ForEach(model.voiceSamples[person.id] ?? []) { sample in
                 HStack {

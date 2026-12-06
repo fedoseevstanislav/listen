@@ -147,6 +147,7 @@ public actor MeetingStore {
 
     private let paths: StoragePaths
     private var active: [MeetingID: Meeting] = [:]
+    private var searchCache: [MeetingID: (revision: Int, privacyMode: Bool, text: Substring)] = [:]
 
     public init(paths: StoragePaths) {
         self.paths = paths
@@ -412,6 +413,31 @@ public actor MeetingStore {
         }.sorted { $0.startedAt > $1.startedAt }
     }
 
+    public func meetingContentMatches(_ query: String, in meeting: MeetingManifest) -> Bool {
+        guard !query.isEmpty, meeting.endedAt != nil else { return false }
+        let id = meeting.meetingID
+        let privacyMode = meeting.privacyMode
+        if let cached = searchCache[id], cached.revision == meeting.revision, cached.privacyMode == privacyMode {
+            return cached.text.localizedStandardContains(query)
+        }
+        do {
+            let directory = try paths.validatedDirectory(paths.meetingDirectory(id: id, privacyMode: privacyMode))
+            let url = directory.appendingPathComponent("meeting.md")
+            guard let data = try DurableFile.readIfPresent(url),
+                  let markdown = String(data: data, encoding: .utf8) else { return false }
+            let body: Substring
+            if markdown.hasPrefix("---\n"), let headerEnd = markdown.range(of: "\n---\n") {
+                body = markdown[headerEnd.upperBound...]
+            } else {
+                body = markdown[...]
+            }
+            searchCache[id] = (meeting.revision, privacyMode, body)
+            return body.localizedStandardContains(query)
+        } catch {
+            return false
+        }
+    }
+
     public func deleteMeeting(id: MeetingID, privacyMode: Bool) throws {
         guard active[id] == nil else { throw POSIXError(.EBUSY) }
         let root = try paths.validatedDirectory(paths.meetingsRoot(privacyMode: privacyMode))
@@ -427,6 +453,7 @@ public actor MeetingStore {
             try DurableFile.removeDirectory(at: archive)
             try DurableFile.removeDirectory(at: directory)
         }
+        searchCache.removeValue(forKey: id)
     }
 
     public func details(for id: MeetingID, privacyMode: Bool) throws -> MeetingDetails? {

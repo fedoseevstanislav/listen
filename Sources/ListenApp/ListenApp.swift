@@ -20,18 +20,90 @@ struct ListenApp: App {
         }
         .defaultSize(width: 1_040, height: 680)
         .defaultLaunchBehavior(.presented)
+        .commands {
+            CommandMenu("Meeting") {
+                Button(model.isRecording ? "Stop Recording" : "Start Recording") {
+                    Task { await model.toggleRecording() }
+                }
+                .keyboardShortcut("r", modifiers: [.command, .shift])
+                .disabled(!model.canToggleRecording)
+
+                Button(model.isPaused ? "Resume Recording" : "Pause Recording") {
+                    Task { await model.toggleRecordingPause() }
+                }
+                .keyboardShortcut("p", modifiers: [.command, .shift])
+                .disabled(!model.canToggleRecordingPause)
+
+                Divider()
+                Button("Enhance Notes") {
+                    guard let document = model.currentDocument else { return }
+                    Task { await model.enhance(document) }
+                }
+                .keyboardShortcut("e")
+                .disabled(!(model.currentDocument.map { model.canEnhance($0) } ?? false))
+            }
+            CommandGroup(after: .pasteboard) {
+                Button("Copy Notes") {
+                    if let document = model.currentDocument { model.copyNotes(in: document) }
+                }
+                .keyboardShortcut("c", modifiers: [.command, .shift])
+                .disabled(model.currentDocument.map { $0.notes.isEmpty || $0.copiedNotes } ?? true)
+
+                Button("Copy Transcript") {
+                    if let document = model.currentDocument { model.copyTranscript(in: document) }
+                }
+                .keyboardShortcut("c", modifiers: [.command, .option])
+                .disabled(model.currentDocument.map { $0.paragraphs.isEmpty || $0.copiedTranscript } ?? true)
+            }
+            CommandGroup(after: .toolbar) {
+                Button(model.showTranscript ? "Hide Transcript" : "Show Transcript") {
+                    model.showTranscript.toggle()
+                }
+                .keyboardShortcut("\\")
+                .disabled(model.currentDocument == nil)
+
+                Button(model.showChat ? "Hide Chat" : "Show Chat") {
+                    model.showChat.toggle()
+                }
+                .keyboardShortcut("j")
+                .disabled(!model.canShowChat)
+            }
+        }
 
         MenuBarExtra {
             ListenMenu(model: model)
         } label: {
-            Image(systemName: menuIcon)
-                .accessibilityLabel(model.dictationStatus ?? (model.isPaused ? "Listen recording paused" : model.isRecording ? "Listen is recording" : "Listen"))
+            menuLabel
                 .help("Open Listen recording and dictation controls")
         }
 
         Settings {
             SettingsView(model: model)
         }
+    }
+
+    private var menuLabel: some View {
+        let activelyRecording = model.recordingMeetingID != nil && !model.isPaused
+        let elapsed = elapsedTimestamp(model.recordingElapsedSec)
+        let accessibilityLabel = activelyRecording
+            ? "Listen is recording, \(elapsed)"
+            : model.dictationStatus ?? (model.isPaused ? "Listen recording paused" : "Listen")
+        return (activelyRecording ? recordingMenuIcon(elapsed: elapsed) : Image(systemName: menuIcon))
+            .accessibilityLabel(accessibilityLabel)
+    }
+
+    private func recordingMenuIcon(elapsed: String) -> Image {
+        // Use a single image so the native status item displays both the symbol and the timer.
+        let renderer = ImageRenderer(content: HStack(spacing: 4) {
+            Image(systemName: "record.circle.fill")
+            Text(elapsed).monospacedDigit()
+        }
+        .font(.system(size: 13))
+        .foregroundStyle(.black))
+        renderer.scale = 2
+        guard let image = renderer.nsImage else { return Image(systemName: "record.circle.fill") }
+        image.isTemplate = true
+        return Image(nsImage: image)
     }
 
     private var menuIcon: String {
@@ -96,10 +168,12 @@ private struct ListenMenu: View {
             Text("\(event.title) · \(event.startsAt.formatted(date: .omitted, time: .shortened))")
         }
         if model.settings.dictationHotkeyEnabled {
-            let status = model.dictationStatus ?? model.dictationError ?? model.hotkeyError ?? "Ready"
+            let status = model.dictationHotkeyWarning ?? model.dictationStatus ?? model.dictationError
+                ?? (model.dictationReady ? "Ready" : "Unavailable")
             let title = "Dictation: \(model.settings.dictationShortcut.displayName) — \(status)"
-            if model.dictationError != nil || model.hotkeyError != nil {
-                Label(title, systemImage: "exclamationmark.triangle")
+            if model.dictationHotkeyWarning != nil || model.dictationError != nil {
+                Label(title, systemImage: "exclamationmark.triangle.fill")
+                    .foregroundStyle(.orange)
             } else {
                 Text(title).foregroundStyle(.secondary)
             }
@@ -110,14 +184,15 @@ private struct ListenMenu: View {
         .disabled(!model.canToggleDictationFromMenu)
         .help(dictationHelp)
         if model.isRecording {
+            Button("Open Current Meeting") {
+                model.selectRecordingMeeting()
+                openWorkspace()
+            }
             if model.recordingMeetingID != nil {
                 Button(model.isPaused ? "Resume Recording" : "Pause Recording") {
-                    Task {
-                        if model.isPaused { await model.resumeRecording() }
-                        else { await model.pauseRecording() }
-                    }
+                    Task { await model.toggleRecordingPause() }
                 }
-                .disabled(model.changingRecording)
+                .disabled(!model.canToggleRecordingPause)
                 .help(model.changingRecording ? "Wait for the recording change to finish"
                       : model.isPaused ? "Resume recording in this meeting" : "Pause capture without ending the meeting")
             }
@@ -161,4 +236,13 @@ private struct ListenMenu: View {
         NSApp.activate(ignoringOtherApps: true)
         openWindow(id: "workspace")
     }
+}
+
+func elapsedTimestamp(_ seconds: TimeInterval, tenths: Bool = false) -> String {
+    let scale = tenths ? 10 : 1
+    let units = Int(exactly: (seconds * Double(scale)).rounded(tenths ? .toNearestOrAwayFromZero : .down)) ?? 0
+    let nonnegativeUnits = max(0, units)
+    let wholeSeconds = nonnegativeUnits / scale
+    let time = String(format: "%02ld:%02ld", wholeSeconds / 60, wholeSeconds % 60)
+    return tenths ? "\(time).\(nonnegativeUnits % scale)" : time
 }

@@ -16,6 +16,10 @@ struct AudioSamplesSheet: View {
         let canPlay = model.canUseMeetingAudio(in: document)
         let name = draft.name.trimmingCharacters(in: .whitespacesAndNewlines)
         let selectedDuration = max(0, draft.endSec - draft.startSec)
+        let start = elapsedTimestamp(draft.startSec, tenths: true)
+        let end = elapsedTimestamp(draft.endSec, tenths: true)
+        let duration = selectedDuration.formatted(.number.precision(.fractionLength(1)))
+        let offersPlaybackShortcuts = draft.target != .newPerson
 
         VStack(alignment: .leading, spacing: 14) {
             Text("Audio & Samples").font(.headline)
@@ -27,19 +31,34 @@ struct AudioSamplesSheet: View {
             .help("Choose the saved audio track to play and sample")
 
             HStack(spacing: 12) {
+                if offersPlaybackShortcuts {
+                    Button("Back 5 Seconds", systemImage: "gobackward.5") {
+                        player.seek(to: player.currentTime - 5)
+                    }
+                    .labelStyle(.iconOnly)
+                    .help("Go back five seconds")
+                }
                 Button(player.isPlaying ? "Pause" : "Play", systemImage: player.isPlaying ? "pause.fill" : "play.fill") {
                     do { try player.togglePlayPause() }
                     catch { document.speakerStatusMessage = "This audio track could not be played." }
                 }
                 .labelStyle(.iconOnly)
+                .keyboardShortcut(offersPlaybackShortcuts ? KeyboardShortcut(.space, modifiers: []) : nil)
                 .help(player.isPlaying ? "Pause playback" : "Play the selected track")
+                if offersPlaybackShortcuts {
+                    Button("Forward 5 Seconds", systemImage: "goforward.5") {
+                        player.seek(to: player.currentTime + 5)
+                    }
+                    .labelStyle(.iconOnly)
+                    .help("Go forward five seconds")
+                }
                 Slider(value: Binding(get: { player.currentTime }, set: { player.seek(to: $0) }),
                        in: 0...player.duration) {
                     Text("Playback position")
                 }
                 .labelsHidden()
                 .help("Seek to a position in the selected track")
-                Text("\(timestamp(player.currentTime)) / \(timestamp(player.duration))")
+                Text("\(elapsedTimestamp(player.currentTime)) / \(elapsedTimestamp(player.duration))")
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
             }
@@ -59,7 +78,7 @@ struct AudioSamplesSheet: View {
                 .disabled(!canPlay || draft.endSec <= draft.startSec)
                 .help("Play the selected clip from start to end")
             }
-            Text("Start \(timestamp(draft.startSec)) → End \(timestamp(draft.endSec)) · \(selectedDuration.formatted(.number.precision(.fractionLength(1)))) s")
+            Text("Start \(start) → End \(end) · \(duration) s")
                 .font(.callout)
                 .monospacedDigit()
 
@@ -74,7 +93,7 @@ struct AudioSamplesSheet: View {
             }
             .help("Choose the People profile that will receive the voice sample")
             if draft.target == .newPerson {
-                TextField("Name", text: $draft.name)
+                TextField("New person name", text: $draft.name)
                     .help("Enter a name for the new People profile")
             }
             HStack {
@@ -89,7 +108,11 @@ struct AudioSamplesSheet: View {
                 if document.savingVoiceSample {
                     ProgressView().controlSize(.small).accessibilityLabel("Saving voice sample")
                 }
-                if !validSelection {
+                if draft.endSec <= draft.startSec {
+                    Text("Play audio and mark Start → End (2–30 s)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else if selectedDuration < VoiceprintStore.minSpeechDuration {
                     Text("Select at least 2.0 seconds of speech")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -104,7 +127,9 @@ struct AudioSamplesSheet: View {
             Divider()
 
             HStack {
-                ReidentifySpeakersButton(model: model, document: document)
+                if !document.speakerStatusOffersReidentify {
+                    ReidentifySpeakersButton(model: model, document: document)
+                }
                 Spacer()
                 Button("Done") { model.closeAudioSamples(in: document) }
                     .keyboardShortcut(.cancelAction)
@@ -116,11 +141,6 @@ struct AudioSamplesSheet: View {
         .onDisappear {
             if document.audioSampleDraft === draft { model.closeAudioSamples(in: document) }
         }
-    }
-
-    private func timestamp(_ seconds: Double) -> String {
-        let wholeSeconds = Int(seconds)
-        return String(format: "%02d:%02d", wholeSeconds / 60, wholeSeconds % 60)
     }
 }
 
@@ -142,7 +162,6 @@ struct ReidentifySpeakersButton: View {
 struct SpeakerStatusBanner: View {
     let model: AppModel
     let document: MeetingDocument
-    var offersReidentification = false
 
     var body: some View {
         if let message = document.speakerStatusMessage {
@@ -157,7 +176,7 @@ struct SpeakerStatusBanner: View {
                     .buttonStyle(.borderless)
                     .help("Dismiss the speaker message")
                 }
-                if offersReidentification && document.manifest.endedAt != nil && document.hasAudioArchive {
+                if document.speakerStatusOffersReidentify && document.manifest.endedAt != nil && document.hasAudioArchive {
                     ReidentifySpeakersButton(model: model, document: document)
                 }
             }
