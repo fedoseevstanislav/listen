@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Foundation
 import ListenCore
@@ -52,14 +53,19 @@ final class MeetingDocument {
     var chat: [ChatMessage] = []
     var chatQuestion = ""
     var asking = false
-    var enhancing = false
+    var enhancementTask: Task<String, any Error>?
+    var enhancing: Bool { enhancementTask != nil }
+    var suggestingTitle = false
     var previousNotesBeforeEnhance: String?
     var editingSpeaker = false
     var availableAudioTracks: Set<AudioTrack> = []
     var hasAudioArchive: Bool { !availableAudioTracks.isEmpty }
     var audioSampleDraft: AudioSampleDraft?
     var savingVoiceSample = false
-    var speakerStatusMessage: String?
+    var speakerStatusMessage: String? {
+        didSet { speakerStatusOffersReidentify = false }
+    }
+    var speakerStatusOffersReidentify = false
     var reanalyzing = false
     var newPersonAction: NewMeetingPersonAction?
     var newPersonName = ""
@@ -82,6 +88,15 @@ final class MeetingDocument {
         turns.filter(\.isFinal).sorted { $0.startSec < $1.startSec }
             .map { "\($0.speaker): \($0.text)" }.joined(separator: "\n")
     }
+
+    var transcriptForClipboard: String {
+        paragraphs.map { "\($0.speaker): \($0.text)" }.joined(separator: "\n\n")
+    }
+}
+
+struct MeetingSearchRequest: Equatable {
+    let query: String
+    fileprivate let revisions: [MeetingID: Int]
 }
 
 @MainActor @Observable
@@ -95,6 +110,7 @@ final class AppModel {
     var showChat = false
     private(set) var meetings: [MeetingManifest] = []
     var meetingSearchQuery = ""
+    private var searchedMeetings: (request: MeetingSearchRequest, ids: Set<MeetingID>)?
     var pendingDeleteMeeting: MeetingManifest?
     private(set) var prompt: MeetingPrompt?
     private(set) var captureState: CaptureStateMachine.State = .idle
@@ -206,6 +222,12 @@ final class AppModel {
     var currentDocument: MeetingDocument? { selectedID.flatMap { documents[$0] } }
     var isRecording: Bool { activeID != nil }
     var recordingMeetingID: MeetingID? { captureState == .finalizing ? nil : activeID }
+    var canToggleRecording: Bool { isRecording ? !changingRecording : canStartRecording }
+    var canToggleRecordingPause: Bool { recordingMeetingID != nil && !changingRecording }
+    var canShowChat: Bool {
+        guard let document = currentDocument else { return false }
+        return !aiBlocked(for: document) && !aiDisabledLocalOnly(for: document)
+    }
     var hasAssemblyAIKey: Bool { settings.hasAssemblyAIKey }
     var nextEvent: CalendarEvent? { calendar.events.first { !$0.isAllDay && $0.startsAt >= Date() } }
     var meetingsFolder: URL { paths?.exportRoot ?? URL(fileURLWithPath: settings.exportFolder, isDirectory: true) }
@@ -247,6 +269,15 @@ final class AppModel {
         case .transcribing: return "Transcribing dictation…"
         case .error(let message): return message
         }
+    }
+
+    var dictationHotkeyWarning: String? {
+        guard settings.dictationHotkeyEnabled else { return nil }
+        return hotkeyError ?? (dictationAccessibility ? nil : "Accessibility permission needed")
+    }
+
+    var dictationReady: Bool {
+        settings.dictationHotkeyEnabled && dictationAccessibility && hotkeyError == nil
     }
 
     func dismissDictationError() {
@@ -475,6 +506,8 @@ final class AppModel {
     private func configureStorage(_ paths: StoragePaths) async {
         guard activeID == nil else { return }
         closeAudioSamples(in: currentDocument)
+        for document in documents.values { cancelEnhancement(in: document) }
+        searchedMeetings = nil
         self.paths = paths
         let store = MeetingStore(paths: paths)
         self.store = store
@@ -541,6 +574,54 @@ final class AppModel {
         }
     }
 
+    func selectRecordingMeeting() {
+        guard let activeID else { return }
+        if !visibleMeetings.contains(where: { $0.meetingID == activeID }) { meetingSearchQuery = "" }
+        selectedID = activeID
+    }
+
+    var meetingSearchRequest: MeetingSearchRequest? {
+        let query = meetingSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return nil }
+        var revisions: [MeetingID: Int] = [:]
+        for meeting in meetings where meeting.endedAt != nil && documents[meeting.meetingID] == nil {
+            revisions[meeting.meetingID] = meeting.revision
+        }
+        return MeetingSearchRequest(query: query, revisions: revisions)
+    }
+
+    var searchingMeetingContent: Bool {
+        guard let request = meetingSearchRequest else { return false }
+        return !request.revisions.isEmpty && searchedMeetings?.request != request
+    }
+
+    var visibleMeetings: [MeetingManifest] {
+        guard let request = meetingSearchRequest else { return meetings }
+        let archivedMatches = searchedMeetings?.request == request ? searchedMeetings?.ids : nil
+        return meetings.filter { meeting in
+            if meeting.title.localizedStandardContains(request.query) { return true }
+            guard let document = documents[meeting.meetingID] else {
+                return archivedMatches?.contains(meeting.meetingID) == true
+            }
+            return document.notes.localizedStandardContains(request.query) || document.paragraphs.contains {
+                $0.speaker.localizedStandardContains(request.query) || $0.text.localizedStandardContains(request.query)
+            }
+        }
+    }
+
+    func searchMeetingContent(_ request: MeetingSearchRequest?) async {
+        guard let request, let store else { return }
+        var matches: Set<MeetingID> = []
+        for meeting in meetings where request.revisions[meeting.meetingID] == meeting.revision {
+            guard !Task.isCancelled else { return }
+            if await store.meetingContentMatches(request.query, in: meeting) {
+                matches.insert(meeting.meetingID)
+            }
+        }
+        guard !Task.isCancelled, self.store === store else { return }
+        searchedMeetings = (request, matches)
+    }
+
     func directory(for manifest: MeetingManifest) -> URL? {
         guard let paths else { return nil }
         let url = paths.meetingDirectory(id: manifest.meetingID, privacyMode: manifest.privacyMode)
@@ -565,6 +646,7 @@ final class AppModel {
             return
         }
         if self.store === store {
+            if let document = documents[id] { cancelEnhancement(in: document) }
             noteWrites.removeValue(forKey: id)?.cancel()
             titleWrites.removeValue(forKey: id)?.cancel()
             documents.removeValue(forKey: id)
@@ -578,6 +660,18 @@ final class AppModel {
 
     func start(privacy: Bool) async {
         await beginRecording(privacy: privacy)
+    }
+
+    func toggleRecording() async {
+        guard canToggleRecording else { return }
+        if isRecording { await stop() }
+        else { await start(privacy: privacyMode) }
+    }
+
+    func toggleRecordingPause() async {
+        guard canToggleRecordingPause else { return }
+        if isPaused { await resumeRecording() }
+        else { await pauseRecording() }
     }
 
     func startRecording(calendarEvent: CalendarEvent) async {
@@ -729,7 +823,8 @@ final class AppModel {
                 if !self.isPaused {
                     self.micLevel = levels.mic
                     self.systemLevel = levels.system
-                    self.recordingElapsedSec = self.elapsedRecordingTime()
+                    let elapsed = self.elapsedRecordingTime().rounded(.down)
+                    if self.recordingElapsedSec != elapsed { self.recordingElapsedSec = elapsed }
                 }
                 do { try await Task.sleep(for: .milliseconds(67)) } catch { return }
             }
@@ -967,6 +1062,8 @@ final class AppModel {
         guard document.titleDraft == nil, manifest.titleSource == .placeholder, !aiBlocked(for: document),
               let dispatcher = try? llm(forPrivacyMode: manifest.privacyMode),
               dispatcher.supportsGeneration else { return }
+        document.suggestingTitle = true
+        defer { document.suggestingTitle = false }
         guard let title = await MeetingTitleGenerator.automaticTitle(for: manifest, turns: document.turns,
             notes: document.notes, dispatcher: dispatcher) else { return }
         do {
@@ -979,7 +1076,7 @@ final class AppModel {
     }
 
     func editNotes(_ notes: String, in document: MeetingDocument) {
-        guard canEditNotes(in: document), document.notes != notes else { return }
+        guard canEditNotes(in: document), !document.enhancing, document.notes != notes else { return }
         document.previousNotesBeforeEnhance = nil
         setNotes(notes, in: document)
         scheduleNoteSave(document, debounced: true)
@@ -1034,6 +1131,7 @@ final class AppModel {
 
     func beginQuitting() {
         isQuitting = true
+        for document in documents.values { cancelEnhancement(in: document) }
         audioPlayer.stop()
     }
 
@@ -1089,6 +1187,26 @@ final class AppModel {
         aiRoute(forPrivacyMode: document.manifest.privacyMode) == .localNotesOnly
     }
 
+    var notesEngineConfigured: Bool {
+        switch settings.notesEngine {
+        case .local:
+            return false
+        case .codex:
+            let path = (settings.codexPath as NSString).expandingTildeInPath
+            if path.isEmpty { return CodexCLIProvider.discoverExecutable() != nil }
+            return FileManager.default.isExecutableFile(atPath: path)
+        case .compatible:
+            let hasEnvironmentKey = ProcessInfo.processInfo.environment["OPENAI_API_KEY"]?.isEmpty == false
+            return (settings.hasOpenAIKey || hasEnvironmentKey)
+                && !settings.compatibleModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && URL(string: settings.compatibleEndpoint)?.scheme?.lowercased() == "https"
+        case .localLLM:
+            guard let endpoint = URL(string: settings.localLLMEndpoint),
+                  (try? LoopbackEndpointValidator.validated(endpoint)) != nil else { return false }
+            return !settings.localLLMModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
+
     func canEnhance(_ document: MeetingDocument) -> Bool {
         canEditNotes(in: document) && !changingRecording && !document.enhancing
             && !aiBlocked(for: document) && !aiDisabledLocalOnly(for: document)
@@ -1104,13 +1222,24 @@ final class AppModel {
         let recordingGeneration = document.recordingGeneration
         let privacyMode = document.manifest.privacyMode
         let localEndpoint = usesLocalLLM(forPrivacyMode: privacyMode) ? settings.localLLMEndpoint : nil
-        document.enhancing = true
-        defer { document.enhancing = false }
-        do {
-            let updated = try await llm(forPrivacyMode: privacyMode).enhanceNotes(
-                rawNotes: original, transcript: document.transcript, title: document.manifest.title,
+        let transcript = document.transcript
+        let title = document.manifest.title
+        let generation = Task {
+            try await llm(forPrivacyMode: privacyMode).enhanceNotes(
+                rawNotes: original, transcript: transcript, title: title,
                 privacyMode: privacyMode
             )
+        }
+        document.enhancementTask = generation
+        let result = await withTaskCancellationHandler {
+            await generation.result
+        } onCancel: {
+            generation.cancel()
+        }
+        document.enhancementTask = nil
+        guard !generation.isCancelled else { return }
+        do {
+            let updated = try result.get()
             guard canEditNotes(in: document), !changingRecording, document.recordingGeneration == recordingGeneration,
                   document.transcriptRevision == transcriptRevision,
                   document.liveTranscriptSequence == liveTranscriptSequence else { return }
@@ -1124,6 +1253,32 @@ final class AppModel {
             catch { self.error = "The notes could not be saved." }
         } catch {
             self.error = aiFailure(error, localEndpoint: localEndpoint)
+        }
+    }
+
+    func cancelEnhancement(in document: MeetingDocument) {
+        document.enhancementTask?.cancel()
+    }
+
+    func copyNotes(in document: MeetingDocument) {
+        guard !document.notes.isEmpty else { return }
+        copyToPasteboard(document.notes, confirmed: \.copiedNotes, in: document)
+    }
+
+    func copyTranscript(in document: MeetingDocument) {
+        guard !document.paragraphs.isEmpty else { return }
+        copyToPasteboard(document.transcriptForClipboard, confirmed: \.copiedTranscript, in: document)
+    }
+
+    private func copyToPasteboard(_ text: String, confirmed: ReferenceWritableKeyPath<MeetingDocument, Bool>,
+                                  in document: MeetingDocument) {
+        guard !document[keyPath: confirmed] else { return }
+        NSPasteboard.general.clearContents()
+        guard NSPasteboard.general.setString(text, forType: .string) else { return }
+        document[keyPath: confirmed] = true
+        Task {
+            try? await Task.sleep(for: .milliseconds(1_500))
+            document[keyPath: confirmed] = false
         }
     }
 
@@ -1197,12 +1352,17 @@ final class AppModel {
             && !deletingMeetingIDs.contains(document.manifest.meetingID)
     }
 
-    func openAudioSamples(in document: MeetingDocument) {
+    func openAudioSamples(in document: MeetingDocument, selection: MeetingAudioSelection? = nil) {
         guard canUseMeetingAudio(in: document),
-              let track = AudioTrack.allCases.first(where: { document.availableAudioTracks.contains($0) }) else { return }
-        audioPlayer.unload()
+              let track = selection?.track ?? AudioTrack.allCases.first(where: { document.availableAudioTracks.contains($0) }),
+              document.availableAudioTracks.contains(track) else { return }
         document.audioSampleDraft = AudioSampleDraft(track: track)
         loadSampleTrack(track, in: document)
+        if let selection, let draft = document.audioSampleDraft, audioPlayer.duration > 0 {
+            draft.startSec = selection.startSec
+            draft.endSec = selection.endSec
+            audioPlayer.seek(to: selection.startSec)
+        }
     }
 
     func closeAudioSamples(in document: MeetingDocument?) {
@@ -1261,6 +1421,7 @@ final class AppModel {
     func reanalyzeSpeakers(for document: MeetingDocument) async {
         guard canReanalyzeSpeakers(for: document) else { return }
         audioPlayer.stop()
+        document.speakerStatusOffersReidentify = false
         document.reanalyzing = true
         defer {
             document.reanalyzing = false
@@ -1531,6 +1692,7 @@ final class AppModel {
                                                durationSec: durationSec)
             let duration = durationSec.formatted(.number.precision(.fractionLength(1)))
             document.speakerStatusMessage = "Saved \(duration) s voice sample for \(profile.displayName)."
+            document.speakerStatusOffersReidentify = true
             do { try await reloadPeople() }
             catch { self.error = "The sample was saved. Listen could not refresh People." }
         } catch {

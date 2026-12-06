@@ -7,6 +7,31 @@ import Testing
 struct MeetingStoreTests {
     private let epoch = Date(timeIntervalSince1970: 1_700_000_000)
 
+    @Test(arguments: [false, true])
+    func searchesSavedNotesAndTranscript(privacyMode: Bool) async throws {
+        let temp = TestPaths()
+        defer { temp.remove() }
+        let paths = try temp.make()
+        let store = MeetingStore(paths: paths)
+        let started = try await store.startMeeting(title: "Weekly sync", captureMode: .offlineRoom,
+                                                   sttEngine: "local", privacyMode: privacyMode)
+        let id = started.meetingID
+        let turn = TranscriptTurn(turnID: "turn-1", startSec: 0, endSec: 2, track: .mic,
+                                  speaker: "Facilitator", speakerSource: .manual, text: "Review the launch plan")
+        try await store.appendTurn(turn, to: id)
+        let completed = try await store.finalizeMeeting(id, notes: "Check the budget")
+        let reopened = MeetingStore(paths: paths)
+        #expect(await reopened.meetingContentMatches("BUDGET", in: completed))
+        #expect(await reopened.meetingContentMatches("facilitator", in: completed))
+        #expect(await reopened.meetingContentMatches("launch plan", in: completed))
+        #expect(await !reopened.meetingContentMatches("weekly sync", in: completed))
+        #expect(await !reopened.meetingContentMatches("budget", in: started))
+
+        let updated = try await store.saveNotes("Confirm the deadline", for: id, privacyMode: privacyMode)
+        #expect(await reopened.meetingContentMatches("deadline", in: updated))
+        #expect(await !reopened.meetingContentMatches("budget", in: updated))
+    }
+
     @Test
     func archiveValidationAcceptsRegularWAVsAndRejectsRedirectedOrEmptyTracks() throws {
         let temp = TestPaths()
