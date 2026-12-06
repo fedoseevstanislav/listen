@@ -282,6 +282,7 @@ struct MeetingStoreTests {
         let directory = paths.meetingDirectory(id: meeting.meetingID, privacyMode: false)
         let persisted = try readManifest(directory)
         #expect(persisted.calendarEventID == "event-1")
+        #expect(persisted.calendarAttendeeNames == ["Participant"])
         #expect(persisted.titleSource == .calendar)
         #expect(persisted.participants == ["Participant"])
     }

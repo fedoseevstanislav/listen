@@ -67,6 +67,7 @@ struct AssemblyAIProviderTests {
         #expect(payload["speaker_labels"] as? Bool == true)
         #expect(payload["language_detection"] as? Bool == true)
         #expect(payload["audio_url"] as? String == "fixture-audio")
+        #expect(payload["keyterms_prompt"] == nil)
         #expect(turns.map(\.speaker) == ["Speaker A", "Speaker B"])
         #expect(turns.map(\.speakerSource) == [.diarizer, .diarizer])
         #expect(turns.map(\.track) == [.system, .system])
@@ -76,9 +77,23 @@ struct AssemblyAIProviderTests {
     }
 
     @Test
+    func testIncludesKeytermsOnlyInTranscriptSubmission() async throws {
+        let mock = MockTransport([upload, completed])
+        let provider = AssemblyAIProvider(apiKey: "fixture-token", transport: mock,
+                                          keytermsPrompt: ["Acme", "АНЕ"])
+        _ = try await provider.transcribe(wavURL: .temporaryDirectory, track: .mic,
+                                         captureMode: .onlineSolo, privacyMode: false)
+        let calls = await mock.calls
+        #expect(calls[0].request.httpBody == nil)
+        let body = try #require(calls[1].request.httpBody)
+        let payload = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        #expect(payload["keyterms_prompt"] as? [String] == ["Acme", "АНЕ"])
+    }
+
+    @Test
     func testPrivacyBlocksBeforeFileReadsAndTransport() async throws {
         let mock = MockTransport([])
-        let provider = AssemblyAIProvider(apiKey: "", transport: mock, pollInterval: .zero)
+        let provider = AssemblyAIProvider(apiKey: "", transport: mock, pollInterval: .zero, keytermsPrompt: ["Acme"])
         await #expect(throws: PrivacyModeBlockedError.self, "Privacy Mode allowed cloud STT") {
             _ = try await provider.transcribe(wavURL: .temporaryDirectory.appendingPathComponent("missing.wav"),
                                               track: .system, captureMode: .offlineRoom, privacyMode: true)

@@ -70,6 +70,7 @@ public struct MeetingManifest: Codable, Sendable {
     public internal(set) var title: String
     public internal(set) var titleSource: MeetingTitleSource?
     public let calendarEventID: String?
+    public let calendarAttendeeNames: [String]?
     public let startedAt: Date
     public internal(set) var endedAt: Date?
     public let privacyMode: Bool
@@ -89,6 +90,7 @@ public struct MeetingManifest: Codable, Sendable {
         self.title = title
         self.titleSource = titleSource
         self.calendarEventID = calendarEventID
+        calendarAttendeeNames = calendarEventID != nil && !participants.isEmpty ? participants : nil
         self.startedAt = startedAt
         endedAt = nil
         self.privacyMode = privacyMode
@@ -106,6 +108,7 @@ public struct MeetingManifest: Codable, Sendable {
         case title
         case titleSource = "title_source"
         case calendarEventID = "calendar_event_id"
+        case calendarAttendeeNames = "calendar_attendee_names"
         case startedAt = "started_at"
         case endedAt = "ended_at"
         case privacyMode = "privacy_mode"
@@ -125,6 +128,7 @@ public struct MeetingManifest: Codable, Sendable {
         try container.encode(title, forKey: .title)
         try container.encodeIfPresent(titleSource, forKey: .titleSource)
         try container.encodeIfPresent(calendarEventID, forKey: .calendarEventID)
+        try container.encodeIfPresent(calendarAttendeeNames, forKey: .calendarAttendeeNames)
         try container.encode(startedAt, forKey: .startedAt)
         try container.encode(endedAt, forKey: .endedAt)
         try container.encode(privacyMode, forKey: .privacyMode)

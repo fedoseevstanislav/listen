@@ -119,11 +119,14 @@ struct SettingsView: View {
                 Section("2. Choose a Shortcut and Behavior") {
                     ShortcutRecorderRow(model: model)
                     Picker("Behavior", selection: $settings.dictationMode) {
-                        ForEach(DictationMode.allCases) { mode in
-                            Text(mode == .toggle ? "Press to Start / Stop" : mode.rawValue).tag(mode)
-                        }
+                        ForEach(DictationMode.allCases) { Text($0.displayName).tag($0) }
                     }
                     .help("Choose whether the shortcut starts and stops dictation or listens while held")
+                    if settings.dictationMode == .smart {
+                        Text("Quick tap toggles hands-free dictation; holding records while held. Press Esc to cancel.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                     if let error = model.hotkeyError {
                         Label(error, systemImage: "exclamationmark.triangle")
                             .foregroundStyle(.orange)
@@ -163,6 +166,10 @@ struct SettingsView: View {
             peopleSettings
                 .tabItem { Label("People", systemImage: "person.wave.2") }
                 .tag(SettingsTab.people)
+
+            DictionarySettings(model: model, draft: draft)
+                .tabItem { Label("Dictionary", systemImage: "book.closed") }
+                .tag(SettingsTab.dictionary)
         }
         .formStyle(.grouped)
         .padding(12)
@@ -675,5 +682,137 @@ private final class ShortcutRecorder: ObservableObject {
         }
         model?.settings.dictationShortcut = shortcut
         stop()
+    }
+}
+
+private struct DictionarySettings: View {
+    let model: AppModel
+    @Bindable var draft: SettingsDraft
+
+    var body: some View {
+        Form {
+            Section("Vocabulary Terms") {
+                Text("Boosts spelling of names and acronyms in transcription and AI notes.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                HStack {
+                    TextField("New term (up to 50 characters)", text: $draft.vocabularyTerm)
+                        .onSubmit(addTerm)
+                    Button("Add", action: addTerm)
+                        .disabled(!canAddTerm)
+                }
+                ForEach(model.dictionary.terms.indices, id: \.self) { index in
+                    let term = model.dictionary.terms[index]
+                    removableRow(term, removalLabel: "Remove term \(term)") {
+                        var updated = model.dictionary
+                        guard updated.terms.indices.contains(index), updated.terms[index] == term else { return }
+                        updated.terms.remove(at: index)
+                        _ = model.saveDictionary(updated)
+                    }
+                }
+            }
+            Section("Text Replacements") {
+                Text("Automatically replaces misheard phrases in transcripts and dictation.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                HStack {
+                    TextField("Spoken", text: $draft.replacementSpoken)
+                    Image(systemName: "arrow.right").foregroundStyle(.secondary).accessibilityHidden(true)
+                    TextField("Written", text: $draft.replacementWritten)
+                        .onSubmit(addReplacement)
+                    Button("Add", action: addReplacement)
+                        .disabled(!canAddReplacement)
+                }
+                ForEach(model.dictionary.replacements) { rule in
+                    removableRow("\(rule.spoken) → \(rule.written)", removalLabel: "Remove replacement for \(rule.spoken)") {
+                        var updated = model.dictionary
+                        updated.replacements.removeAll { $0.id == rule.id }
+                        _ = model.saveDictionary(updated)
+                    }
+                }
+            }
+            Section("Chat Recipes") {
+                HStack {
+                    TextField("/shortcut", text: $draft.recipeSlash)
+                    TextField("Title", text: $draft.recipeTitle)
+                }
+                HStack {
+                    TextField("Prompt", text: $draft.recipePrompt, axis: .vertical)
+                        .lineLimit(1...3)
+                    Button("Add Recipe", action: addRecipe)
+                        .disabled(newRecipe == nil)
+                }
+                ForEach(model.chatRecipes.filter { !$0.isBuiltIn }) { recipe in
+                    removableRow("\(recipe.slash) · \(recipe.title)", removalLabel: "Remove recipe \(recipe.slash)") {
+                        _ = model.saveChatRecipes(model.chatRecipes.filter { $0.id != recipe.id })
+                    }
+                }
+            }
+            if let message = draft.languageSettingsMessage {
+                Text(message).foregroundStyle(.secondary)
+            }
+        }
+        .disabled(!model.storageReady)
+    }
+
+    private func removableRow(_ title: String, removalLabel: String, remove: @escaping () -> Void) -> some View {
+        HStack {
+            Text(title)
+            Spacer()
+            Button(action: remove) {
+                Label(removalLabel, systemImage: "minus.circle").labelStyle(.iconOnly)
+            }
+            .buttonStyle(.borderless)
+            .help(removalLabel)
+        }
+    }
+
+    private var canAddTerm: Bool {
+        let term = draft.vocabularyTerm.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !term.isEmpty && term.count <= 50 && !model.dictionary.terms.contains {
+            $0.caseInsensitiveCompare(term) == .orderedSame
+        }
+    }
+
+    private func addTerm() {
+        guard canAddTerm else { return }
+        var updated = model.dictionary
+        updated.terms.append(draft.vocabularyTerm.trimmingCharacters(in: .whitespacesAndNewlines))
+        if model.saveDictionary(updated) { draft.vocabularyTerm = "" }
+    }
+
+    private var canAddReplacement: Bool {
+        let spoken = draft.replacementSpoken.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !spoken.isEmpty && !draft.replacementWritten.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !model.dictionary.replacements.contains { $0.spoken.caseInsensitiveCompare(spoken) == .orderedSame }
+    }
+
+    private func addReplacement() {
+        guard canAddReplacement else { return }
+        var updated = model.dictionary
+        updated.replacements.append(ReplacementRule(
+            spoken: draft.replacementSpoken.trimmingCharacters(in: .whitespacesAndNewlines),
+            written: draft.replacementWritten.trimmingCharacters(in: .whitespacesAndNewlines)))
+        if model.saveDictionary(updated) {
+            draft.replacementSpoken = ""
+            draft.replacementWritten = ""
+        }
+    }
+
+    private var newRecipe: ChatRecipe? {
+        let slug = draft.recipeSlash.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let slash = slug.hasPrefix("/") ? slug : "/" + slug
+        let title = draft.recipeTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prompt = draft.recipePrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard slash.range(of: #"^/[a-z0-9]+(?:-[a-z0-9]+)*$"#, options: .regularExpression) != nil,
+              !title.isEmpty, !prompt.isEmpty, !model.chatRecipes.contains(where: { $0.slash == slash }) else { return nil }
+        return ChatRecipe(id: slash, slash: slash, title: title, prompt: prompt)
+    }
+
+    private func addRecipe() {
+        guard let recipe = newRecipe, model.saveChatRecipes(model.chatRecipes + [recipe]) else { return }
+        draft.recipeSlash = ""
+        draft.recipeTitle = ""
+        draft.recipePrompt = ""
     }
 }

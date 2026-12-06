@@ -196,8 +196,14 @@ public struct CodexCLIProvider: LLMProvider {
     private let reasoningEffort: String?
     private let runner: any ProcessRunner
 
+    private let enhanceTemplate: EnhanceTemplate
+    private let vocabularyTerms: [String]
+
     public init(executable: URL? = nil, timeout: TimeInterval = 120, model: String? = nil,
-                reasoningEffort: String? = nil, runner: (any ProcessRunner)? = nil) {
+                reasoningEffort: String? = nil, runner: (any ProcessRunner)? = nil,
+                enhanceTemplate: EnhanceTemplate = .auto, vocabularyTerms: [String] = []) {
+        self.enhanceTemplate = enhanceTemplate
+        self.vocabularyTerms = vocabularyTerms
         self.executable = executable
         self.model = model?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let effort = reasoningEffort?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -226,14 +232,15 @@ public struct CodexCLIProvider: LLMProvider {
 
     public func enhanceNotes(rawNotes: String, transcript: String, title: String,
                              privacyMode: Bool) async throws -> String {
-        try await complete(MeetingPromptText.enhance(notes: rawNotes, transcript: transcript, title: title),
+        try await complete(MeetingPromptText.enhance(notes: rawNotes, transcript: transcript, title: title,
+                                                     template: enhanceTemplate, vocabulary: vocabularyTerms),
                            privacyMode: privacyMode)
     }
 
     public func chat(question: String, history: [ChatMessage], transcript: String, notes: String,
                      privacyMode: Bool) async throws -> String {
         try await complete(MeetingPromptText.chat(question: question, history: history,
-                                                  transcript: transcript, notes: notes),
+                                                  transcript: transcript, notes: notes, vocabulary: vocabularyTerms),
                            privacyMode: privacyMode)
     }
 

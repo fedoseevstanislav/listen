@@ -35,15 +35,17 @@ public struct AssemblyAIProvider: STTProvider {
     private let pollInterval: Duration
     private let maxPollAttempts: Int
     private let voiceprints: (any SpeakerVoiceprintMatching)?
+    private let keytermsPrompt: [String]
 
     public init(apiKey: String, transport: any HTTPTransport = URLSessionHTTPTransport(),
                 pollInterval: Duration = .seconds(1), maxPollAttempts: Int = 900,
-                voiceprints: (any SpeakerVoiceprintMatching)? = nil) {
+                voiceprints: (any SpeakerVoiceprintMatching)? = nil, keytermsPrompt: [String] = []) {
         self.apiKey = apiKey
         self.transport = transport
         self.pollInterval = pollInterval
         self.maxPollAttempts = max(1, maxPollAttempts)
         self.voiceprints = voiceprints
+        self.keytermsPrompt = keytermsPrompt
     }
 
     public func transcribe(wavURL: URL, track: AudioTrack, captureMode: CaptureMode,
@@ -64,7 +66,8 @@ public struct AssemblyAIProvider: STTProvider {
 
         var submit = request("transcript", method: "POST")
         submit.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        submit.httpBody = try JSONEncoder().encode(Submission(audio_url: uploaded.upload_url, speech_models: [id]))
+        submit.httpBody = try JSONEncoder().encode(Submission(audio_url: uploaded.upload_url, speech_models: [id],
+            keyterms_prompt: keytermsPrompt.isEmpty ? nil : keytermsPrompt))
         var result: Transcript = try await send(submit)
         guard !result.id.isEmpty,
               result.id.utf8.allSatisfy({ $0 == 45 || (48...57).contains($0)
@@ -114,6 +117,7 @@ public struct AssemblyAIProvider: STTProvider {
     private struct Submission: Encodable {
         let audio_url: String
         let speech_models: [String]
+        let keyterms_prompt: [String]?
         let speaker_labels = true
         let language_detection = true
     }

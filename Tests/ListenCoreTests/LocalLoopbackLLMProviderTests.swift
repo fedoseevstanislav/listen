@@ -141,7 +141,8 @@ struct LocalLoopbackLLMProviderTests {
             Reply(#"{"error":"This model does not support THINK"}"#, status: 400),
             Reply(#"{"message":{"content":" <ThInK>one\nline</tHink><think>two</think>\n- Decision recorded. "}}"#),
         ])
-        let provider = LocalLoopbackLLMProvider(model: " qwen3.5:9b \n", transport: transport)
+        let provider = LocalLoopbackLLMProvider(model: " qwen3.5:9b \n", transport: transport,
+                                               enhanceTemplate: .standup, vocabularyTerms: ["Acme"])
 
         #expect(try await provider.enhanceNotes(rawNotes: "- Draft", transcript: "Decision", title: "Planning",
                                                 privacyMode: false) == "- Decision recorded.")
@@ -164,7 +165,7 @@ struct LocalLoopbackLLMProviderTests {
             try #require(messages.count == 1)
             #expect(messages[0]["role"] == "user")
             #expect(messages[0]["content"] == MeetingPromptText.enhance(
-                notes: "- Draft", transcript: "Decision", title: "Planning"
+                notes: "- Draft", transcript: "Decision", title: "Planning", template: .standup, vocabulary: ["Acme"]
             ))
         }
         #expect(try payload(requests[0])["think"] as? Bool == false)
@@ -224,7 +225,7 @@ struct LocalLoopbackLLMProviderTests {
             Reply(#"{"choices":[{"message":{"content":"<THINK>first\nsecond</THINK> Answer."}}]}"#),
         ])
         let provider = LocalLoopbackLLMProvider(model: " fixture ", endpoint: endpoint, temperature: 0.25,
-                                               transport: transport)
+                                               transport: transport, vocabularyTerms: ["Acme"])
         let history = [ChatMessage(role: .assistant, content: "Previous answer.")]
 
         #expect(try await provider.chat(question: "What changed?", history: history, transcript: "Decision",
@@ -241,7 +242,7 @@ struct LocalLoopbackLLMProviderTests {
         #expect(body["messages"] as? [[String: String]] == [[
             "role": "user",
             "content": MeetingPromptText.chat(question: "What changed?", history: history, transcript: "Decision",
-                                              notes: "Draft"),
+                                              notes: "Draft", vocabulary: ["Acme"]),
         ]])
     }
 

@@ -1,5 +1,6 @@
 import AppKit
 import Carbon.HIToolbox
+import CoreGraphics
 import Foundation
 import IOKit.hidsystem
 
@@ -107,9 +108,15 @@ public final class GlobalHotkeyManager {
     private var registrationID: UInt32 = 0
     private var hotkey: EventHotKeyRef?
     private var handler: EventHandlerRef?
-    private var globalModifierMonitor: Any?
-    private var localModifierMonitor: Any?
+    private var eventTap: CFMachPort?
+    private var eventSource: CFRunLoopSource?
+    private var localKeyboardMonitor: Any?
+    private var modifierShortcut: DictationShortcut?
     private var pressed = false
+    private var cancelledModifier = false
+    private var swallowingEscape = false
+    private var onEscape: (@MainActor () -> Bool)?
+    private var onChordCancel: (@MainActor () -> Void)?
     private var onEdge: (@MainActor (Bool) -> Void)?
 
     public init() {}
@@ -117,7 +124,9 @@ public final class GlobalHotkeyManager {
     isolated deinit {
         if let hotkey { UnregisterEventHotKey(hotkey) }
         if let handler { RemoveEventHandler(handler) }
-        removeModifierMonitors()
+        if let eventSource { CFRunLoopRemoveSource(CFRunLoopGetMain(), eventSource, .commonModes) }
+        if let eventTap { CFMachPortInvalidate(eventTap) }
+        if let localKeyboardMonitor { NSEvent.removeMonitor(localKeyboardMonitor) }
     }
 
     public nonisolated static func modifierOnlyEventEdge(
@@ -140,8 +149,9 @@ public final class GlobalHotkeyManager {
         guard shortcut.isValid else { throw RegistrationError(status: OSStatus(paramErr)) }
         unregister()
         if shortcut.isModifierOnly {
-            try registerModifierMonitors(for: shortcut)
+            modifierShortcut = shortcut
             self.onEdge = onEdge
+            retryKeyboardTap()
             return
         }
 
@@ -184,46 +194,105 @@ public final class GlobalHotkeyManager {
         if let handler { RemoveEventHandler(handler) }
         hotkey = nil
         handler = nil
-        removeModifierMonitors()
-        if pressed { onEdge?(false) }
+        if pressed {
+            if onChordCancel != nil {
+                if !cancelledModifier { onChordCancel?() }
+            } else {
+                onEdge?(false)
+            }
+        }
         pressed = false
+        cancelledModifier = false
+        modifierShortcut = nil
         onEdge = nil
     }
 
-    private func registerModifierMonitors(for shortcut: DictationShortcut) throws {
-        // AppKit delivers both event monitor callbacks on the main thread.
-        let receive: @Sendable (NSEvent) -> Void = { [weak self] event in
+    public func monitorKeyboard(onEscape: @escaping @MainActor () -> Bool,
+                                onChordCancel: @escaping @MainActor () -> Void) {
+        self.onEscape = onEscape
+        self.onChordCancel = onChordCancel
+        retryKeyboardTap()
+    }
+
+    public func retryKeyboardTap() {
+        guard eventTap == nil, onEscape != nil || modifierShortcut != nil else { return }
+        let mask = [CGEventType.flagsChanged, .keyDown, .keyUp].reduce(CGEventMask(0)) {
+            $0 | (CGEventMask(1) << $1.rawValue)
+        }
+        // Observe modifier edges and chord keys in the same event stream before AppKit dispatch.
+        let callback: CGEventTapCallBack = { _, type, event, context in
+            guard let context else { return Unmanaged.passUnretained(event) }
+            let manager = Unmanaged<GlobalHotkeyManager>.fromOpaque(context).takeUnretainedValue()
+            let keyCode = UInt16(truncatingIfNeeded: event.getIntegerValueField(.keyboardEventKeycode))
+            let rawFlags = UInt(truncatingIfNeeded: event.flags.rawValue)
+            let swallow = MainActor.assumeIsolated {
+                if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                    if manager.pressed { manager.onChordCancel?() }
+                    manager.pressed = false
+                    manager.cancelledModifier = false
+                    manager.swallowingEscape = false
+                    if let tap = manager.eventTap { CGEvent.tapEnable(tap: tap, enable: true) }
+                    return false
+                }
+                return manager.receiveKeyboardEvent(type, keyCode: keyCode, rawFlags: rawFlags)
+            }
+            return swallow ? nil : Unmanaged.passUnretained(event)
+        }
+        if let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
+                                      eventsOfInterest: mask, callback: callback,
+                                      userInfo: Unmanaged.passUnretained(self).toOpaque()),
+           let source = CFMachPortCreateRunLoopSource(nil, tap, 0) {
+            if let localKeyboardMonitor { NSEvent.removeMonitor(localKeyboardMonitor) }
+            localKeyboardMonitor = nil
+            eventTap = tap
+            eventSource = source
+            CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+            return
+        }
+
+        guard localKeyboardMonitor == nil else { return }
+        localKeyboardMonitor = NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged, .keyDown, .keyUp]) { [weak self] event in
+            let type: CGEventType = switch event.type {
+            case .flagsChanged: .flagsChanged
+            case .keyUp: .keyUp
+            default: .keyDown
+            }
             let keyCode = event.keyCode
             let rawFlags = event.modifierFlags.rawValue
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                self.receiveModifierEvent(for: shortcut, keyCode: keyCode, rawFlags: rawFlags)
+            let swallow = MainActor.assumeIsolated {
+                self?.receiveKeyboardEvent(type, keyCode: keyCode, rawFlags: rawFlags) ?? false
+            }
+            return swallow ? nil : event
+        }
+    }
+
+    nonisolated static func isChordKey(_ keyCode: UInt16) -> Bool {
+        UInt32(keyCode) != UInt32(kVK_CapsLock) && DictationShortcut.modifierOnlySpec(for: UInt32(keyCode)) == nil
+    }
+
+    private func receiveKeyboardEvent(_ type: CGEventType, keyCode: UInt16, rawFlags: UInt) -> Bool {
+        if type == .flagsChanged, let shortcut = modifierShortcut,
+           let down = Self.modifierOnlyEventEdge(shortcut: shortcut, eventKeyCode: keyCode,
+                                                rawFlags: rawFlags, currentlyPressed: pressed) {
+            pressed = down
+            if !cancelledModifier { onEdge?(down) }
+            if !down { cancelledModifier = false }
+        }
+        if type == .keyDown {
+            if modifierShortcut != nil, pressed, !cancelledModifier, Self.isChordKey(keyCode), let onChordCancel {
+                cancelledModifier = true
+                onChordCancel()
+            }
+            if keyCode == UInt16(kVK_Escape) {
+                if !swallowingEscape { swallowingEscape = onEscape?() ?? false }
+                return swallowingEscape
             }
         }
-        globalModifierMonitor = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged, handler: receive)
-        localModifierMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { event in
-            receive(event)
-            return event
+        if type == .keyUp, keyCode == UInt16(kVK_Escape), swallowingEscape {
+            swallowingEscape = false
+            return true
         }
-        guard globalModifierMonitor != nil, localModifierMonitor != nil else {
-            removeModifierMonitors()
-            throw RegistrationError(status: OSStatus(eventInternalErr))
-        }
-    }
-
-    private func removeModifierMonitors() {
-        if let globalModifierMonitor { NSEvent.removeMonitor(globalModifierMonitor) }
-        if let localModifierMonitor { NSEvent.removeMonitor(localModifierMonitor) }
-        globalModifierMonitor = nil
-        localModifierMonitor = nil
-    }
-
-    private func receiveModifierEvent(for shortcut: DictationShortcut, keyCode: UInt16, rawFlags: UInt) {
-        guard let onEdge, let down = Self.modifierOnlyEventEdge(
-            shortcut: shortcut, eventKeyCode: keyCode, rawFlags: rawFlags, currentlyPressed: pressed
-        ) else { return }
-        pressed = down
-        onEdge(down)
+        return false
     }
 
     private func receive(signature: OSType, id: UInt32, kind: UInt32) -> OSStatus {

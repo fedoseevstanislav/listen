@@ -6,6 +6,7 @@ public actor ArchiveTranscriber {
     private let meeting: MeetingManifest
     private let dispatcher: STTDispatcher
     private let store: MeetingStore
+    private let dictionary: PersonalDictionary
     private var offsets: [AudioTrack: Int] = [:]
     private var tailAnchors: [AudioTrack: Int] = [:]
     private var pendingCloud: [AudioTrack: (end: Int, result: STTResult)] = [:]
@@ -15,11 +16,12 @@ public actor ArchiveTranscriber {
     private static let localWindowBytes = tailBytes + 8 * bytesPerSecond
 
     public init(paths: StoragePaths, meeting: MeetingManifest, dispatcher: STTDispatcher, store: MeetingStore,
-                initialOffsets: [AudioTrack: Int] = [:]) {
+                initialOffsets: [AudioTrack: Int] = [:], dictionary: PersonalDictionary = PersonalDictionary()) {
         self.paths = paths
         self.meeting = meeting
         self.dispatcher = dispatcher
         self.store = store
+        self.dictionary = dictionary
         offsets = initialOffsets
         tailAnchors = initialOffsets
     }
@@ -156,7 +158,7 @@ public actor ArchiveTranscriber {
     private func save(_ result: STTResult, track: AudioTrack, end: Int, anchor: Int? = nil) async throws
         -> [TranscriptTurn] {
         try await store.recordSpeechModel(result.speechModelUsed, for: meeting.meetingID)
-        let saved = try await store.replaceLiveTurns(result.turns, on: track, in: meeting.meetingID)
+        let saved = try await store.replaceLiveTurns(result.turns, on: track, in: meeting.meetingID, dictionary: dictionary)
         // The journal is durable now. Advance even if publishing the derived manifest failed.
         offsets[track] = end
         tailAnchors[track] = anchor

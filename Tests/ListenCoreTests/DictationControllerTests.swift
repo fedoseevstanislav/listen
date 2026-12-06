@@ -1,5 +1,7 @@
 import AppKit
+import Carbon.HIToolbox
 import Foundation
+import Synchronization
 import Testing
 @testable import ListenCore
 
@@ -33,8 +35,89 @@ struct DictationControllerTests {
 
         func stop() -> DictationRecording {
             stops += 1
+            #expect(FileManager.default.fileExists(atPath: url.path))
             return DictationRecording(wavURL: url, hasSpeech: speech)
         }
+    }
+
+    @Test(arguments: [0.349, 0.350, 0.400])
+    func smartDictationUsesTapToLatchAndHoldToTranscribe(duration: TimeInterval) async throws {
+        let fixture = TestPaths()
+        defer { fixture.remove() }
+        let audio = Audio(paths: try fixture.make())
+        let provider = Provider(text: "Ask Acme Labs.")
+        let inserter = Inserter(wavURL: audio.url)
+        let clock = Mutex<TimeInterval>(10)
+        let dictionary = PersonalDictionary(replacements: [
+            ReplacementRule(spoken: "Acme Labs", written: "AcmeLabs"),
+        ])
+        let controller = DictationController(audio: audio, textInserter: inserter,
+            monotonicClock: { clock.withLock { $0 } }, dictionary: { dictionary }) { _ in
+            STTDispatcher(provider: provider)
+        }
+        #expect(DictationMode(rawValue: "Hold to Dictate") == .pushToTalk)
+        #expect(DictationMode(rawValue: "Press to Toggle") == .toggle)
+        #expect(DictationMode.smart.rawValue == "smart")
+
+        await controller.handle(.hotkeyPressed, mode: .smart, privacyMode: false)
+        #expect(await controller.state == .listening)
+        clock.withLock { $0 += duration }
+        await controller.handle(.hotkeyReleased, mode: .smart, privacyMode: false)
+        if duration < 0.35 {
+            #expect(await controller.state == .listening)
+            #expect(await audio.stops == 0)
+            await controller.handle(.hotkeyPressed, mode: .smart, privacyMode: false)
+        }
+        await controller.waitForCompletion()
+        await controller.handle(.hotkeyReleased, mode: .smart, privacyMode: false)
+        #expect(await controller.state == .idle)
+        #expect(await audio.stops == 1)
+        #expect(await inserter.texts == ["Ask AcmeLabs."])
+        #expect(!FileManager.default.fileExists(atPath: audio.url.path))
+    }
+
+    @Test(arguments: [true, false])
+    func escapeCancelsHotkeyAndMenuRecording(fromHotkey: Bool) async throws {
+        let fixture = TestPaths()
+        defer { fixture.remove() }
+        let audio = Audio(paths: try fixture.make())
+        let provider = Provider()
+        let inserter = Inserter(wavURL: audio.url)
+        let controller = DictationController(audio: audio, textInserter: inserter) { _ in
+            STTDispatcher(provider: provider)
+        }
+        await controller.handle(.escapeCancel, privacyMode: false)
+        #expect(await audio.stops == 0)
+        await controller.handle(fromHotkey ? .hotkeyPressed : .menuToggle, mode: .smart, privacyMode: false)
+        await controller.handle(.escapeCancel, privacyMode: false)
+        await controller.handle(.hotkeyReleased, mode: .smart, privacyMode: false)
+        #expect(await controller.state == .idle)
+        #expect(await audio.stops == 1)
+        #expect(await provider.reads == 0)
+        #expect(await inserter.texts.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: audio.url.path))
+    }
+
+    @Test(arguments: DictationMode.allCases)
+    func modifierChordCancelsTheRecordingBeforeRelease(mode: DictationMode) async throws {
+        #expect(GlobalHotkeyManager.isChordKey(UInt16(kVK_ANSI_C)))
+        #expect(!GlobalHotkeyManager.isChordKey(UInt16(kVK_RightOption)))
+        let fixture = TestPaths()
+        defer { fixture.remove() }
+        let audio = Audio(paths: try fixture.make())
+        let provider = Provider()
+        let inserter = Inserter(wavURL: audio.url)
+        let controller = DictationController(audio: audio, textInserter: inserter) { _ in
+            STTDispatcher(provider: provider)
+        }
+        await controller.handle(.hotkeyPressed, mode: mode, privacyMode: false)
+        await controller.handle(.chordCancel, mode: mode, privacyMode: false)
+        await controller.handle(.hotkeyReleased, mode: mode, privacyMode: false)
+        #expect(await controller.state == .idle)
+        #expect(await audio.stops == 1)
+        #expect(await provider.reads == 0)
+        #expect(await inserter.texts.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: audio.url.path))
     }
 
     private actor Provider: STTProvider {

@@ -534,6 +534,9 @@ struct WorkspaceView: View {
                 .padding(8)
                 .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 6))
             }
+            if let brief = document.previousBrief {
+                previousMeetingBrief(brief, document: document)
+            }
             ZStack(alignment: .topLeading) {
                 if document.notes.isEmpty {
                     Text("Write a note…")
@@ -561,6 +564,43 @@ struct WorkspaceView: View {
                 AudioSamplesSheet(model: model, document: document, draft: draft)
             }
         }
+    }
+
+    private func previousMeetingBrief(_ brief: PreviousMeetingBrief, document: MeetingDocument) -> some View {
+        @Bindable var document = document
+        let date = brief.startedAt.formatted(date: .abbreviated, time: .omitted)
+        return DisclosureGroup("Last Time We Met · \(date)", isExpanded: $document.showPreviousBrief) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(Array(brief.openActionItems.enumerated()), id: \.offset) { _, item in
+                        HStack(alignment: .firstTextBaseline, spacing: 6) {
+                            Image(systemName: "square").accessibilityHidden(true)
+                            Text(item)
+                            Spacer(minLength: 4)
+                            Button {
+                                model.carryForward(item, in: document)
+                            } label: {
+                                Label("Add this action item to today's notes", systemImage: "plus.circle")
+                                    .labelStyle(.iconOnly)
+                            }
+                            .buttonStyle(.borderless)
+                            .help("Add this action item to today's notes")
+                            .disabled(!model.canEditNotes(in: document) || document.enhancing)
+                        }
+                    }
+                    ForEach(Array(brief.summaryBullets.enumerated()), id: \.offset) { _, bullet in
+                        Text("• \(bullet)").foregroundStyle(.secondary)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(idealHeight: 100, maxHeight: 128)
+            Button("Open Previous") { Task { await model.openPreviousMeeting(brief.meetingID) } }
+                .buttonStyle(.borderless)
+                .help("Open \(brief.title)")
+        }
+        .font(.callout)
+        .controlSize(.small)
     }
 
     private func editorActions(_ document: MeetingDocument) -> some View {
@@ -603,6 +643,7 @@ struct WorkspaceView: View {
         .disabled(!model.canEnhance(document))
         .keyboardShortcut("e")
         .help(enhanceHelp(for: document))
+        enhanceTemplateMenu
         if document.previousNotesBeforeEnhance != nil {
             Button("Restore Original", systemImage: "arrow.uturn.backward") {
                 model.restoreOriginalNotes(in: document)
@@ -621,6 +662,29 @@ struct WorkspaceView: View {
                 .foregroundStyle(.secondary)
                 .help(NotesEngine.local.displayName)
         }
+    }
+
+    private var enhanceTemplateMenu: some View {
+        @Bindable var settings = model.settings
+        return Menu {
+            Picker("Enhance Template", selection: $settings.defaultEnhanceTemplate) {
+                ForEach(EnhanceTemplate.allCases) { Text($0.displayName).tag($0) }
+            }
+        } label: {
+            HStack(spacing: 4) {
+                if settings.defaultEnhanceTemplate != .auto {
+                    Text(settings.defaultEnhanceTemplate.displayName)
+                        .lineLimit(1)
+                }
+                Image(systemName: "chevron.down")
+            }
+        }
+        .fixedSize()
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .accessibilityLabel("Enhance template")
+        .accessibilityValue(settings.defaultEnhanceTemplate.displayName)
+        .help("Choose a template for enhancing notes")
     }
 
     private var transcriptionIncompleteBadge: some View {
@@ -1121,8 +1185,28 @@ private struct TranscriptChat: View {
                     }
                     .frame(maxHeight: 150)
                 }
+                if !matchingRecipes.isEmpty && !document.asking {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ForEach(matchingRecipes) { recipe in
+                                Button { send(recipe.prompt) } label: {
+                                    HStack(spacing: 8) {
+                                        Text(recipe.slash).font(.caption.monospaced())
+                                        Text(recipe.title).foregroundStyle(.secondary)
+                                        Spacer()
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                                .help(recipe.prompt)
+                            }
+                        }
+                    }
+                    .frame(height: CGFloat(min(matchingRecipes.count, 5) * 22))
+                }
                 HStack {
-                    TextField("Ask about this meeting", text: $document.chatQuestion).onSubmit(send)
+                    TextField("Ask about this meeting", text: $document.chatQuestion,
+                              prompt: Text("Ask about this meeting · Type / for recipes"))
+                        .onSubmit(send)
                         .help("Enter a question about this meeting")
                     if document.asking { ProgressView().controlSize(.small) }
                     Button("Send", action: send)
@@ -1134,6 +1218,10 @@ private struct TranscriptChat: View {
         .padding(16)
     }
 
+    private var matchingRecipes: [ChatRecipe] {
+        ChatRecipeStore.matching(query: document.chatQuestion, among: model.chatRecipes)
+    }
+
     private func messageText(_ content: String) -> Text {
         let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
         if let markdown = try? AttributedString(markdown: content, options: options) {
@@ -1143,9 +1231,13 @@ private struct TranscriptChat: View {
     }
 
     private func send() {
-        guard !document.chatQuestion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !document.asking else { return }
-        let message = document.chatQuestion
+        send(matchingRecipes.first?.prompt ?? document.chatQuestion)
+    }
+
+    private func send(_ message: String) {
+        guard !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !document.asking,
+              !model.aiBlocked(for: document), !model.aiDisabledLocalOnly(for: document) else { return }
         document.chatQuestion = ""
-        Task { await model.ask(message, in: document) }
+        Task { await model.askChat(message, in: document) }
     }
 }
