@@ -25,6 +25,7 @@ struct ListenApp: App {
         } label: {
             Image(systemName: menuIcon)
                 .accessibilityLabel(model.dictationStatus ?? (model.isPaused ? "Listen recording paused" : model.isRecording ? "Listen is recording" : "Listen"))
+                .help("Open Listen recording and dictation controls")
         }
 
         Settings {
@@ -55,8 +56,8 @@ private struct ListenMenu: View {
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        if let prompt = model.prompt {
-            Text(prompt.title)
+        if let title = model.promptTitle {
+            Text(title)
         } else if let event = model.nextEvent {
             Text("\(event.title) · \(event.startsAt.formatted(date: .omitted, time: .shortened))")
         }
@@ -69,6 +70,11 @@ private struct ListenMenu: View {
                 Text(title).foregroundStyle(.secondary)
             }
         }
+        Button(model.dictationState == .listening ? "Stop Dictation" : "Start Dictation") {
+            model.toggleDictationFromMenu()
+        }
+        .disabled(!model.canToggleDictationFromMenu)
+        .help(dictationHelp)
         if model.isRecording {
             if model.recordingMeetingID != nil {
                 Button(model.isPaused ? "Resume Recording" : "Pause Recording") {
@@ -78,6 +84,8 @@ private struct ListenMenu: View {
                     }
                 }
                 .disabled(model.changingRecording)
+                .help(model.changingRecording ? "Wait for the recording change to finish"
+                      : model.isPaused ? "Resume recording in this meeting" : "Pause capture without ending the meeting")
             }
             Button("Stop Recording") {
                 Task {
@@ -86,6 +94,7 @@ private struct ListenMenu: View {
                 }
             }
             .disabled(model.changingRecording)
+            .help(model.stopRecordingHelp)
         } else {
             Button("Start Recording") {
                 Task {
@@ -94,13 +103,24 @@ private struct ListenMenu: View {
                 }
             }
             .disabled(model.changingRecording)
+            .help(model.startRecordingHelp)
         }
         Toggle("Privacy Mode", isOn: $model.privacyMode)
             .disabled(model.isRecording || model.changingRecording)
+            .help(model.privacyModeHelp)
         Divider()
         Button("Open Listen", action: openWorkspace)
+            .help("Open the Listen workspace")
         SettingsLink()
+            .help("Open Listen Settings")
         Button("Quit") { NSApp.terminate(nil) }
+            .help("Quit Listen")
+    }
+
+    private var dictationHelp: String {
+        if model.dictationState == .transcribing { return "Wait for Listen to finish transcribing" }
+        if !model.canToggleDictationFromMenu { return "Dictation is unavailable right now" }
+        return model.dictationState == .listening ? "Stop listening and transcribe your dictation" : "Start listening for dictation"
     }
 
     private func openWorkspace() {

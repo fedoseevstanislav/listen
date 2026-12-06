@@ -11,47 +11,53 @@ struct SettingsView: View {
     var body: some View {
         @Bindable var settings = model.settings
         @Bindable var draft = model.settingsDraft
-        TabView {
+        TabView(selection: $draft.selectedTab) {
             Form {
                 Toggle("Default to Privacy Mode", isOn: $settings.defaultPrivacy)
                     .onChange(of: settings.defaultPrivacy) { _, value in
                         if !model.isRecording { model.privacyMode = value }
                     }
-                Section("Export Folder") {
-                    TextField("Export Folder", text: $draft.exportDraft)
-                        .labelsHidden()
-                        .textFieldStyle(.roundedBorder)
-                        .onChange(of: draft.exportDraft) { _, value in model.validateExport(value) }
-                        .onSubmit(applyExport)
+                    .help("Start Listen with Privacy Mode enabled for the next recording")
+                Section("Meetings Folder") {
+                    Text(model.meetingsFolder.path)
+                        .font(.callout.monospaced())
+                        .textSelection(.enabled)
                     HStack {
                         Button("Choose Folder…", action: chooseExport)
                             .disabled(model.isRecording || model.changingRecording)
-                        if draft.exportDraft != settings.exportFolder {
-                            Button("Apply", action: applyExport)
-                                .disabled(!canApplyExport)
+                            .help(model.isRecording || model.changingRecording
+                                  ? "Finish the current recording to change the Meetings Folder"
+                                  : "Choose where Listen saves standard meetings")
+                        Button("Reveal in Finder") {
+                            NSWorkspace.shared.activateFileViewerSelecting([model.meetingsFolder])
                         }
+                        .help("Show the Meetings Folder in Finder")
                     }
                     if let error = model.exportError {
                         Label(error, systemImage: "exclamationmark.circle.fill").foregroundStyle(.red)
                     }
-                    Text("Private meetings and raw audio stay in Listen’s local storage.")
-                        .foregroundStyle(.secondary)
+                    Text("Standard meetings save here; private meetings and meeting audio stay in Listen's internal storage.")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
                 Section("Audio Retention") {
-                    Picker("Keep Raw Audio", selection: $settings.retention) {
+                    Picker("Keep Meeting Audio", selection: $settings.retention) {
                         ForEach(AudioTTL.allCases) { Text($0.rawValue).tag($0) }
                     }
                     .onChange(of: settings.retention) { Task { await model.applyRetention() } }
-                    Text("Notes and transcripts are kept when audio expires.").foregroundStyle(.secondary)
+                    .help("Choose how long to keep the microphone and system audio from meetings")
+                    Text("Notes and transcripts stay saved when audio expires. Playback and speaker re-identification require saved audio.")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
             }
             .tabItem { Label("General", systemImage: "gearshape") }
+            .tag(SettingsTab.general)
 
             Form {
                 Section("Speech Engine") {
                     Picker("Speech to Text", selection: $settings.speechEngine) {
-                        ForEach(SpeechEngine.allCases) { Text($0.rawValue).tag($0) }
+                        ForEach(SpeechEngine.allCases) { Text($0.displayName).tag($0) }
                     }
+                    .help("Choose the transcription engine for standard meetings and dictation")
                     if settings.speechEngine == .assemblyAI {
                         credentialField("AssemblyAI API Key", saveTitle: "Save AssemblyAI Key",
                                         value: $draft.assemblyKey, account: "assemblyai",
@@ -60,32 +66,39 @@ struct SettingsView: View {
                 }
                 Section("Notes & Chat") {
                     Picker("Engine", selection: $settings.notesEngine) {
-                        ForEach(NotesEngine.allCases) { Text($0.rawValue).tag($0) }
+                        ForEach(NotesEngine.allCases) { Text($0.displayName).tag($0) }
                     }
+                    .help("Choose the AI engine for notes and transcript chat")
+                    Toggle("Auto-enhance notes when recording stops", isOn: $settings.autoEnhanceNotes)
+                        .help("Automatically enhance notes after stopping a recording when an AI engine is available")
                     if settings.notesEngine == .compatible {
-                        TextField("Chat Completions URL", text: $settings.compatibleEndpoint)
+                        TextField("API Endpoint URL", text: $settings.compatibleEndpoint)
+                            .help("Enter the HTTPS chat completions endpoint for your provider")
                         TextField("Model", text: $settings.compatibleModel)
-                        credentialField("OpenAI-compatible API Key", saveTitle: "Save API Key",
+                            .help("Enter the model identifier from your provider")
+                        credentialField("Custom AI API Key", saveTitle: "Save API Key",
                                         value: $draft.openAIKey, account: "openai-compatible",
                                         saved: settings.hasOpenAIKey)
                     }
                     if settings.notesEngine == .codex || settings.notesEngine == .compatible {
-                        Toggle("Use Local LLM in Privacy Mode", isOn: $settings.privacyModeUsesLocalLLM)
-                        Text("Runs on 127.0.0.1 or [::1]. Cloud providers stay blocked.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                        Toggle("Use Local AI in Privacy Mode", isOn: $settings.privacyModeUsesLocalLLM)
+                            .help("Use the local AI engine for private notes and chat")
                     }
                 }
                 if settings.notesEngine == .codex {
                     Section("Codex CLI") {
                         TextField("Codex Executable", text: $settings.codexPath, prompt: Text("Automatically discover"))
+                            .help("Enter the Codex executable path or leave blank to find it automatically")
                         TextField("Model", text: $settings.codexModel, prompt: Text("Default"))
-                        Picker("Reasoning", selection: $settings.codexReasoningEffort) {
+                            .help("Enter a Codex model identifier or leave blank to use its default")
+                        Picker("Reasoning Effort", selection: $settings.codexReasoningEffort) {
                             Text("Default").tag("")
-                            ForEach(["low", "medium", "high", "xhigh"], id: \.self) { effort in
-                                Text(effort).tag(effort)
-                            }
+                            Text("Low").tag("low")
+                            Text("Medium").tag("medium")
+                            Text("High").tag("high")
+                            Text("Extra High").tag("xhigh")
                         }
+                        .help("Set how much reasoning Codex uses for notes and chat")
                     }
                 }
                 if settings.notesEngine == .localLLM || settings.privacyModeUsesLocalLLM {
@@ -95,17 +108,22 @@ struct SettingsView: View {
             }
             .onDisappear { draft.credentialMessage = nil }
             .tabItem { Label("Engines", systemImage: "cpu") }
+            .tag(SettingsTab.engines)
 
             Form {
                 Section("1. Enable Dictation") {
                     Toggle("Enable Global Shortcut", isOn: $settings.dictationHotkeyEnabled)
                         .onChange(of: settings.dictationHotkeyEnabled) { model.configureDictationHotkey() }
+                        .help("Use the dictation shortcut while other apps are focused")
                 }
                 Section("2. Choose a Shortcut and Behavior") {
                     ShortcutRecorderRow(model: model)
                     Picker("Behavior", selection: $settings.dictationMode) {
-                        ForEach(DictationMode.allCases) { Text($0.rawValue).tag($0) }
+                        ForEach(DictationMode.allCases) { mode in
+                            Text(mode == .toggle ? "Press to Start / Stop" : mode.rawValue).tag(mode)
+                        }
                     }
+                    .help("Choose whether the shortcut starts and stops dictation or listens while held")
                     if let error = model.hotkeyError { Text(error).foregroundStyle(.secondary) }
                 }
                 .disabled(!settings.dictationHotkeyEnabled)
@@ -122,19 +140,26 @@ struct SettingsView: View {
                                 NSWorkspace.shared.open(url)
                             }
                         }
-                        Button("Check Again", action: model.refreshDictationAccessibility)
-                            .buttonStyle(.borderless)
+                        .help("Open the macOS settings for Accessibility permission")
+                        if !model.dictationAccessibility {
+                            Button("Recheck Permission", action: model.refreshDictationAccessibility)
+                                .buttonStyle(.borderless)
+                                .help("Check whether macOS has granted Accessibility access")
+                        }
                     }
                 }
             }
             .tabItem { Label("Dictation", systemImage: "mic") }
+            .tag(SettingsTab.dictation)
             .onAppear { model.refreshDictationAccessibility() }
 
             calendarsSettings
                 .tabItem { Label("Calendars", systemImage: "calendar") }
+                .tag(SettingsTab.calendars)
 
             peopleSettings
                 .tabItem { Label("People", systemImage: "person.wave.2") }
+                .tag(SettingsTab.people)
         }
         .formStyle(.grouped)
         .padding(12)
@@ -142,10 +167,7 @@ struct SettingsView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             model.refreshDictationAccessibility()
         }
-        .task {
-            await model.startup()
-            model.settingsDraft.exportDraft = settings.exportFolder
-        }
+        .task { await model.startup() }
     }
 
     private var calendarsSettings: some View {
@@ -163,68 +185,89 @@ struct SettingsView: View {
                 Toggle("Read Apple Calendar", isOn: Binding(get: { settings.appleCalendar }, set: { value in
                     Task { await calendar.setAppleEnabled(value) }
                 }))
+                .help("Read upcoming events from the calendars connected to macOS")
                 Button("Open Internet Accounts…", action: openInternetAccounts)
                     .controlSize(.small)
+                    .help("Manage accounts used by Apple Calendar in macOS")
             }
-            Section("Direct Google Calendar (OAuth)") {
-                TextField("Account Label", text: $draft.googleLabel, prompt: Text("Work"))
-                TextField("Google Desktop OAuth Client ID", text: $settings.googleClientID)
-                    .onChange(of: settings.googleClientID) { calendar.resetGoogleClient() }
-                    .disabled(!settings.googleAccounts.isEmpty || calendar.busy)
-                SecureField("Client Secret", text: $draft.googleSecret,
-                            prompt: Text(settings.hasGoogleClientSecret ? "Enter a replacement" : "If required"))
-                    .disabled(calendar.busy)
-                HStack {
-                    if settings.hasGoogleClientSecret {
-                        Text("Saved in Keychain").font(.caption).foregroundStyle(.secondary)
+            Section {
+                DisclosureGroup("Advanced: Direct Google Calendar (OAuth)", isExpanded: $draft.showAdvancedGoogleOAuth) {
+                    TextField("Account Label", text: $draft.googleLabel, prompt: Text("Work"))
+                        .help("Name this Google Calendar connection in Listen")
+                    TextField("Google Desktop OAuth Client ID", text: $settings.googleClientID)
+                        .onChange(of: settings.googleClientID) { calendar.resetGoogleClient() }
+                        .disabled(!settings.googleAccounts.isEmpty || calendar.busy)
+                        .help(settings.googleAccounts.isEmpty ? "Enter your Google Desktop OAuth Client ID"
+                              : "Disconnect existing Google accounts to change the Client ID")
+                    if !settings.googleAccounts.isEmpty {
+                        Text("Disconnect existing Google accounts to change the Client ID.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
-                    Button(settings.hasGoogleClientSecret ? "Replace Secret" : "Save Secret") {
-                        _ = updateGoogleSecret(draft.googleSecret.trimmingCharacters(in: .whitespacesAndNewlines))
-                    }
-                    .disabled(calendar.busy || draft.googleSecret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    if settings.hasGoogleClientSecret {
-                        Button("Clear Secret", role: .destructive) { _ = updateGoogleSecret("") }
-                            .disabled(calendar.busy)
-                    }
-                }
-                .controlSize(.small)
-                Button("Connect Google Calendar…") {
-                    let secret = draft.googleSecret.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !secret.isEmpty, !updateGoogleSecret(secret) { return }
-                    Task {
-                        await calendar.connect(label: label)
-                        if calendar.error == nil, draft.googleLabel.trimmingCharacters(in: .whitespacesAndNewlines) == label {
-                            draft.googleLabel = ""
+                    SecureField("Client Secret", text: $draft.googleSecret,
+                                prompt: Text(settings.hasGoogleClientSecret ? "Enter a replacement" : "If required"))
+                        .disabled(calendar.busy)
+                        .help("Enter the client secret if your Google OAuth client requires one")
+                    HStack {
+                        if settings.hasGoogleClientSecret {
+                            Text("Saved in Keychain").font(.caption).foregroundStyle(.secondary)
+                        }
+                        Button(settings.hasGoogleClientSecret ? "Replace Secret" : "Save Secret") {
+                            _ = updateGoogleSecret(draft.googleSecret.trimmingCharacters(in: .whitespacesAndNewlines))
+                        }
+                        .disabled(calendar.busy || draft.googleSecret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .help("Store the Google OAuth client secret in Keychain")
+                        if settings.hasGoogleClientSecret {
+                            Button("Clear Secret", role: .destructive) { _ = updateGoogleSecret("") }
+                                .disabled(calendar.busy)
+                                .help("Remove the saved Google OAuth client secret from Keychain")
                         }
                     }
-                }
-                .disabled(label.isEmpty || clientID.isEmpty || calendar.busy)
-                if label.isEmpty || clientID.isEmpty {
-                    Text("Enter an Account Label and a Google Cloud Desktop OAuth Client ID to enable sign-in.")
+                    .controlSize(.small)
+                    Button("Connect Google Calendar…") {
+                        let secret = draft.googleSecret.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !secret.isEmpty, !updateGoogleSecret(secret) { return }
+                        Task {
+                            await calendar.connect(label: label)
+                            if calendar.error == nil, draft.googleLabel.trimmingCharacters(in: .whitespacesAndNewlines) == label {
+                                draft.googleLabel = ""
+                            }
+                        }
+                    }
+                    .disabled(label.isEmpty || clientID.isEmpty || calendar.busy)
+                    .help(calendar.busy ? "Wait for the current Google sign-in to finish"
+                          : "Sign in to Google and connect a calendar to Listen")
+                    if label.isEmpty || clientID.isEmpty {
+                        Text("Enter an Account Label and a Google Cloud Desktop OAuth Client ID to enable sign-in.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    DisclosureGroup("How to create a Google Desktop OAuth Client ID") {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("1. Open Google Cloud Console → APIs & Services and enable **Google Calendar API**.")
+                            Text("2. Choose Credentials → Create Credentials → OAuth client ID → **Desktop app**. In Google Auth platform, use Clients → Create Client.")
+                            Text("3. Copy the Client ID and any required Client Secret above. Add an Account Label (for example, Work), then click **Connect Google Calendar…**.")
+                        }
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                }
-                DisclosureGroup("How to create a Google Desktop OAuth Client ID") {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("1. Open Google Cloud Console → APIs & Services and enable **Google Calendar API**.")
-                        Text("2. Choose Credentials → Create Credentials → OAuth client ID → **Desktop app**. In Google Auth platform, use Clients → Create Client.")
-                        Text("3. Copy the Client ID and any required Client Secret above. Add an Account Label (for example, Work), then click **Connect Google Calendar…**.")
                     }
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                }
-                ForEach(settings.googleAccounts) { account in
-                    HStack {
-                        Text(account.label)
-                        Spacer()
-                        Button("Disconnect") { Task { await calendar.disconnect(account) } }
-                            .disabled(calendar.busy)
+                    .help("Show the steps for creating a Google Desktop OAuth client")
+                    ForEach(settings.googleAccounts) { account in
+                        HStack {
+                            Text(account.label)
+                            Spacer()
+                            Button("Disconnect") { Task { await calendar.disconnect(account) } }
+                                .disabled(calendar.busy)
+                                .help("Disconnect this Google account from Listen")
+                        }
+                    }
+                    if !settings.googleAccounts.isEmpty {
+                        Button("Refresh Google Calendars") { Task { await calendar.refresh() } }
+                            .disabled(calendar.refreshing)
+                            .help("Fetch upcoming events from connected Google accounts")
                     }
                 }
-                if !settings.googleAccounts.isEmpty {
-                    Button("Refresh Google Calendars") { Task { await calendar.refresh() } }
-                        .disabled(calendar.refreshing)
-                }
+                .help("Configure a direct Google Calendar connection")
             }
             if calendar.busy || calendar.refreshing { ProgressView().controlSize(.small) }
             if let message = calendar.error { Text(message).foregroundStyle(.secondary) }
@@ -263,10 +306,12 @@ struct SettingsView: View {
                     Button { editPersonName() } label: {
                         Label("Add Person…", systemImage: "plus").labelStyle(.titleAndIcon)
                     }
+                    .help("Create a People profile for another speaker")
                     if !model.people.contains(where: \.isSelf) {
-                        Button("Add \"Me\" Profile") {
+                        Button("Create \"Me\" Profile") {
                             Task { await model.addPersonProfile(named: "Me", isSelf: true) }
                         }
+                        .help("Create a profile for your own voice")
                     }
                 }
                 .disabled(model.enrollingProfileID != nil)
@@ -274,10 +319,15 @@ struct SettingsView: View {
                     Text(message).foregroundStyle(.secondary)
                 }
             }
-            LabeledContent("Voiceprint Match Threshold") {
+            LabeledContent("Speaker Match Strictness") {
                 HStack {
-                    Slider(value: $settings.voiceprintMatchThreshold, in: VoiceprintStore.thresholdRange, step: 0.01)
-                        .accessibilityLabel("Voiceprint Match Threshold")
+                    Text("Looser").font(.caption)
+                    Slider(value: $settings.voiceprintMatchThreshold, in: VoiceprintStore.thresholdRange, step: 0.01) {
+                        Text("Speaker Match Strictness")
+                    }
+                    .labelsHidden()
+                    .help("Require a closer voice match before assigning a speaker name")
+                    Text("Stricter").font(.caption)
                     Text(settings.voiceprintMatchThreshold.formatted(.number.precision(.fractionLength(2))))
                         .monospacedDigit()
                 }
@@ -288,6 +338,7 @@ struct SettingsView: View {
         }
         .alert(draft.editingPerson == nil ? "Add Person" : "Rename Profile", isPresented: $draft.showingPersonName) {
             TextField("Name", text: $draft.personName)
+                .help("Enter the speaker’s display name")
             Button(draft.editingPerson == nil ? "Add" : "Save") {
                 let name = draft.personName
                 let person = draft.editingPerson
@@ -297,7 +348,22 @@ struct SettingsView: View {
                 }
             }
             .disabled(draft.personName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .help("Save the name of this profile")
             Button("Cancel", role: .cancel) {}
+                .help("Close without saving")
+        }
+        .alert("Delete Profile?", isPresented: Binding(
+            get: { draft.pendingDeleteProfile != nil },
+            set: { if !$0 { draft.pendingDeleteProfile = nil } }
+        ), presenting: draft.pendingDeleteProfile) { profile in
+            Button("Cancel", role: .cancel) {}
+                .help("Keep this profile and its voice samples")
+            Button("Delete Profile", role: .destructive) {
+                Task { await model.deleteProfile(profile) }
+            }
+            .help("Permanently delete this profile and its voice samples")
+        } message: { profile in
+            Text("Delete “\(profile.displayName)” and all its saved voice samples?")
         }
     }
 
@@ -312,11 +378,15 @@ struct SettingsView: View {
                 Button(recordTitle) {
                     Task { await model.recordVoiceSample(for: person) }
                 }
+                .help(active ? "Listen is adding a voice sample" : "Record five seconds of speech from the microphone")
                 Button("Import Audio…") { chooseVoiceSample(for: person) }
+                    .help("Choose an audio file to use as a voice sample")
                 Button("Rename…") { editPersonName(person) }
+                    .help("Edit this speaker’s display name")
                 Button("Delete Profile", role: .destructive) {
-                    Task { await model.deleteProfile(person) }
+                    model.settingsDraft.pendingDeleteProfile = person
                 }
+                .help("Review deletion of this profile and its samples")
             }
             ForEach(model.voiceSamples[person.id] ?? []) { sample in
                 HStack {
@@ -327,6 +397,7 @@ struct SettingsView: View {
                     Button("Delete Sample", role: .destructive) {
                         Task { await model.deleteSample(sample) }
                     }
+                    .help("Remove this voice sample from the profile")
                 }
             }
         } header: {
@@ -353,9 +424,13 @@ struct SettingsView: View {
     private var localLLMSettings: some View {
         @Bindable var settings = model.settings
         let validEndpoint = URL(string: settings.localLLMEndpoint).map(LoopbackEndpointValidator.isLoopback) ?? false
-        return Section("Local LLM (Loopback Only)") {
+        return Section("Local AI (This Mac Only)") {
+            Text("Runs locally on 127.0.0.1 — cloud servers stay blocked.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
             HStack {
                 TextField("Model", text: $settings.localLLMModel)
+                    .help("Enter the name of the installed local model to use")
                 if !model.availableLocalModels.isEmpty {
                     Menu("Installed Models") {
                         ForEach(model.availableLocalModels, id: \.self) { name in
@@ -365,17 +440,21 @@ struct SettingsView: View {
                                 if name == settings.localLLMModel { Label(name, systemImage: "checkmark") }
                                 else { Text(name) }
                             }
+                            .help("Use \(name) for local notes and chat")
                         }
                     }
                     .menuStyle(.borderlessButton)
                     .controlSize(.small)
                     .fixedSize()
+                    .help("Choose a model installed on this Mac")
                 }
                 Button("Refresh") { Task { await model.refreshLocalModels() } }
                     .controlSize(.small)
                     .disabled(model.loadingLocalModels)
+                    .help(model.loadingLocalModels ? "Listen is checking for installed models" : "Find models at the local endpoint")
             }
-            TextField("Endpoint", text: $settings.localLLMEndpoint)
+            TextField("API Endpoint URL", text: $settings.localLLMEndpoint)
+                .help("Enter the local endpoint using 127.0.0.1 or [::1]")
                 .onChange(of: settings.localLLMEndpoint) { _, _ in
                     model.availableLocalModels = []
                     model.localModelsStatus = nil
@@ -397,29 +476,13 @@ struct SettingsView: View {
         }
     }
 
-    private var canApplyExport: Bool {
-        let draft = model.settingsDraft.exportDraft
-        return !draft.isEmpty && draft != model.settings.exportFolder && model.exportError == nil
-            && !model.isRecording && !model.changingRecording
-    }
-
-    private func applyExport() {
-        guard canApplyExport else { return }
-        let draft = model.settingsDraft.exportDraft
-        Task { await model.changeExport(draft) }
-    }
-
     private func chooseExport() {
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.canCreateDirectories = true
+        panel.directoryURL = model.meetingsFolder
         if panel.runModal() == .OK, let url = panel.url {
-            guard url.path != model.settings.exportFolder else {
-                model.settingsDraft.exportDraft = model.settings.exportFolder
-                model.validateExport(model.settings.exportFolder)
-                return
-            }
             Task { await model.changeExport(url.path) }
         }
     }
@@ -432,6 +495,7 @@ struct SettingsView: View {
                 value.wrappedValue = $0
                 draft.credentialMessage = nil
             }))
+            .help("Enter the credential for this provider")
             HStack {
                 Button(saveTitle) {
                     do {
@@ -443,6 +507,7 @@ struct SettingsView: View {
                     }
                 }
                 .disabled(value.wrappedValue.isEmpty)
+                .help("Save this credential in Keychain")
                 if saved {
                     Label("Saved in Keychain", systemImage: "checkmark.circle")
                         .font(.caption)
@@ -457,6 +522,7 @@ struct SettingsView: View {
                         }
                     }
                     .accessibilityLabel("Clear \(title)")
+                    .help("Remove the saved credential from Keychain")
                 }
             }
             .controlSize(.small)
@@ -481,8 +547,10 @@ private struct ShortcutRecorderRow: View {
                         recorder.start(for: model)
                     }
                     .disabled(recorder.isRecording)
+                    .help(recorder.isRecording ? "Press the keys you want to use" : "Record a new global dictation shortcut")
                     if recorder.isRecording {
                         Button("Cancel") { recorder.stop() }
+                            .help("Keep the current shortcut")
                     }
                     Menu("Presets") {
                         ForEach([DictationShortcut.rightOption, .optionSpace, .controlSpace, .optionD],
@@ -491,9 +559,11 @@ private struct ShortcutRecorderRow: View {
                                 model.settings.dictationShortcut = shortcut
                                 model.configureDictationHotkey()
                             }
+                            .help("Use \(shortcut.displayName) for dictation")
                         }
                     }
                     .disabled(recorder.isRecording)
+                    .help("Choose a preset dictation shortcut")
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)

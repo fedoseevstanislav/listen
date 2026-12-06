@@ -9,31 +9,39 @@ public struct CampPlusVoiceprintMatcher: SpeakerVoiceprintMatching {
     private let embedder: CampPlusEmbedder
     private let threshold: Float
 
-    public init(profiles: [VoiceprintProfile], threshold: Float = 0.48) async throws {
+    public init(profiles: [VoiceprintProfile], threshold: Float = 0.48, cachedModelsOnly: Bool = false) async throws {
         self.profiles = profiles
         self.threshold = max(0.35, min(0.75, threshold))
-        embedder = try await CampPlusEmbedder.load()
+        if cachedModelsOnly {
+            embedder = try FluidAudioDiarizer.loadCachedCampPlusEmbedder()
+        } else {
+            embedder = try await CampPlusEmbedder.load()
+        }
     }
 
-    public func extractEmbedding(from wavURL: URL) async throws -> (vector: [Float], durationSec: Double) {
+    public func extractEmbedding(from wavURL: URL, startSec: Double? = nil,
+                                 endSec: Double? = nil) async throws -> (vector: [Float], durationSec: Double) {
         let sampleRate = 16_000.0
-        let maximumSeconds = 30
+        let maximumSeconds = AudioClipRange.maxEmbeddingDurationSec
         let converter = AudioConverter(sampleRate: sampleRate)
         let file = try AVAudioFile(forReading: wavURL)
-        let frameLimit = AVAudioFramePosition(file.processingFormat.sampleRate * Double(maximumSeconds))
+        let sourceRate = file.processingFormat.sampleRate
+        let frameLimit = AVAudioFramePosition(sourceRate * maximumSeconds)
         let samples: [Float]
-        if file.length > frameLimit {
-            // Bound the source read as well as the input to the embedding model.
-            guard let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat,
-                                                frameCapacity: AVAudioFrameCount(frameLimit)) else {
-                throw CocoaError(.fileReadUnknown)
+        if startSec != nil || endSec != nil {
+            let duration = Double(file.length) / sourceRate
+            let clip = try AudioClipRange(startSec: startSec ?? 0, endSec: endSec ?? duration,
+                                          totalDurationSec: duration)
+            guard let frames = clip.embeddingFrames(sampleRate: sourceRate) else {
+                throw VoiceprintStoreError.insufficientSpeech
             }
-            try file.read(into: buffer)
-            samples = try converter.resampleBuffer(buffer)
+            samples = try converter.resampleBuffer(Self.readFrames(in: file, offset: frames.offset, count: frames.count))
+        } else if file.length > frameLimit {
+            samples = try converter.resampleBuffer(Self.readFrames(in: file, offset: 0, count: frameLimit))
         } else {
             samples = try converter.resampleAudioFile(wavURL)
         }
-        let sampleCount = min(samples.count, Int(sampleRate) * maximumSeconds)
+        let sampleCount = min(samples.count, Int(sampleRate * maximumSeconds))
         let durationSec = Double(sampleCount) / sampleRate
         guard durationSec >= VoiceprintStore.minSpeechDuration else {
             throw VoiceprintStoreError.insufficientSpeech
@@ -43,6 +51,17 @@ public struct CampPlusVoiceprintMatcher: SpeakerVoiceprintMatching {
                                                  ? samples : Array(samples.prefix(sampleCount)))
         guard let vector = VoiceprintStore.normalized(embedding) else { throw VoiceprintStoreError.invalidVector }
         return (vector, durationSec)
+    }
+
+    private static func readFrames(in file: AVAudioFile, offset: AVAudioFramePosition,
+                                   count: AVAudioFramePosition) throws -> AVAudioPCMBuffer {
+        guard offset < file.length, let count = AVAudioFrameCount(exactly: min(count, file.length - offset)),
+              count > 0, let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: count) else {
+            throw CocoaError(.fileReadUnknown)
+        }
+        file.framePosition = offset
+        try file.read(into: buffer, frameCount: count)
+        return buffer
     }
 
     public func match(wavURL: URL, turns: [TranscriptTurn]) async throws -> [TranscriptTurn] {

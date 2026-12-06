@@ -78,13 +78,17 @@ public struct TranscriptParagraph: Identifiable, Sendable {
     public let speaker: String
     public let speakerGroup: String
     public private(set) var text: String
-    private var endSec: Double
+    public let track: AudioTrack
+    public let startSec: Double
+    public private(set) var endSec: Double
 
     private init(turn: TranscriptTurn, text: String) {
         id = turn.turnID
         speaker = turn.speaker
         speakerGroup = turn.speakerGroup
         self.text = text
+        track = turn.track
+        startSec = turn.startSec
         endSec = turn.endSec
     }
 
@@ -96,6 +100,7 @@ public struct TranscriptParagraph: Identifiable, Sendable {
             if let last = paragraphs.indices.last,
                paragraphs[last].speaker == turn.speaker,
                paragraphs[last].speakerGroup == turn.speakerGroup,
+               paragraphs[last].track == turn.track,
                turn.startSec - paragraphs[last].endSec <= 10 {
                 paragraphs[last].text += " " + text
                 paragraphs[last].endSec = max(paragraphs[last].endSec, turn.endSec)

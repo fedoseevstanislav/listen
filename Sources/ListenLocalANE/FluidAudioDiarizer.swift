@@ -98,8 +98,7 @@ public actor FluidAudioDiarizer: DiarizationProvider {
         if let embedder { return try await embedder.value }
         let task = Task { [cachedModelsOnly] in
             if cachedModelsOnly {
-                let directory = MLModelConfigurationUtils.defaultModelsDirectory(for: .campPlus)
-                return CampPlusEmbedder(models: try CampPlusModels.load(from: directory))
+                return try Self.loadCachedCampPlusEmbedder()
             }
             return try await CampPlusEmbedder.load()
         }
@@ -109,5 +108,10 @@ public actor FluidAudioDiarizer: DiarizationProvider {
             embedder = nil
             throw error
         }
+    }
+
+    static func loadCachedCampPlusEmbedder() throws -> CampPlusEmbedder {
+        let directory = MLModelConfigurationUtils.defaultModelsDirectory(for: .campPlus)
+        return CampPlusEmbedder(models: try CampPlusModels.load(from: directory))
     }
 }

@@ -82,4 +82,23 @@ struct TranscriptFlowTests {
         #expect(turns.count == 6)
         #expect(turns[0].text == " Continued. ")
     }
+
+    @Test
+    func paragraphBoundsFollowOneTrackAndIncludeOverlappingTurns() {
+        func turn(_ id: String, start: Double, end: Double, track: AudioTrack) -> TranscriptTurn {
+            TranscriptTurn(turnID: id, startSec: start, endSec: end, track: track, speaker: "Speaker",
+                           speakerSource: .diarizer, text: id, speakerCluster: "shared-group")
+        }
+        let paragraphs = TranscriptParagraph.coalescing([
+            turn("tail", start: 4, end: 8, track: .system),
+            turn("first", start: 1, end: 3.5, track: .mic),
+            turn("next", start: 2, end: 3, track: .system),
+            turn("overlap", start: 5, end: 6, track: .system),
+        ])
+        #expect(paragraphs.map(\.id) == ["first", "next"])
+        #expect(paragraphs.map(\.track) == [.mic, .system])
+        #expect(paragraphs.map(\.startSec) == [1, 2])
+        #expect(paragraphs.map(\.endSec) == [3.5, 8])
+        #expect(paragraphs.map(\.text) == ["first", "next tail overlap"])
+    }
 }
