@@ -8,10 +8,19 @@ struct HybridSpeakerResolverTests {
 
     private actor Diarizer: DiarizationProvider {
         private(set) var tracks: [AudioTrack] = []
+        private let hasSecondMicSpeaker: Bool
+
+        init(hasSecondMicSpeaker: Bool = false) {
+            self.hasSecondMicSpeaker = hasSecondMicSpeaker
+        }
 
         func diarize(wavURL: URL, track: AudioTrack) -> DiarizationResult {
             tracks.append(track)
-            return .init(segments: [.init(startSec: 0, endSec: 3, clusterLabel: "S1")],
+            var segments = [DiarizedSegment(startSec: 0, endSec: 3, clusterLabel: "S1")]
+            if track == .mic, hasSecondMicSpeaker {
+                segments.append(.init(startSec: 3, endSec: 6, clusterLabel: "S2"))
+            }
+            return .init(segments: segments,
                          clusterEmbeddings: ["S1": (HybridSpeakerResolverTests.vector, 3)])
         }
     }
@@ -58,6 +67,46 @@ struct HybridSpeakerResolverTests {
         #expect(await zoom.calls == 0)
     }
 
+    @Test(arguments: [false, true])
+    func sharedMicDefaultsSingleUnmatchedClusterToMe(hasSystemSpeech: Bool) async throws {
+        let fixture = TestPaths()
+        defer { fixture.remove() }
+        let paths = try fixture.make()
+        let zoom = Zoom()
+        let resolver = HybridSpeakerResolver(diarizer: Diarizer(), voiceprints: try VoiceprintStore(paths: paths),
+                                             meetings: MeetingStore(paths: paths), zoom: zoom)
+        let tracks: [AudioTrack: URL] = hasSystemSpeech ? [.mic: fixture.root, .system: fixture.root] : [.mic: fixture.root]
+        let input = hasSystemSpeech ? turns() : turns().filter { $0.track == .mic }
+        let output = try await resolver.resolve(mode: .onlineSharedMic, tracks: tracks, turns: input,
+                                                attendeeHints: ["Guest"])
+        let mic = try #require(output.turns.first)
+        #expect(mic.speaker == "Me")
+        #expect(mic.speakerSource == .trackDefault)
+        #expect(mic.speakerGroup == "mic:cluster:S1")
+        #expect(await zoom.calls == (hasSystemSpeech ? 1 : 0))
+    }
+
+    @Test(arguments: [false, true])
+    func sharedMicKeepsMultipleClustersDistinct(matchFirstSpeaker: Bool) async throws {
+        let fixture = TestPaths()
+        defer { fixture.remove() }
+        let paths = try fixture.make()
+        let voiceprints = try VoiceprintStore(paths: paths)
+        if matchFirstSpeaker {
+            let person = try await voiceprints.createProfile(displayName: "First Speaker")
+            try await voiceprints.enrollSample(profileID: person.id, vector: Self.vector, durationSec: 3)
+        }
+        let resolver = HybridSpeakerResolver(diarizer: Diarizer(hasSecondMicSpeaker: true), voiceprints: voiceprints,
+                                             meetings: MeetingStore(paths: paths))
+        let second = TranscriptTurn(startSec: 3, endSec: 6, track: .mic, speaker: "Unknown",
+                                    speakerSource: .trackDefault, text: "Second local speaker")
+        let output = try await resolver.resolve(mode: .onlineSharedMic, tracks: [.mic: fixture.root],
+                                                turns: [turns()[0], second])
+        #expect(output.turns.map(\.speaker) == [matchFirstSpeaker ? "First Speaker" : "Mic Speaker S1", "Mic Speaker S2"])
+        #expect(output.turns.map(\.speakerSource) == [matchFirstSpeaker ? .voiceprint : .diarizer, .diarizer])
+        #expect(output.turns.map(\.speakerGroup) == ["mic:cluster:S1", "mic:cluster:S2"])
+    }
+
     @Test
     func fallsBackToZoomForSingleUnmatchedSystemCluster() async throws {
         let fixture = TestPaths()
@@ -74,12 +123,6 @@ struct HybridSpeakerResolverTests {
         #expect(output.turns[1].speaker == "Guest")
         #expect(output.turns[1].speakerSource == .zoomAX)
         #expect(await zoom.calls == 1)
-
-        let shared = try await resolver.resolve(mode: .onlineSharedMic, tracks: [.mic: fixture.root], turns: turns(),
-                                                attendeeHints: ["Guest"])
-        #expect(shared.turns[0].speaker == "Guest")
-        #expect(shared.turns[0].speakerSource == .zoomAX)
-        #expect(await zoom.calls == 2)
     }
 
     @Test

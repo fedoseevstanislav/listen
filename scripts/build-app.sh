@@ -56,6 +56,12 @@ cp "$bin_dir/ListenApp" "$executable"
 cp "$repo_root/Sources/ListenApp/Info.plist" "$contents/Info.plist"
 plutil -lint "$contents/Info.plist"
 
+iconset="$staging/AppIcon.iconset"
+app_icon="$contents/Resources/AppIcon.icns"
+swift "$repo_root/scripts/generate-icon.swift" "$iconset"
+iconutil -c icns "$iconset" -o "$app_icon"
+[[ -s "$app_icon" ]] || die "AppIcon.icns was missing or empty"
+
 for resource in "$bin_dir"/*.bundle; do
     [[ -d "$resource" ]] || continue
     cp -RH "$resource" "$contents/Resources/"

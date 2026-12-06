@@ -48,80 +48,208 @@ struct WorkspaceView: View {
             .navigationSplitViewColumnWidth(min: 200, ideal: 240, max: 320)
         } detail: {
             VStack(spacing: 0) {
-                captureBar
-                if let warning = model.error ?? model.exportError {
-                    HStack(alignment: .firstTextBaseline, spacing: 10) {
-                        Image(systemName: "exclamationmark.circle")
-                        Text(warning)
-                        Spacer()
-                        if model.error != nil {
-                            Button("Dismiss", systemImage: "xmark") { model.error = nil }
-                                .labelStyle(.iconOnly)
-                                .buttonStyle(.borderless)
-                        }
-                    }
-                    .font(.callout)
-                    .padding(12)
-                    .background(.quaternary)
+                if let warning = model.error {
+                    alertBar(warning, dismissible: true)
+                } else if let warning = model.exportError {
+                    alertBar(warning, dismissible: false)
                 }
                 if let prompt = model.prompt, !model.isRecording {
                     promptBar(prompt)
                 }
-                Divider()
                 if let document = model.currentDocument {
                     HSplitView {
                         editor(document).frame(minWidth: 300)
                         if model.showTranscript { transcript(document).frame(minWidth: 230, idealWidth: 300) }
                     }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                     if model.showChat {
                         Divider()
                         TranscriptChat(model: model, document: document)
                     }
                 } else {
-                    ContentUnavailableView("No Meeting Selected", systemImage: "note.text",
-                                           description: Text("Start a recording or choose a recent meeting."))
+                    welcome
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .background(.background)
+            .toolbar {
+                if model.currentDocument != nil {
+                    ToolbarItemGroup {
+                        Toggle(isOn: $model.showTranscript) {
+                            Label("Transcript", systemImage: "text.alignleft")
+                        }
+                        .toggleStyle(.button)
+                        .labelStyle(.iconOnly)
+                        .help("Transcript")
+                        Toggle(isOn: $model.showChat) {
+                            Label("Chat", systemImage: "bubble.left")
+                        }
+                        .toggleStyle(.button)
+                        .labelStyle(.iconOnly)
+                        .help("Chat with Transcript")
+                    }
+                }
+                ToolbarItem {
+                    Toggle(isOn: $model.privacyMode) {
+                        HStack(spacing: 6) {
+                            Image(systemName: model.privacyMode ? "lock.fill" : "lock.open")
+                                .frame(width: 16, alignment: .center)
+                                .accessibilityHidden(true)
+                            Text("Privacy Mode")
+                        }
+                        .frame(width: 112)
+                    }
+                    .toggleStyle(.button)
+                    .disabled(model.isRecording || model.changingRecording)
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        Task {
+                            if model.isRecording { await model.stop() }
+                            else { await model.start(privacy: model.privacyMode) }
+                        }
+                    } label: {
+                        Label(model.isRecording ? "Stop" : "Start",
+                              systemImage: model.isRecording ? "stop.fill" : "record.circle")
+                            .labelStyle(.titleAndIcon)
+                            .frame(width: 96)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(model.isRecording ? .red : .accentColor)
+                    .disabled(model.changingRecording)
+                    .help(status)
+                }
+            }
         }
         .navigationTitle("Listen")
         .frame(minWidth: 770, minHeight: 470)
         .task(id: model.selectedID) { await model.select(model.selectedID) }
     }
 
-    private var captureBar: some View {
-        HStack(spacing: 12) {
-            HStack(spacing: 6) {
-                Circle().fill(model.isRecording ? Color.red : Color.secondary).frame(width: 6, height: 6)
-                Text(status).font(.caption.weight(.medium))
+    private var welcome: some View {
+        VStack(spacing: 24) {
+            VStack(spacing: 8) {
+                Text("Welcome to Listen").font(.largeTitle.weight(.semibold))
+                Text("Record a meeting or choose one from the sidebar.")
+                    .foregroundStyle(.secondary)
             }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 5)
-            .background(.quaternary, in: Capsule())
-            Spacer()
-            Picker("Capture Mode", selection: $model.captureMode) {
-                Text("Online Solo").tag(CaptureMode.onlineSolo)
-                Text("Online Shared Mic").tag(CaptureMode.onlineSharedMic)
-                Text("Offline Room").tag(CaptureMode.offlineRoom)
+            HStack(spacing: 12) {
+                Button("Start Recording", systemImage: "record.circle") {
+                    Task { await model.start(privacy: model.privacyMode) }
+                }
+                .buttonStyle(.borderedProminent)
+                Button("Start Private Recording", systemImage: "lock.fill") {
+                    Task { await model.start(privacy: true) }
+                }
+                .buttonStyle(.bordered)
             }
-            .labelsHidden()
-            .fixedSize()
             .disabled(model.isRecording || model.changingRecording)
-            Toggle(isOn: $model.privacyMode) {
-                Label("Privacy Mode", systemImage: model.privacyMode ? "lock.fill" : "lock.open")
-            }
-            .toggleStyle(.button)
-            .disabled(model.isRecording || model.changingRecording)
-            Button(model.isRecording ? "Stop" : "Start") {
-                Task {
-                    if model.isRecording { await model.stop() }
-                    else { await model.start(privacy: model.privacyMode) }
+            setupChecklist
+        }
+        .padding(24)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(.background)
+    }
+
+    private var setupChecklist: some View {
+        let settings = model.settings
+        let transcriptionReady = settings.speechEngine == .parakeet || model.hasAssemblyAIKey
+        let transcriptionStatus = settings.speechEngine == .parakeet ? "On-device Parakeet Ultra" : "AssemblyAI configured"
+        let dictationEnabled = settings.dictationHotkeyEnabled
+        let calendarCount = settings.googleAccounts.count + (settings.appleCalendar ? 1 : 0)
+
+        return VStack(alignment: .leading, spacing: 0) {
+            Text(transcriptionReady ? "Ready to Record" : "Setup")
+                .font(.headline)
+                .padding(.bottom, 4)
+            setupRow("Transcription", configured: transcriptionReady, required: true) {
+                Text(transcriptionReady ? transcriptionStatus : "Add an AssemblyAI key or use on-device mode")
+            } actions: {
+                if !transcriptionReady {
+                    SettingsLink { Text("Add Key…") }
+                    Button("Use Local", action: model.useLocalParakeet)
                 }
             }
-            .buttonStyle(.borderedProminent)
-            .disabled(model.changingRecording)
+            Divider()
+            setupRow("Dictation", configured: dictationEnabled) {
+                Text(dictationEnabled ? settings.dictationShortcut.displayName : "Optional · Global shortcut off")
+            } actions: {
+                if !dictationEnabled || model.hotkeyError != nil || !model.dictationAccessibility {
+                    SettingsLink { Text("Set Up…") }
+                }
+            }
+            Divider()
+            setupRow("Calendars", configured: calendarCount > 0) {
+                if calendarCount > 0 { Text("\(calendarCount) connected") }
+                else { Text("Optional · Auto-detect meetings") }
+            } actions: {
+                if calendarCount == 0 {
+                    SettingsLink { Text("Connect…") }
+                }
+            }
         }
-        .padding(12)
+        .font(.callout)
+        .controlSize(.small)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .frame(maxWidth: 480)
+        .background(.quaternary.opacity(0.28), in: RoundedRectangle(cornerRadius: 12))
+        .overlay {
+            RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 0.5)
+                .allowsHitTesting(false)
+        }
+    }
+
+    private func setupRow<Subtitle: View, Actions: View>(
+        _ title: LocalizedStringKey, configured: Bool, required: Bool = false,
+        @ViewBuilder subtitle: () -> Subtitle, @ViewBuilder actions: () -> Actions
+    ) -> some View {
+        let icon = configured ? "checkmark.circle.fill" : (required ? "exclamationmark.circle.fill" : "circle")
+        let color: Color = configured ? .green : (required ? .orange : .secondary)
+
+        return HStack(spacing: 8) {
+            Image(systemName: icon)
+                .foregroundStyle(color)
+                .frame(width: 18)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                subtitle()
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 12)
+            HStack(spacing: 6, content: actions)
+                .fixedSize(horizontal: true, vertical: false)
+        }
+        .padding(.vertical, 8)
+    }
+
+    private func alertBar(_ warning: String, dismissible: Bool) -> some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Image(systemName: "exclamationmark.circle")
+                    .foregroundStyle(.secondary)
+                Text(warning)
+                Spacer()
+                if dismissible {
+                    if warning.localizedCaseInsensitiveContains("Settings")
+                        || (warning.localizedCaseInsensitiveContains("AssemblyAI")
+                            && warning.localizedCaseInsensitiveContains("key")) {
+                        SettingsLink { Text("Open Settings…") }
+                    }
+                    Button("Dismiss", systemImage: "xmark") { model.error = nil }
+                        .labelStyle(.iconOnly)
+                        .buttonStyle(.borderless)
+                }
+            }
+            .font(.callout)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            Divider()
+        }
     }
 
     private var status: String {
@@ -139,18 +267,21 @@ struct WorkspaceView: View {
     }
 
     private func promptBar(_ prompt: MeetingPrompt) -> some View {
-        HStack(spacing: 10) {
-            Image(systemName: prompt.event == nil ? "mic" : "calendar")
-                .foregroundStyle(.secondary)
-            Text(prompt.title).font(.callout.weight(.medium)).lineLimit(1)
-            Spacer()
-            Button("Start Standard") { Task { await model.start(privacy: false) } }
-            Button("Start Privacy") { Task { await model.start(privacy: true) } }
-            Button("Dismiss") { Task { await model.dismissPrompt() } }
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Image(systemName: prompt.event == nil ? "mic" : "calendar")
+                    .foregroundStyle(.secondary)
+                Text(prompt.title).font(.callout.weight(.medium)).lineLimit(1)
+                Spacer()
+                Button("Start Standard") { Task { await model.start(privacy: false) } }
+                Button("Start Privacy") { Task { await model.start(privacy: true) } }
+                Button("Dismiss") { Task { await model.dismissPrompt() } }
+            }
+            .disabled(model.changingRecording)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            Divider()
         }
-        .disabled(model.changingRecording)
-        .padding(12)
-        .background(.quaternary)
     }
 
     private func editor(_ document: MeetingDocument) -> some View {
@@ -165,28 +296,17 @@ struct WorkspaceView: View {
                 Button("Enhance Notes", systemImage: "sparkles") {
                     Task { await model.enhance(document) }
                 }
+                .controlSize(.small)
                 .disabled(document.enhancing || model.aiBlocked(for: document) || model.settings.notesEngine == .local)
                 if model.aiBlocked(for: document) {
                     Label("Cloud AI blocked", systemImage: "lock.fill").font(.caption).foregroundStyle(.secondary)
                 }
                 if document.enhancing { ProgressView().controlSize(.small) }
-                Spacer()
-                Toggle(isOn: $model.showTranscript) {
-                    Label("Live Transcript", systemImage: "text.alignleft")
-                }
-                .toggleStyle(.button)
-                .labelStyle(.iconOnly)
-                .help("Live Transcript")
-                Toggle(isOn: $model.showChat) {
-                    Label("Chat with Transcript", systemImage: "bubble.left")
-                }
-                .toggleStyle(.button)
-                .labelStyle(.iconOnly)
-                .help("Chat with Transcript")
             }
             if model.showsScreenshotControls(for: document) || !document.screenshotURLs.isEmpty {
                 screenshots(document)
             }
+            Divider()
             ZStack(alignment: .topLeading) {
                 if document.notes.isEmpty {
                     Text("Write a note…")
@@ -202,7 +322,8 @@ struct WorkspaceView: View {
                     .disabled(model.captureState == .finalizing)
             }
         }
-        .padding(24)
+        .padding(.horizontal, 36)
+        .padding(.vertical, 24)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 
@@ -267,7 +388,6 @@ struct WorkspaceView: View {
         }
         .padding(18)
         .frame(maxHeight: .infinity, alignment: .topLeading)
-        .background(.quaternary.opacity(0.25))
         .alert("New Person", isPresented: Binding(
             get: { document.newPersonCluster != nil },
             set: { if !$0 { document.newPersonCluster = nil } }

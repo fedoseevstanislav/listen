@@ -56,7 +56,7 @@ public struct HybridSpeakerResolver: Sendable {
         var assignments: [String: (name: String, source: SpeakerSource)] = [:]
         var embeddings: [String: DiarizationResult.Embedding] = [:]
         var clusterByTurnID: [String: String] = [:]
-        var unresolved: [AudioTrack: Set<String>] = [:]
+        var unresolvedSystemClusters: Set<String> = []
         for track in [AudioTrack.mic, .system] where mode.permits(track) {
             let trackTurns = turns.filter { $0.track == track }
             if !mode.needsDiarization(on: track) {
@@ -76,6 +76,11 @@ public struct HybridSpeakerResolver: Sendable {
                 }
             }
             let segments = result.segments.sorted { $0.startSec < $1.startSec }
+            if mode == .onlineSharedMic, track == .mic, let label = segments.first?.clusterLabel,
+               segments.allSatisfy({ $0.clusterLabel == label }) {
+                let key = Self.clusterKey(track, label)
+                if assignments[key] == nil { assignments[key] = ("Me", .trackDefault) }
+            }
             let orderedTurns = trackTurns.sorted { $0.startSec < $1.startSec }
             var cursor = 0
             for turn in orderedTurns {
@@ -96,22 +101,18 @@ public struct HybridSpeakerResolver: Sendable {
                     let prefix = mode == .onlineSharedMic ? (track == .mic ? "Mic " : "System ") : ""
                     assignments[key] = ("\(prefix)Speaker \(label)", .diarizer)
                 }
-                if assignments[key]?.source == .diarizer { unresolved[track, default: []].insert(key) }
+                if track == .system, assignments[key]?.source == .diarizer {
+                    unresolvedSystemClusters.insert(key)
+                }
             }
         }
-        // A snapshot has no acoustic identity. Prefer a single unresolved system cluster.
-        let remoteClusters = unresolved[.system, default: []]
-        let micClusters = unresolved[.mic, default: []]
-        let remote = remoteClusters.count == 1 ? remoteClusters.first : nil
-        let sharedMic = mode == .onlineSharedMic && tracks[.system] == nil && micClusters.count == 1
-            ? micClusters.first : nil
-        if mode != .offlineRoom, let key = remote ?? sharedMic {
+        // A Zoom snapshot can help name a single unresolved system cluster.
+        if unresolvedSystemClusters.count == 1, let key = unresolvedSystemClusters.first {
             let hints: [String]
             if let zoomHints { hints = zoomHints }
             else { hints = await zoom?.hints() ?? [] }
             let names = Set(hints.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
             if names.count == 1, let name = names.first,
-               remote != nil || attendeeHints.contains(where: { VoiceprintStore.nameKey($0) == VoiceprintStore.nameKey(name) }),
                !assignments.values.contains(where: {
                    $0.source == .voiceprint && VoiceprintStore.nameKey($0.name) == VoiceprintStore.nameKey(name)
                }) {

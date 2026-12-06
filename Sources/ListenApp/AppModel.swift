@@ -55,7 +55,7 @@ final class AppModel {
     private(set) var prompt: MeetingPrompt?
     private(set) var captureState: CaptureStateMachine.State = .idle
     var selectedID: MeetingID?
-    var captureMode = CaptureMode.onlineSolo
+    let captureMode = CaptureMode.onlineSharedMic
     var privacyMode: Bool {
         didSet {
             if privacyMode, !oldValue, let dictation {
@@ -111,7 +111,16 @@ final class AppModel {
 
     var currentDocument: MeetingDocument? { selectedID.flatMap { documents[$0] } }
     var isRecording: Bool { activeID != nil }
+    var hasAssemblyAIKey: Bool { settings.hasAssemblyAIKey }
     var nextEvent: CalendarEvent? { calendar.events.first { !$0.isAllDay && $0.startsAt >= Date() } }
+
+    private static let missingAssemblyAIKey = "Add an AssemblyAI key or choose Parakeet Ultra in Settings."
+    private static let unreadableAssemblyAIKey = "The AssemblyAI credential could not be read from Keychain."
+
+    func useLocalParakeet() {
+        settings.speechEngine = .parakeet
+        if error == Self.missingAssemblyAIKey || error == Self.unreadableAssemblyAIKey { error = nil }
+    }
 
     var dictationStatus: String? {
         switch dictationState {
@@ -206,7 +215,7 @@ final class AppModel {
                 throw error
             }
         }
-        guard let key = try settings.secret("assemblyai") ?? ProcessInfo.processInfo.environment["ASSEMBLYAI_API_KEY"],
+        guard let key = try settings.assemblyAIKey(),
               !key.isEmpty else { throw DictationController.ConfigurationError.missingSpeechCredential }
         return STTDispatcher(provider: AssemblyAIProvider(apiKey: key))
     }
@@ -258,6 +267,9 @@ final class AppModel {
             for document in documents.values { await persistNotes(document) }
             await setStorage(updated)
             settings.exportFolder = updated.exportRoot.path
+            if settingsDraft.exportDraft == value {
+                settingsDraft.exportDraft = settings.exportFolder
+            }
             exportError = nil
             scheduleTriggers()
             await sweepArchives()
@@ -346,13 +358,13 @@ final class AppModel {
         let local = privacy || settings.speechEngine == .parakeet
         let key: String?
         do {
-            key = local ? nil : try settings.secret("assemblyai") ?? ProcessInfo.processInfo.environment["ASSEMBLYAI_API_KEY"]
+            key = local ? nil : try settings.assemblyAIKey()
         } catch {
-            self.error = "The AssemblyAI credential could not be read from Keychain."
+            self.error = Self.unreadableAssemblyAIKey
             return
         }
         if !local, key?.isEmpty != false {
-            self.error = "Add an AssemblyAI key or choose Parakeet Ultra in Settings."
+            self.error = Self.missingAssemblyAIKey
             return
         }
         let engineID = local ? "fluidaudio-parakeet-ultra" : "assemblyai-stt-3-7"

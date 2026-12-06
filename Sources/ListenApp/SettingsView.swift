@@ -14,117 +14,149 @@ struct SettingsView: View {
                     .onChange(of: settings.defaultPrivacy) { _, value in
                         if !model.isRecording { model.privacyMode = value }
                     }
+                Section("Export Folder") {
+                    TextField("Export Folder", text: $draft.exportDraft)
+                        .labelsHidden()
+                        .textFieldStyle(.roundedBorder)
+                        .onChange(of: draft.exportDraft) { _, value in model.validateExport(value) }
+                        .onSubmit(applyExport)
+                    HStack {
+                        Button("Choose Folder…", action: chooseExport)
+                        Button("Apply", action: applyExport)
+                            .disabled(!canApplyExport)
+                    }
+                    if let error = model.exportError {
+                        Label(error, systemImage: "exclamationmark.circle.fill").foregroundStyle(.red)
+                    }
+                    Text("Private meetings and raw audio stay in Listen’s local storage.")
+                        .foregroundStyle(.secondary)
+                }
+                Section("Audio Retention") {
+                    Picker("Keep Raw Audio", selection: $settings.retention) {
+                        ForEach(AudioTTL.allCases) { Text($0.rawValue).tag($0) }
+                    }
+                    .onChange(of: settings.retention) { Task { await model.applyRetention() } }
+                    Text("Notes and transcripts are kept when audio expires.").foregroundStyle(.secondary)
+                }
             }
             .tabItem { Label("General", systemImage: "gearshape") }
 
             Form {
-                TextField("Export Folder", text: $draft.exportDraft)
-                    .onChange(of: draft.exportDraft) { _, value in model.validateExport(value) }
-                    .onSubmit(applyExport)
-                HStack {
-                    Button("Choose Folder…", action: chooseExport)
-                    Button("Apply", action: applyExport)
-                        .disabled(model.exportError != nil || model.isRecording || model.changingRecording)
-                }
-                if let error = model.exportError {
-                    Label(error, systemImage: "exclamationmark.circle.fill").foregroundStyle(.red)
-                }
-                Text("Private meetings and raw audio stay in Listen’s local storage.")
-                    .foregroundStyle(.secondary)
-            }
-            .tabItem { Label("Export & Privacy", systemImage: "lock.shield") }
-
-            Form {
-                Picker("Speech to Text", selection: $settings.speechEngine) {
-                    ForEach(SpeechEngine.allCases) { Text($0.rawValue).tag($0) }
-                }
-                if settings.speechEngine == .assemblyAI {
-                    SecureField("AssemblyAI API Key", text: $draft.assemblyKey)
-                    Button("Save AssemblyAI Key") { saveSecret(draft.assemblyKey, account: "assemblyai"); draft.assemblyKey = "" }
+                Section("Speech Engine") {
+                    Picker("Speech to Text", selection: $settings.speechEngine) {
+                        ForEach(SpeechEngine.allCases) { Text($0.rawValue).tag($0) }
+                    }
+                    if settings.speechEngine == .assemblyAI {
+                        SecureField("AssemblyAI API Key", text: $draft.assemblyKey)
+                        Button("Save AssemblyAI Key") {
+                            saveSecret(draft.assemblyKey, account: "assemblyai")
+                            draft.assemblyKey = ""
+                        }
                         .disabled(draft.assemblyKey.isEmpty)
+                    }
                 }
-                Picker("Notes & Chat", selection: $settings.notesEngine) {
-                    ForEach(NotesEngine.allCases) { Text($0.rawValue).tag($0) }
-                }
-                if settings.notesEngine == .codex {
-                    TextField("Codex Executable", text: $settings.codexPath, prompt: Text("Automatically discover"))
-                }
-                if settings.notesEngine == .compatible {
-                    TextField("Chat Completions URL", text: $settings.compatibleEndpoint)
-                    TextField("Model", text: $settings.compatibleModel)
-                    SecureField("API Key", text: $draft.openAIKey)
-                    Button("Save API Key") { saveSecret(draft.openAIKey, account: "openai-compatible"); draft.openAIKey = "" }
+                Section("Notes & Chat") {
+                    Picker("Provider", selection: $settings.notesEngine) {
+                        ForEach(NotesEngine.allCases) { Text($0.rawValue).tag($0) }
+                    }
+                    if settings.notesEngine == .codex {
+                        TextField("Codex Executable", text: $settings.codexPath, prompt: Text("Automatically discover"))
+                    }
+                    if settings.notesEngine == .compatible {
+                        TextField("Chat Completions URL", text: $settings.compatibleEndpoint)
+                        TextField("Model", text: $settings.compatibleModel)
+                        SecureField("API Key", text: $draft.openAIKey)
+                        Button("Save API Key") {
+                            saveSecret(draft.openAIKey, account: "openai-compatible")
+                            draft.openAIKey = ""
+                        }
                         .disabled(draft.openAIKey.isEmpty)
+                    }
                 }
                 if let message = draft.credentialMessage { Text(message).foregroundStyle(.secondary) }
             }
-            .tabItem { Label("Engines & Codex", systemImage: "cpu") }
+            .tabItem { Label("Engines", systemImage: "cpu") }
 
             Form {
-                Toggle("Enable Global Hotkey", isOn: $settings.dictationHotkeyEnabled)
-                    .onChange(of: settings.dictationHotkeyEnabled) { model.configureDictationHotkey() }
-                Picker("Shortcut", selection: $settings.dictationShortcut) {
-                    Text("Option + Space").tag(DictationShortcut.optionSpace)
-                    Text("Control + Space").tag(DictationShortcut.controlSpace)
-                    Text("Option + D").tag(DictationShortcut.optionD)
+                Section("1. Enable Dictation") {
+                    Toggle("Enable Global Shortcut", isOn: $settings.dictationHotkeyEnabled)
+                        .onChange(of: settings.dictationHotkeyEnabled) { model.configureDictationHotkey() }
+                }
+                Section("2. Choose a Shortcut and Behavior") {
+                    Picker("Shortcut", selection: $settings.dictationShortcut) {
+                        ForEach([DictationShortcut.optionSpace, .controlSpace, .optionD], id: \.self) { shortcut in
+                            Text(shortcut.displayName).tag(shortcut)
+                        }
+                    }
+                    .onChange(of: settings.dictationShortcut) { model.configureDictationHotkey() }
+                    Picker("Behavior", selection: $settings.dictationMode) {
+                        ForEach(DictationMode.allCases) { Text($0.rawValue).tag($0) }
+                    }
+                    if let error = model.hotkeyError { Text(error).foregroundStyle(.secondary) }
                 }
                 .disabled(!settings.dictationHotkeyEnabled)
-                .onChange(of: settings.dictationShortcut) { model.configureDictationHotkey() }
-                Picker("Hotkey Behavior", selection: $settings.dictationMode) {
-                    ForEach(DictationMode.allCases) { Text($0.rawValue).tag($0) }
-                }
-                .disabled(!settings.dictationHotkeyEnabled)
-                if let error = model.hotkeyError { Text(error).foregroundStyle(.secondary) }
-
-                LabeledContent("Accessibility") {
-                    Text(model.dictationAccessibility ? "Allowed" : "Permission needed to paste")
-                }
-                if !model.dictationAccessibility {
-                    Text("Allow Listen in System Settings → Privacy & Security → Accessibility.")
+                Section("3. Allow Accessibility Access") {
+                    LabeledContent("Accessibility") {
+                        Text(model.dictationAccessibility ? "Allowed" : "Permission needed to paste")
+                    }
+                    Text("Enable Listen in System Settings → Privacy & Security → Accessibility, then return here.")
+                        .font(.caption)
                         .foregroundStyle(.secondary)
-                    Button("Check Permission", action: model.refreshDictationAccessibility)
+                    HStack {
+                        Button("Open Accessibility Settings…") {
+                            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+                                NSWorkspace.shared.open(url)
+                            }
+                        }
+                        Button("Check Again", action: model.refreshDictationAccessibility)
+                            .buttonStyle(.borderless)
+                    }
                 }
             }
             .tabItem { Label("Dictation", systemImage: "mic") }
             .onAppear { model.refreshDictationAccessibility() }
-            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-                model.refreshDictationAccessibility()
-            }
 
             Form {
-                Toggle("Read Apple Calendar", isOn: Binding(get: { settings.appleCalendar }, set: { value in
-                    Task { await model.calendar.setAppleEnabled(value) }
-                }))
-                TextField("Google Desktop OAuth Client ID", text: $settings.googleClientID)
-                    .onChange(of: settings.googleClientID) { model.calendar.resetGoogleClient() }
-                    .disabled(!settings.googleAccounts.isEmpty || model.calendar.busy)
-                if settings.googleAccounts.isEmpty {
-                    SecureField("Google OAuth Client Secret", text: $draft.googleSecret)
-                        .disabled(model.calendar.busy)
+                Section("Apple Calendar") {
+                    Toggle("Read Apple Calendar", isOn: Binding(get: { settings.appleCalendar }, set: { value in
+                        Task { await model.calendar.setAppleEnabled(value) }
+                    }))
                 }
-                TextField("Account Label", text: $draft.googleLabel, prompt: Text("Work, personal, or another name"))
-                Button("Connect Google Calendar…") {
-                    let label = draft.googleLabel.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !draft.googleSecret.isEmpty {
-                        guard saveSecret(draft.googleSecret, account: "google-client-secret") else { return }
-                        draft.googleSecret = ""
-                        model.calendar.resetGoogleClient()
-                    }
-                    Task { await model.calendar.connect(label: label); draft.googleLabel = "" }
-                }
-                .disabled(settings.googleClientID.isEmpty || draft.googleLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                          || model.calendar.busy)
-                ForEach(settings.googleAccounts) { account in
-                    HStack {
-                        Text(account.label)
-                        Spacer()
-                        Button("Disconnect") { Task { await model.calendar.disconnect(account) } }
+                Section("Google Calendar") {
+                    TextField("Google Desktop OAuth Client ID", text: $settings.googleClientID)
+                        .onChange(of: settings.googleClientID) { model.calendar.resetGoogleClient() }
+                        .disabled(!settings.googleAccounts.isEmpty || model.calendar.busy)
+                    if settings.googleAccounts.isEmpty {
+                        SecureField("Google OAuth Client Secret", text: $draft.googleSecret)
                             .disabled(model.calendar.busy)
                     }
-                }
-                if !settings.googleAccounts.isEmpty {
-                    Button("Refresh Google Calendars") { Task { await model.calendar.refresh() } }
-                        .disabled(model.calendar.refreshing)
+                    TextField("Account Label", text: $draft.googleLabel, prompt: Text("Work, personal, or another name"))
+                    Button("Connect Google Calendar…") {
+                        let label = draft.googleLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !draft.googleSecret.isEmpty {
+                            guard saveSecret(draft.googleSecret, account: "google-client-secret") else { return }
+                            draft.googleSecret = ""
+                            model.calendar.resetGoogleClient()
+                        }
+                        Task {
+                            await model.calendar.connect(label: label)
+                            draft.googleLabel = ""
+                        }
+                    }
+                    .disabled(settings.googleClientID.isEmpty || model.calendar.busy
+                              || draft.googleLabel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    ForEach(settings.googleAccounts) { account in
+                        HStack {
+                            Text(account.label)
+                            Spacer()
+                            Button("Disconnect") { Task { await model.calendar.disconnect(account) } }
+                                .disabled(model.calendar.busy)
+                        }
+                    }
+                    if !settings.googleAccounts.isEmpty {
+                        Button("Refresh Google Calendars") { Task { await model.calendar.refresh() } }
+                            .disabled(model.calendar.refreshing)
+                    }
                 }
                 if model.calendar.busy || model.calendar.refreshing { ProgressView().controlSize(.small) }
                 if let message = model.calendar.error { Text(message).foregroundStyle(.secondary) }
@@ -165,27 +197,29 @@ struct SettingsView: View {
                 }
                 if let message = draft.voiceprintMessage { Text(message).foregroundStyle(.secondary) }
             }
-            .tabItem { Label("People & Voiceprints", systemImage: "person.wave.2") }
-
-            Form {
-                Picker("Keep Raw Audio", selection: $settings.retention) {
-                    ForEach(AudioTTL.allCases) { Text($0.rawValue).tag($0) }
-                }
-                .onChange(of: settings.retention) { Task { await model.applyRetention() } }
-                Text("Notes and transcripts are kept when audio expires.").foregroundStyle(.secondary)
-            }
-            .tabItem { Label("Retention", systemImage: "clock") }
+            .tabItem { Label("People", systemImage: "person.wave.2") }
         }
         .formStyle(.grouped)
         .padding(12)
-        .frame(width: 660, height: 470)
+        .frame(width: 580)
+        .frame(minHeight: 400, idealHeight: 420, maxHeight: 480)
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            model.refreshDictationAccessibility()
+        }
         .task {
             await model.startup()
             model.settingsDraft.exportDraft = settings.exportFolder
         }
     }
 
+    private var canApplyExport: Bool {
+        let draft = model.settingsDraft.exportDraft
+        return !draft.isEmpty && draft != model.settings.exportFolder && model.exportError == nil
+            && !model.isRecording && !model.changingRecording
+    }
+
     private func applyExport() {
+        guard canApplyExport else { return }
         let draft = model.settingsDraft.exportDraft
         Task { await model.changeExport(draft) }
     }

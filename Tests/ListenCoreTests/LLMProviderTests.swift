@@ -55,6 +55,13 @@ struct LLMProviderTests {
     }
 
     @Test
+    func codexSearchesChatGPTBundledCLIDirectory() {
+        #expect(CodexCLIProvider.defaultSearchDirectories.contains(
+            "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin"
+        ))
+    }
+
+    @Test
     func codexUsesReadOnlyStdinAndReturnsLastAgentMessage() async throws {
         let runner = Runner(reply: """
             {"type":"thread.started"}

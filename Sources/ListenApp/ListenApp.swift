@@ -4,6 +4,7 @@ import SwiftUI
 @main
 @MainActor
 struct ListenApp: App {
+    @NSApplicationDelegateAdaptor(ListenAppDelegate.self) private var appDelegate
     private let model: AppModel
 
     init() {
@@ -13,11 +14,11 @@ struct ListenApp: App {
     }
 
     var body: some Scene {
-        WindowGroup("Listen", id: "workspace") {
+        Window("Listen", id: "workspace") {
             WorkspaceView(model: model)
         }
         .defaultSize(width: 1_040, height: 680)
-        .defaultLaunchBehavior(.suppressed)
+        .defaultLaunchBehavior(.presented)
 
         MenuBarExtra {
             ListenMenu(model: model)
@@ -40,6 +41,13 @@ struct ListenApp: App {
     }
 }
 
+private final class ListenAppDelegate: NSObject, NSApplicationDelegate {
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        // Recording and dictation controls remain available after closing the workspace.
+        false
+    }
+}
+
 private struct ListenMenu: View {
     let model: AppModel
     @Environment(\.openWindow) private var openWindow
@@ -51,29 +59,30 @@ private struct ListenMenu: View {
             Text("\(event.title) · \(event.startsAt.formatted(date: .omitted, time: .shortened))")
         }
         if model.isRecording {
-            Button("Stop Recording") { Task { await model.stop() } }
-                .disabled(model.changingRecording)
-        } else {
-            Button("Start Standard") { Task { await model.start(privacy: false) } }
-                .disabled(model.changingRecording)
-            Button("Start Privacy") { Task { await model.start(privacy: true) } }
-                .disabled(model.changingRecording)
-            if model.prompt != nil {
-                Button("Dismiss") { Task { await model.dismissPrompt() } }
+            Button("Stop Recording") {
+                Task {
+                    await model.stop()
+                    if model.error != nil { openWorkspace() }
+                }
             }
+            .disabled(model.changingRecording)
+        } else {
+            Button(model.privacyMode ? "Start Private Recording" : "Start Recording") {
+                Task {
+                    await model.start(privacy: model.privacyMode)
+                    if model.error != nil { openWorkspace() }
+                }
+            }
+            .disabled(model.changingRecording)
         }
         Divider()
-        Button(model.dictationState == .listening ? "Stop Dictation" : "Dictate") {
-            model.sendDictation(.menuToggle)
-        }
-        .disabled(model.dictationState == .transcribing)
-        if let status = model.dictationStatus { Text(status) }
-        Divider()
-        Button("Open Listen") {
-            openWindow(id: "workspace")
-            NSApp.activate(ignoringOtherApps: true)
-        }
+        Button("Open Listen", action: openWorkspace)
         SettingsLink()
-        if let error = model.error { Text(error) }
+        Button("Quit") { NSApp.terminate(nil) }
+    }
+
+    private func openWorkspace() {
+        NSApp.activate(ignoringOtherApps: true)
+        openWindow(id: "workspace")
     }
 }

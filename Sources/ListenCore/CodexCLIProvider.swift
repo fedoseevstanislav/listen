@@ -199,12 +199,18 @@ public struct CodexCLIProvider: LLMProvider {
         self.runner = runner ?? FoundationProcessRunner(timeout: timeout)
     }
 
+    static let defaultSearchDirectories = [
+        "/opt/homebrew/bin",
+        "/usr/local/bin",
+        "/usr/bin",
+        "/Applications/ChatGPT.app/Contents/Resources",
+        "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin",
+    ]
+
     public static func discoverExecutable(
         path: String = ProcessInfo.processInfo.environment["PATH"] ?? ""
     ) -> URL? {
-        let directories = path.split(separator: ":").map(String.init) + [
-            "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/Applications/ChatGPT.app/Contents/Resources",
-        ]
+        let directories = path.split(separator: ":").map(String.init) + defaultSearchDirectories
         return directories.filter { $0.hasPrefix("/") }.map {
             URL(fileURLWithPath: $0, isDirectory: true).appendingPathComponent("codex")
         }.first { FileManager.default.isExecutableFile(atPath: $0.path) }
