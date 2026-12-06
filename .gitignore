@@ -1,6 +1,7 @@
 # Swift & Xcode
 .build/
 .swiftpm/
+dist/
 DerivedData/
 *.xcodeproj/xcuserdata/
 *.xcworkspace/xcuserdata/

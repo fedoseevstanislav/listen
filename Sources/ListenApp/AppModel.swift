@@ -222,6 +222,8 @@ final class AppModel {
                 exportError = exportMessage(error)
                 initial = try StoragePaths(exportRoot: AppSettings.defaultExport)
             }
+            do { try AudioArchiveSweeper.sweepOrphanedTempAudio(in: initial) }
+            catch { self.error = "Listen could not remove leftover dictation audio." }
             await setStorage(initial)
         } catch {
             self.error = "Listen could not open its meeting storage."

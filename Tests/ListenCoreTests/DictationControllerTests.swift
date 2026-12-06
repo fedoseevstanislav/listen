@@ -7,6 +7,11 @@ import Testing
 struct DictationControllerTests {
     private enum FixtureError: Error { case transcription }
 
+    private final class EmptyPasteboardProvider: NSObject, NSPasteboardItemDataProvider {
+        func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem,
+                        provideDataForType type: NSPasteboard.PasteboardType) {}
+    }
+
     private actor Audio: DictationAudioCapturer {
         let url: URL
         let speech: Bool
@@ -99,6 +104,66 @@ struct DictationControllerTests {
     }
 
     @Test
+    func orphanSweepRemovesOnlyRegularWAVsInDictationDirectory() throws {
+        let fixture = TestPaths()
+        defer { fixture.remove() }
+        let paths = try fixture.make()
+        try AudioArchiveSweeper.sweepOrphanedTempAudio(in: paths)
+
+        let directory = paths.privateRoot.appendingPathComponent("dictation-tmp", isDirectory: true)
+        let nested = directory.appendingPathComponent("nested.wav", isDirectory: true)
+        let archive = paths.privateRoot.appendingPathComponent("audio", isDirectory: true)
+        let files = FileManager.default
+        for folder in [nested, archive, paths.exportRoot] {
+            try files.createDirectory(at: folder, withIntermediateDirectories: true)
+        }
+        let orphans = ["first.wav", "second.wav"].map { directory.appendingPathComponent($0) }
+        let archived = archive.appendingPathComponent("archived.wav")
+        let untouched = [archived, nested.appendingPathComponent("nested.wav"),
+                         directory.appendingPathComponent("fixture.txt"),
+                         paths.exportRoot.appendingPathComponent("exported.wav")]
+        let payload = Data("RIFF".utf8)
+        for url in orphans + untouched { try payload.write(to: url) }
+        let symlink = directory.appendingPathComponent("linked.wav")
+        try files.createSymbolicLink(at: symlink, withDestinationURL: archived)
+
+        try AudioArchiveSweeper.sweepOrphanedTempAudio(in: paths)
+
+        for url in orphans { #expect(!files.fileExists(atPath: url.path)) }
+        for url in untouched {
+            let bytes = try Data(contentsOf: url)
+            #expect(bytes == payload)
+        }
+        let destination = try files.destinationOfSymbolicLink(atPath: symlink.path)
+        #expect(destination == archived.path)
+    }
+
+    @Test
+    func orphanSweepRefusesRedirectedDictationDirectory() throws {
+        let fixture = TestPaths()
+        defer { fixture.remove() }
+        let paths = try fixture.make()
+        let files = FileManager.default
+        for folder in [paths.privateRoot, paths.exportRoot] {
+            try files.createDirectory(at: folder, withIntermediateDirectories: true)
+        }
+        let outside = paths.exportRoot.appendingPathComponent("outside.wav")
+        let payload = Data("RIFF".utf8)
+        try payload.write(to: outside)
+        let symlink = paths.privateRoot.appendingPathComponent("dictation-tmp")
+        try files.createSymbolicLink(at: symlink, withDestinationURL: paths.exportRoot)
+
+        do {
+            try AudioArchiveSweeper.sweepOrphanedTempAudio(in: paths)
+            Issue.record("Expected the sweep to reject a redirected directory")
+        } catch {
+            #expect(error as? StoragePathError == .redirectedDirectory)
+        }
+        let bytes = try Data(contentsOf: outside)
+        #expect(bytes == payload)
+    }
+
+    @Test
     func privateDictationBlocksCloudBeforeProviderReadOrTransportAndDeletesAudio() async throws {
         let fixture = TestPaths()
         defer { fixture.remove() }
@@ -152,6 +217,48 @@ struct DictationControllerTests {
         #expect(await inserter.recordingPresentDuringPaste == false)
         #expect(!FileManager.default.fileExists(atPath: audio.url.path))
         #expect(!FileManager.default.fileExists(atPath: paths.exportRoot.path))
+    }
+
+    @Test(.timeLimit(.minutes(1)), arguments: [false, true])
+    func privacyStaysLatchedUntilDictationEnds(whileSelectingProvider: Bool) async throws {
+        let fixture = TestPaths()
+        defer { fixture.remove() }
+        let audio = Audio(paths: try fixture.make())
+        let local = Provider()
+        let cloud = Provider(cloud: true)
+        let inserter = Inserter(wavURL: audio.url)
+        let startedSelecting = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let resumeSelection = AsyncStream<Void>.makeStream()
+        let controller = DictationController(audio: audio, textInserter: inserter, isPrivacyEnabled: { false }) { privacy in
+            if privacy { return STTDispatcher(provider: local) }
+            startedSelecting.continuation.yield(())
+            var resume = resumeSelection.stream.makeAsyncIterator()
+            _ = await resume.next()
+            return STTDispatcher(provider: cloud)
+        }
+
+        await controller.handle(.menuToggle, privacyMode: false)
+        if !whileSelectingProvider { await controller.privacyModeEnabled() }
+        await controller.handle(.menuToggle, privacyMode: false)
+        if whileSelectingProvider {
+            var selecting = startedSelecting.stream.makeAsyncIterator()
+            _ = await selecting.next()
+            await controller.privacyModeEnabled()
+        }
+        resumeSelection.continuation.finish()
+        await controller.waitForCompletion()
+
+        #expect(await controller.state == .idle)
+        #expect(await local.privacyModes == [true])
+        #expect(await cloud.reads == 0)
+        #expect(await inserter.texts == ["Recorded decision."])
+        #expect(!FileManager.default.fileExists(atPath: audio.url.path))
+
+        await controller.handle(.menuToggle, privacyMode: false)
+        await controller.handle(.menuToggle, privacyMode: false)
+        await controller.waitForCompletion()
+        #expect(await controller.state == .idle)
+        #expect(await cloud.privacyModes == [false])
     }
 
     @Test(.timeLimit(.minutes(1)))
@@ -272,6 +379,41 @@ struct DictationControllerTests {
                 #expect(result[1].string(forType: .string) == "Second item")
             }
         }
+    }
+
+    @Test
+    @MainActor
+    func skipsUnavailablePasteboardDataAndMarksTemporaryDictation() async throws {
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        let provider = EmptyPasteboardProvider()
+        let promised = NSPasteboard.PasteboardType("org.listen.tests.PromisedType")
+        let item = NSPasteboardItem()
+        let seededText = item.setString("Prior text", forType: .string)
+        let seededPromise = item.setDataProvider(provider, forTypes: [promised])
+        let seeded = board.writeObjects([item])
+        try #require(seededText && seededPromise && seeded)
+        let original = try #require(board.pasteboardItems?.first)
+        try #require(original.types.contains(promised))
+        #expect(original.data(forType: promised) == nil)
+
+        let transient = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
+        let autoGenerated = NSPasteboard.PasteboardType("org.nspasteboard.AutoGeneratedType")
+        var didPaste = false
+        let inserter = PasteboardTextInserter(pasteboard: board, preparePaste: {
+            {
+                let temporary = board.pasteboardItems?.first
+                #expect(temporary?.string(forType: .string) == "Dictated text")
+                #expect(temporary?.types.contains(transient) == true)
+                #expect(temporary?.types.contains(autoGenerated) == true)
+                didPaste = true
+            }
+        }, waitForPaste: {})
+        try await inserter.insert("Dictated text")
+        #expect(didPaste)
+        let restored = try #require(board.pasteboardItems?.first)
+        #expect(restored.types == [.string])
+        #expect(restored.string(forType: .string) == "Prior text")
     }
 
     @Test

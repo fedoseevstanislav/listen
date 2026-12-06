@@ -69,7 +69,7 @@ final class AppSettings {
         screenshotInterval = defaults.object(forKey: "screenshot_interval_sec") as? Double
             ?? ScreenShareMonitor.defaultInterval
         screenshotThreshold = defaults.object(forKey: "dhash_threshold") as? Int ?? ScreenShareMonitor.defaultThreshold
-        dictationHotkeyEnabled = defaults.object(forKey: "dictationHotkeyEnabled") as? Bool ?? true
+        dictationHotkeyEnabled = defaults.bool(forKey: "dictationHotkeyEnabled")
         dictationShortcut = defaults.data(forKey: "dictationShortcut").flatMap {
             try? JSONDecoder().decode(DictationShortcut.self, from: $0)
         } ?? .optionSpace
