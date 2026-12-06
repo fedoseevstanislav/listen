@@ -4,7 +4,8 @@ set -euo pipefail
 repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 configuration=release
 output="$repo_root/dist/Listen.app"
-sign_id=-
+sign_id="${LISTEN_CODESIGN_IDENTITY:-}"
+sign_explicit=false
 
 usage() {
     printf '%s\n' 'Usage: build-app.sh [--debug] [--output <path.app>] [--sign <identity>]'
@@ -24,8 +25,9 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         --sign)
-            [[ $# -ge 2 && -n "$2" ]] || die "--sign requires an identity"
+            [[ $# -ge 2 && -n "$2" && ( "$2" == "-" || "$2" != -* ) ]] || die "--sign requires an identity"
             sign_id=$2
+            sign_explicit=true
             shift
             ;;
         -h|--help) usage; exit 0 ;;
@@ -33,6 +35,16 @@ while [[ $# -gt 0 ]]; do
     esac
     shift
 done
+
+if [[ -z "$sign_id" ]] && ! "$sign_explicit"; then
+    default_local_identity="Listen Local Dev"
+    identities=$(security find-identity -v -p codesigning 2>/dev/null || true)
+    if [[ "$identities" == *"\"$default_local_identity\""* ]]; then
+        sign_id="$default_local_identity"
+    else
+        sign_id=-
+    fi
+fi
 
 output=${output%/}
 [[ "$output" == *.app ]] || die "--output must end in .app"

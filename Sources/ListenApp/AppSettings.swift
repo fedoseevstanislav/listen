@@ -6,6 +6,7 @@ enum SpeechEngine: String, CaseIterable, Identifiable {
     case assemblyAI = "AssemblyAI"
     case parakeet = "Parakeet Ultra"
     var id: Self { self }
+    var displayName: String { self == .parakeet ? "Parakeet Ultra (On-Device)" : rawValue }
 }
 
 enum NotesEngine: String, CaseIterable, Identifiable {
@@ -14,6 +15,14 @@ enum NotesEngine: String, CaseIterable, Identifiable {
     case localLLM = "Local LLM (Ollama)"
     case local = "Local notes only"
     var id: Self { self }
+    var displayName: String {
+        switch self {
+        case .codex: rawValue
+        case .compatible: "Custom AI API (OpenAI-Compatible)"
+        case .localLLM: "Local AI (This Mac Only)"
+        case .local: "Off (Manual Notes Only)"
+        }
+    }
 }
 
 @MainActor @Observable
@@ -26,6 +35,7 @@ final class AppSettings {
     private(set) var hasOpenAIKey = false
     var hasAssemblyAIKey: Bool { environmentAssemblyAIKey != nil || hasSavedAssemblyAIKey }
     var notesEngine: NotesEngine { didSet { defaults.set(notesEngine.rawValue, forKey: "notesEngine") } }
+    var autoEnhanceNotes: Bool { didSet { defaults.set(autoEnhanceNotes, forKey: "autoEnhanceNotes") } }
     var defaultPrivacy: Bool { didSet { defaults.set(defaultPrivacy, forKey: "defaultPrivacy") } }
     var exportFolder: String { didSet { defaults.set(exportFolder, forKey: "exportFolder") } }
     var retention: AudioTTL { didSet { defaults.set(retention.rawValue, forKey: "retention") } }
@@ -66,6 +76,7 @@ final class AppSettings {
         self.defaults = defaults
         speechEngine = defaults.string(forKey: "speechEngine").flatMap(SpeechEngine.init(rawValue:)) ?? .assemblyAI
         notesEngine = defaults.string(forKey: "notesEngine").flatMap(NotesEngine.init(rawValue:)) ?? .codex
+        autoEnhanceNotes = defaults.object(forKey: "autoEnhanceNotes") as? Bool ?? true
         defaultPrivacy = defaults.bool(forKey: "defaultPrivacy")
         exportFolder = defaults.string(forKey: "exportFolder") ?? Self.defaultExport.path
         retention = defaults.string(forKey: "retention").flatMap(AudioTTL.init(rawValue:)) ?? .quarter

@@ -6,6 +6,7 @@ struct WorkspaceView: View {
     @Bindable var model: AppModel
     @FocusState private var focusedTitle: MeetingID?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.openSettings) private var openSettings
 
     init(model: AppModel) {
         self.model = model
@@ -13,6 +14,8 @@ struct WorkspaceView: View {
 
     var body: some View {
         let chatBlocked = model.currentDocument.map { model.aiBlocked(for: $0) } ?? false
+        let chatOff = model.currentDocument.map { model.aiDisabledLocalOnly(for: $0) } ?? false
+        let chatUnavailable = chatBlocked || chatOff
         NavigationSplitView {
             sidebar
         } detail: {
@@ -39,7 +42,7 @@ struct WorkspaceView: View {
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .clipped()
-                    if model.showChat && !chatBlocked {
+                    if model.showChat && !chatUnavailable {
                         Divider()
                         TranscriptChat(model: model, document: document)
                             .id(document.manifest.meetingID)
@@ -58,14 +61,15 @@ struct WorkspaceView: View {
                         }
                         .toggleStyle(.button)
                         .labelStyle(.iconOnly)
-                        .help("Transcript")
+                        .help(model.showTranscript ? "Hide the transcript" : "Show the transcript")
                         Toggle(isOn: $model.showChat) {
                             Label("Chat", systemImage: "bubble.left")
                         }
                         .toggleStyle(.button)
                         .labelStyle(.iconOnly)
-                        .help("Chat with Transcript")
-                        .disabled(chatBlocked)
+                        .disabled(chatUnavailable)
+                        .help(chatBlocked ? "Cloud AI is blocked for this private meeting"
+                              : chatOff ? "Choose an AI engine in Settings to use chat" : "Ask questions about this meeting")
                     }
                 }
                 ToolbarItem {
@@ -82,10 +86,20 @@ struct WorkspaceView: View {
                     }
                     .toggleStyle(.button)
                     .disabled(model.isRecording || model.changingRecording)
+                    .help(model.privacyModeHelp)
                 }
-                if model.recordingMeetingID != nil {
+                if model.isRecording {
                     ToolbarItem(placement: .primaryAction) {
-                        RecordingHUD(model: model)
+                        HStack(spacing: 8) {
+                            RecordingHUD(model: model)
+                            if let warning = recordingWarning {
+                                Label(warning.title, systemImage: "exclamationmark.triangle.fill")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(.orange)
+                                    .fixedSize()
+                                    .help(warning.help)
+                            }
+                        }
                     }
                 }
                 ToolbarItemGroup(placement: .primaryAction) {
@@ -103,7 +117,8 @@ struct WorkspaceView: View {
                         }
                         .labelStyle(.titleAndIcon)
                         .disabled(model.changingRecording)
-                        .help(model.isPaused ? "Resume Recording" : "Pause Recording")
+                        .help(model.changingRecording ? "Wait for the recording change to finish"
+                              : model.isPaused ? "Resume recording in this meeting" : "Pause capture without ending the meeting")
                     }
                     Button {
                         Task {
@@ -119,7 +134,7 @@ struct WorkspaceView: View {
                         tint: model.isRecording ? Color(red: 0.78, green: 0.10, blue: 0.14) : .accentColor
                     ))
                     .disabled(model.changingRecording)
-                    .help(status)
+                    .help(model.isRecording ? model.stopRecordingHelp : model.startRecordingHelp)
                 }
             }
         }
@@ -136,18 +151,20 @@ struct WorkspaceView: View {
             set: { if !$0 { model.pendingDeleteMeeting = nil } }
         ), presenting: model.pendingDeleteMeeting) { meeting in
             Button("Cancel", role: .cancel) {}
+                .help("Keep this meeting and its audio")
             Button("Delete Meeting", role: .destructive) {
                 Task { await model.deleteMeeting(meeting) }
             }
             .disabled(!model.canDeleteMeeting(meeting))
+            .help("Permanently delete the meeting and its saved audio")
         } message: { meeting in
             Text("Permanently delete “\(meeting.title)” and its local audio archive?")
         }
         .onChange(of: focusedTitle) { previous, _ in
             if let previous { model.submitTitle(for: previous) }
         }
-        .onChange(of: chatBlocked) { _, blocked in
-            if blocked { model.showChat = false }
+        .onChange(of: chatUnavailable) { _, unavailable in
+            if unavailable { model.showChat = false }
         }
     }
 
@@ -175,7 +192,8 @@ struct WorkspaceView: View {
                             }
                             .buttonStyle(.plain)
                             .disabled(model.isRecording || model.changingRecording)
-                            .help("Click to start recording")
+                            .help(model.isRecording || model.changingRecording ? model.startRecordingHelp
+                                  : "Start recording this calendar meeting")
                         }
                     }
                 }
@@ -203,15 +221,19 @@ struct WorkspaceView: View {
                         }
                         .padding(.vertical, 3)
                         .tag(meeting.meetingID)
+                        .help("Open this meeting")
                         .contextMenu {
                             Button("Reveal in Finder") {
                                 guard let url = model.directory(for: meeting) else { return }
                                 NSWorkspace.shared.activateFileViewerSelecting([url])
                             }
+                            .help("Show this meeting’s folder in Finder")
                             Button("Delete Meeting…", role: .destructive) {
                                 model.pendingDeleteMeeting = meeting
                             }
                             .disabled(!model.canDeleteMeeting(meeting))
+                            .help(model.canDeleteMeeting(meeting) ? "Review and confirm deletion of this meeting"
+                                  : "Wait for the recording or deletion to finish")
                         }
                     }
                 }
@@ -236,6 +258,7 @@ struct WorkspaceView: View {
             }
             .buttonStyle(RecordingButtonStyle())
             .disabled(model.isRecording || model.changingRecording)
+            .help(model.startRecordingHelp)
             setupChecklist
         }
         .padding(24)
@@ -245,7 +268,7 @@ struct WorkspaceView: View {
     private var setupChecklist: some View {
         let settings = model.settings
         let transcriptionReady = settings.speechEngine == .parakeet || model.hasAssemblyAIKey
-        let transcriptionStatus = settings.speechEngine == .parakeet ? "On-device Parakeet Ultra" : "AssemblyAI configured"
+        let transcriptionStatus = settings.speechEngine == .parakeet ? settings.speechEngine.displayName : "AssemblyAI configured"
         let dictationEnabled = settings.dictationHotkeyEnabled
         let calendarCount = settings.googleAccounts.count + (settings.appleCalendar ? 1 : 0)
 
@@ -258,7 +281,9 @@ struct WorkspaceView: View {
             } actions: {
                 if !transcriptionReady {
                     SettingsLink { Text("Add Key…") }
-                    Button("Use Local", action: model.useLocalParakeet)
+                        .help("Open Listen Settings to add an AssemblyAI key")
+                    Button("Use On-Device", action: model.useLocalParakeet)
+                        .help("Use Parakeet Ultra for on-device transcription")
                 }
             }
             Divider()
@@ -267,6 +292,7 @@ struct WorkspaceView: View {
             } actions: {
                 if !dictationEnabled || model.hotkeyError != nil || !model.dictationAccessibility {
                     SettingsLink { Text("Set Up…") }
+                        .help("Open Listen Settings to configure dictation")
                 }
             }
             Divider()
@@ -276,6 +302,7 @@ struct WorkspaceView: View {
             } actions: {
                 if calendarCount == 0 {
                     SettingsLink { Text("Connect…") }
+                        .help("Open Listen Settings to connect a calendar")
                 }
             }
         }
@@ -327,14 +354,17 @@ struct WorkspaceView: View {
                 Spacer()
                 if let url = systemSettingsURL(for: warning) {
                     Button("Open Settings…") { NSWorkspace.shared.open(url) }
+                        .help("Open the relevant macOS permission settings")
                 } else if opensListenSettings || warning.localizedCaseInsensitiveContains("in Settings")
                             || warning.localizedCaseInsensitiveContains("AssemblyAI credential") {
                     SettingsLink { Text("Open Settings…") }
+                        .help("Open Listen Settings")
                 }
                 if let dismiss {
                     Button("Dismiss", systemImage: "xmark", action: dismiss)
                         .labelStyle(.iconOnly)
                         .buttonStyle(.borderless)
+                        .help("Dismiss this message")
                 }
             }
             .font(.callout)
@@ -359,18 +389,12 @@ struct WorkspaceView: View {
         return URL(string: securityPane)
     }
 
-    private var status: String {
-        if model.changingRecording {
-            return model.captureState == .finalizing ? "Finishing" : "Please wait"
-        }
-        if model.isPaused { return "Paused" }
+    private var recordingWarning: (title: String, help: String)? {
         switch model.captureState {
-        case .idle: return "Ready"
-        case .armed: return "Ready to start"
-        case .recordingTap, .recordingSCKit: return "Recording"
-        case .reconnectingTap: return "Reconnecting audio"
-        case .degradedMicOnly: return "Microphone only"
-        case .finalizing: return "Finishing"
+        case .reconnectingTap: return ("Reconnecting audio", "Listen is trying to restore system audio")
+        case .degradedMicOnly: return ("Microphone only", "System audio is unavailable. Listen is recording the microphone")
+        case .finalizing: return ("Finishing", "Listen is saving the recording and finishing the transcript")
+        default: return nil
         }
     }
 
@@ -379,11 +403,13 @@ struct WorkspaceView: View {
             HStack(spacing: 10) {
                 Image(systemName: prompt.event == nil ? "mic" : "calendar")
                     .foregroundStyle(.secondary)
-                Text(prompt.title).font(.callout.weight(.medium)).lineLimit(1)
+                Text(model.promptTitle ?? prompt.title).font(.callout.weight(.medium)).lineLimit(1)
                 Spacer()
                 Button("Start Recording") { Task { await model.start(privacy: model.privacyMode) } }
                     .buttonStyle(.borderedProminent)
+                    .help(model.startRecordingHelp)
                 Button("Dismiss") { Task { await model.dismissPrompt() } }
+                    .help("Dismiss this recording suggestion")
             }
             .disabled(model.changingRecording)
             .padding(.horizontal, 16)
@@ -404,15 +430,40 @@ struct WorkspaceView: View {
                 .textFieldStyle(.plain)
                 .focused($focusedTitle, equals: document.manifest.meetingID)
                 .disabled(!model.canEditTitle(for: document))
+                .help("Edit the title of this meeting")
                 .onSubmit { model.submitTitle(for: document.manifest.meetingID) }
-                Text(document.manifest.startedAt.formatted(date: .long, time: .shortened))
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    Text(document.manifest.startedAt.formatted(date: .long, time: .shortened))
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    if document.manifest.privacyMode {
+                        Label("Private Meeting", systemImage: "lock.fill")
+                            .font(.caption.weight(.medium))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(.quaternary, in: Capsule())
+                            .help("This meeting uses on-device transcription and local-only storage")
+                    }
+                }
+                if model.aiBlocked(for: document) {
+                    HStack(spacing: 8) {
+                        Text("Private meeting · Cloud AI blocked")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Button("Enable Local AI…") {
+                            model.settingsDraft.selectedTab = .engines
+                            openSettings()
+                        }
+                        .controlSize(.small)
+                        .help("Open Engines settings to enable local AI for private meetings")
+                    }
+                }
             }
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 10) { editorActions(document) }
                 VStack(alignment: .leading, spacing: 6) { editorActions(document) }
             }
+            SpeakerStatusBanner(model: model, document: document, offersReidentification: true)
             if !document.screenshotURLs.isEmpty || (model.canControlScreenCapture(for: document)
                 && (model.screenShareDetected || model.manualShareOverride)) {
                 screenshots(document)
@@ -421,7 +472,7 @@ struct WorkspaceView: View {
             HStack {
                 Text("Notes").font(.headline)
                 Spacer()
-                copyButton(copied: $document.copiedNotes) { document.notes }
+                copyButton(copied: $document.copiedNotes, contentName: "notes") { document.notes }
                     .disabled(document.notes.isEmpty)
             }
             ZStack(alignment: .topLeading) {
@@ -437,11 +488,20 @@ struct WorkspaceView: View {
                     .scrollContentBackground(.hidden)
                     .accessibilityLabel("Meeting notes")
                     .disabled(model.captureState == .finalizing)
+                    .help("Write or edit notes for this meeting")
             }
         }
         .padding(.horizontal, 36)
         .padding(.vertical, 24)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .sheet(isPresented: Binding(
+            get: { document.audioSampleDraft != nil },
+            set: { if !$0 { model.closeAudioSamples(in: document) } }
+        )) {
+            if let draft = document.audioSampleDraft {
+                AudioSamplesSheet(model: model, document: document, draft: draft)
+            }
+        }
     }
 
     @ViewBuilder
@@ -451,42 +511,58 @@ struct WorkspaceView: View {
                 Task { await model.continueMeeting(document) }
             }
             .controlSize(.small)
-            .disabled(document.reanalyzing || document.editingSpeaker)
+            .disabled(document.reanalyzing || document.editingSpeaker || document.savingVoiceSample)
+            .help(document.reanalyzing || document.editingSpeaker || document.savingVoiceSample
+                  ? "Wait for the current speaker change to finish" : "Append a new recording to this meeting")
         }
         Button("Enhance Notes", systemImage: "sparkles") {
             Task { await model.enhance(document) }
         }
         .controlSize(.small)
         .disabled(!model.canEnhance(document))
-        if model.aiBlocked(for: document) {
-            Label("Cloud AI blocked", systemImage: "lock.fill").font(.caption).foregroundStyle(.secondary)
-        } else if model.aiDisabledLocalOnly(for: document) {
-            Label("Local notes only", systemImage: "note.text").font(.caption).foregroundStyle(.secondary)
+        .help(enhanceHelp(for: document))
+        if model.aiDisabledLocalOnly(for: document) {
+            Label(NotesEngine.local.displayName, systemImage: "note.text").font(.caption).foregroundStyle(.secondary)
+        }
+        if document.previousNotesBeforeEnhance != nil {
+            Button("Restore Original", systemImage: "arrow.uturn.backward") {
+                model.restoreOriginalNotes(in: document)
+            }
+            .controlSize(.small)
+            .disabled(document.enhancing)
+            .help("Restore your notes from before AI enhancement")
         }
         if document.enhancing { ProgressView().controlSize(.small) }
-        if model.canReanalyzeSpeakers(for: document) {
-            Button("Re-analyze Speakers", systemImage: "arrow.clockwise") {
-                Task { await model.reanalyzeSpeakers(for: document) }
+        if document.manifest.endedAt != nil {
+            if document.hasAudioArchive {
+                Button("Audio & Samples", systemImage: "waveform") { model.openAudioSamples(in: document) }
+                    .controlSize(.small)
+                    .disabled(!model.canUseMeetingAudio(in: document))
+                    .help("Play saved meeting audio and select any clip as a voice sample")
             }
-            .buttonStyle(.borderless)
-            .controlSize(.small)
-            .disabled(document.reanalyzing || document.editingSpeaker)
-            if document.reanalyzing {
-                ProgressView().controlSize(.small).accessibilityLabel("Re-analyzing speakers")
-            }
+            ReidentifySpeakersButton(model: model, document: document)
         }
         if model.canControlScreenCapture(for: document) {
             screenCaptureMenu
         }
     }
 
+    private func enhanceHelp(for document: MeetingDocument) -> String {
+        if document.enhancing { return "Listen is enhancing your notes" }
+        if model.aiBlocked(for: document) { return "Enable local AI in Settings to enhance private notes" }
+        if model.aiDisabledLocalOnly(for: document) { return "Choose an AI engine in Settings to enhance notes" }
+        if !model.canEnhance(document) { return "Add notes or a transcript before enhancing" }
+        return "Use AI to enhance your notes with context from the transcript"
+    }
+
     private var screenCaptureMenu: some View {
         Menu {
-            screenCaptureOption("Auto (on screen share)", forced: false)
-            screenCaptureOption("Always capture display changes", forced: true)
+            screenCaptureOption("Auto (when sharing screen)", forced: false)
+            screenCaptureOption("Always capture screen changes", forced: true)
             if !model.screenshotAccess {
                 Divider()
                 Button("Allow Screen Recording…", action: model.requestScreenshotAccess)
+                    .help("Request macOS permission to capture screenshots")
             }
         } label: {
             Label("Screen Capture", systemImage: "display")
@@ -504,6 +580,7 @@ struct WorkspaceView: View {
             if model.manualShareOverride == forced { Label(title, systemImage: "checkmark") }
             else { Text(title) }
         }
+        .help(forced ? "Save screenshots when the display changes" : "Save screenshots during detected screen sharing")
     }
 
     private func screenshots(_ document: MeetingDocument) -> some View {
@@ -555,7 +632,7 @@ struct WorkspaceView: View {
                 HStack {
                     Text(isActiveMeeting ? "Live Transcript" : "Transcript").font(.headline)
                     Spacer(minLength: 4)
-                    copyButton(copied: $document.copiedTranscript) {
+                    copyButton(copied: $document.copiedTranscript, contentName: "transcript") {
                         paragraphs.map { "\($0.speaker): \($0.text)" }.joined(separator: "\n\n")
                     }
                     .disabled(paragraphs.isEmpty)
@@ -566,7 +643,7 @@ struct WorkspaceView: View {
                         }
                         .buttonStyle(.borderless)
                         .controlSize(.small)
-                        .help("Jump to Latest")
+                        .help("Jump to the latest transcript text")
                     }
                 }
                 if document.turns.isEmpty {
@@ -577,7 +654,13 @@ struct WorkspaceView: View {
                         LazyVStack(alignment: .leading, spacing: 14) {
                             ForEach(paragraphs) { paragraph in
                                 VStack(alignment: .leading, spacing: 4) {
-                                    speakerMenu(for: paragraph, in: document)
+                                    HStack(spacing: 5) {
+                                        speakerMenu(for: paragraph, in: document)
+                                        if document.manifest.endedAt != nil,
+                                           document.availableAudioTracks.contains(paragraph.track) {
+                                            inlinePlayback(for: paragraph, in: document)
+                                        }
+                                    }
                                     Text(paragraph.text).lineSpacing(3)
                                 }
                             }
@@ -619,21 +702,44 @@ struct WorkspaceView: View {
         .padding(18)
         .frame(maxHeight: .infinity, alignment: .topLeading)
         .alert("New Person", isPresented: Binding(
-            get: { document.newPersonCluster != nil },
-            set: { if !$0 { document.newPersonCluster = nil } }
-        )) {
+            get: { document.newPersonAction != nil },
+            set: { if !$0 { document.newPersonAction = nil } }
+        ), presenting: document.newPersonAction) { action in
             TextField("Name", text: $document.newPersonName)
+                .help("Enter the name for the new People profile")
             Button("Cancel", role: .cancel) {}
-            Button("Assign") {
-                guard let cluster = document.newPersonCluster else { return }
+                .help("Close without creating a profile")
+            Button(newPersonButtonTitle(for: action)) {
                 let name = document.newPersonName
-                Task { await model.labelSpeaker(cluster, in: document, newName: name) }
+                Task {
+                    switch action {
+                    case .assignSpeaker(let cluster):
+                        await model.labelSpeaker(cluster, in: document, newName: name)
+                    case .saveSample(let selection):
+                        await model.saveMeetingSample(selection, target: .newPerson, name: name, in: document)
+                    }
+                }
             }
             .disabled(document.newPersonName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .help(newPersonHelp(for: action))
         }
     }
 
-    private func copyButton(copied: Binding<Bool>, text: @escaping () -> String) -> some View {
+    private func newPersonButtonTitle(for action: NewMeetingPersonAction) -> String {
+        switch action {
+        case .assignSpeaker: "Assign"
+        case .saveSample: "Save Sample"
+        }
+    }
+
+    private func newPersonHelp(for action: NewMeetingPersonAction) -> String {
+        switch action {
+        case .assignSpeaker: "Create a profile and assign this speaker to it"
+        case .saveSample: "Create a profile and save this turn to it as a voice sample"
+        }
+    }
+
+    private func copyButton(copied: Binding<Bool>, contentName: String, text: @escaping () -> String) -> some View {
         Button(copied.wrappedValue ? "Copied" : "Copy",
                systemImage: copied.wrappedValue ? "checkmark" : "doc.on.doc") {
             NSPasteboard.general.clearContents()
@@ -647,6 +753,7 @@ struct WorkspaceView: View {
         .buttonStyle(.borderless)
         .controlSize(.small)
         .disabled(copied.wrappedValue)
+        .help(copied.wrappedValue ? "Copied to the clipboard" : "Copy \(contentName) to the clipboard")
     }
 
     private func scrollToLatest(_ proxy: ScrollViewProxy) {
@@ -667,26 +774,79 @@ struct WorkspaceView: View {
         }
     }
 
+    private func inlinePlayback(for paragraph: TranscriptParagraph, in document: MeetingDocument) -> some View {
+        let isPlaying = model.audioPlayer.activeParagraphID == paragraph.id
+        return Button(isPlaying ? "Stop playback" : "Play this turn's audio",
+                      systemImage: isPlaying ? "stop.fill" : "play.fill") {
+            model.playMeetingClip(.init(track: paragraph.track, startSec: paragraph.startSec, endSec: paragraph.endSec),
+                                  in: document, paragraphID: paragraph.id)
+        }
+        .labelStyle(.iconOnly)
+        .buttonStyle(.borderless)
+        .controlSize(.small)
+        .disabled(!model.canUseMeetingAudio(in: document))
+        .help(isPlaying ? "Stop playback" : "Play this turn's audio")
+    }
+
     private func speakerMenu(for paragraph: TranscriptParagraph, in document: MeetingDocument) -> some View {
-        Menu(paragraph.speaker) {
+        let others = model.people.filter { !$0.isSelf }
+        return Menu {
             Button("This is Me") {
                 Task { await model.labelSpeaker(paragraph.speakerGroup, in: document) }
             }
-            ForEach(model.people.filter { !$0.isSelf }) { person in
+            .help("Assign this speaker to your Me profile")
+            ForEach(others) { person in
                 Button(person.displayName) {
                     Task { await model.labelSpeaker(paragraph.speakerGroup, in: document, person: person) }
                 }
+                .help("Assign this speaker to \(person.displayName)")
             }
             Button("New Person…") {
                 document.newPersonName = ""
-                document.newPersonCluster = paragraph.speakerGroup
+                document.newPersonAction = .assignSpeaker(paragraph.speakerGroup)
+            }
+            .help("Create a People profile and assign this speaker to it")
+            if document.manifest.endedAt != nil, document.availableAudioTracks.contains(paragraph.track),
+               paragraph.endSec - paragraph.startSec >= VoiceprintStore.minSpeechDuration {
+                Divider()
+                let selection = MeetingAudioSelection(track: paragraph.track, startSec: paragraph.startSec,
+                                                      endSec: paragraph.endSec)
+                Menu("Add Turn as Voice Sample") {
+                    Button("This is Me") {
+                        Task { await model.saveMeetingSample(selection, target: .me, in: document) }
+                    }
+                    .help("Save this turn to your Me profile")
+                    ForEach(others) { person in
+                        Button(person.displayName) {
+                            Task { await model.saveMeetingSample(selection, target: .person(person.id), in: document) }
+                        }
+                        .help("Save this turn to \(person.displayName)’s profile")
+                    }
+                    Button("New Person…") {
+                        document.newPersonName = ""
+                        document.newPersonAction = .saveSample(selection)
+                    }
+                    .help("Create a People profile from this voice sample")
+                }
+                .disabled(!model.canSaveMeetingSample(in: document))
+                .help("Save audio from this turn to improve speaker identification")
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Text(paragraph.speaker)
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 8, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
             }
         }
         .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
         .fixedSize()
         .font(.caption.weight(.semibold))
-        .disabled(!model.canLabelSpeakers || document.editingSpeaker || document.reanalyzing
+        .disabled(!model.canLabelSpeakers || document.editingSpeaker || document.reanalyzing || document.savingVoiceSample
                   || (document.manifest.endedAt == nil && model.changingRecording))
+        .help("Click to assign a speaker name or save this turn as a voice sample")
     }
 }
 
@@ -746,35 +906,40 @@ private struct RecordingHUD: View {
         let timer = String(format: "%02d:%02d", seconds / 60, seconds % 60)
         let level = max(model.micLevel, model.systemLevel)
         let paused = model.isPaused
+        let finishing = model.captureState == .finalizing
         HStack(spacing: 8) {
-            Circle().fill(paused ? Color.secondary : .red)
-                .frame(width: 8, height: 8)
-                .opacity(paused || reduceMotion ? 1 : 0.74 + 0.26 * cos(elapsed * .pi * 1.6))
+            if !finishing {
+                Circle().fill(paused ? Color.secondary : .red)
+                    .frame(width: 8, height: 8)
+                    .opacity(paused || reduceMotion ? 1 : 0.74 + 0.26 * cos(elapsed * .pi * 1.6))
+            }
             Text(timer).font(.system(.callout, design: .monospaced).weight(.semibold))
                 .frame(minWidth: 42)
                 .fixedSize()
-            Group {
-                if paused {
-                    Text("Paused").font(.caption.weight(.medium)).foregroundStyle(.secondary)
-                } else {
-                    HStack(spacing: 2) {
-                        ForEach(Self.barWeights.indices, id: \.self) { index in
-                            let motion = reduceMotion ? 1 : 0.76 + 0.24 * sin(elapsed * 17 + Double(index) * 1.7)
-                            Capsule().fill(.red)
-                                .frame(width: 3, height: 3 + 13 * Self.barWeights[index] * level * motion)
+            if !finishing {
+                Group {
+                    if paused {
+                        Text("Paused").font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                    } else {
+                        HStack(spacing: 2) {
+                            ForEach(Self.barWeights.indices, id: \.self) { index in
+                                let motion = reduceMotion ? 1 : 0.76 + 0.24 * sin(elapsed * 17 + Double(index) * 1.7)
+                                Capsule().fill(.red)
+                                    .frame(width: 3, height: 3 + 13 * Self.barWeights[index] * level * motion)
+                            }
                         }
+                        .animation(reduceMotion ? nil : .linear(duration: 0.07), value: elapsed)
                     }
-                    .animation(reduceMotion ? nil : .linear(duration: 0.07), value: elapsed)
                 }
+                .frame(width: 42, height: 16)
             }
-            .frame(width: 42, height: 16)
         }
         .padding(.horizontal, 9)
         .padding(.vertical, 5)
-        .background((paused ? Color.secondary : .red).opacity(0.09), in: Capsule())
+        .background((paused || finishing ? Color.secondary : .red).opacity(0.09), in: Capsule())
         .fixedSize()
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(paused ? "Paused" : "Recording")
+        .accessibilityLabel(finishing ? "Recording duration" : paused ? "Paused" : "Recording")
         .accessibilityValue(Text(timer))
     }
 }
@@ -792,6 +957,7 @@ private struct TranscriptChat: View {
                     Button("Clear") { document.chat.removeAll() }
                         .buttonStyle(.borderless)
                         .controlSize(.small)
+                        .help("Clear this meeting’s chat")
                 }
             }
             if model.aiDisabledLocalOnly(for: document) {
@@ -821,8 +987,11 @@ private struct TranscriptChat: View {
                 }
                 HStack {
                     TextField("Ask about this meeting", text: $document.chatQuestion).onSubmit(send)
+                        .help("Enter a question about this meeting")
                     if document.asking { ProgressView().controlSize(.small) }
-                    Button("Send", action: send).disabled(document.asking || document.chatQuestion.isEmpty)
+                    Button("Send", action: send)
+                        .disabled(document.asking || document.chatQuestion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .help(document.asking ? "Wait for the current answer" : "Send your question about this meeting")
                 }
             }
         }
