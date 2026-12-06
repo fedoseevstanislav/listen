@@ -26,6 +26,8 @@ final class MeetingDocument {
     var turns: [TranscriptTurn]
     var followLiveTranscript = true
     var screenshotURLs: [URL]
+    var copiedNotes = false
+    var copiedTranscript = false
     var chat: [ChatMessage] = []
     var chatQuestion = ""
     var asking = false
@@ -63,6 +65,8 @@ final class AppModel {
     var showTranscript = false
     var showChat = false
     private(set) var meetings: [MeetingManifest] = []
+    var meetingSearchQuery = ""
+    var pendingDeleteMeeting: MeetingManifest?
     private(set) var prompt: MeetingPrompt?
     private(set) var captureState: CaptureStateMachine.State = .idle
     var selectedID: MeetingID?
@@ -126,6 +130,7 @@ final class AppModel {
     private var store: MeetingStore?
     private var engine: AudioCaptureEngine?
     private var documents: [MeetingID: MeetingDocument] = [:]
+    private var deletingMeetingIDs: Set<MeetingID> = []
     private var activeID: MeetingID?
     @ObservationIgnored private var detector: CallDetector?
     @ObservationIgnored private var pipeline: Task<Void, Never>?
@@ -177,6 +182,12 @@ final class AppModel {
         case .transcribing: return "Transcribing dictation…"
         case .error(let message): return message
         }
+    }
+
+    func dismissDictationError() {
+        guard let message = dictationError else { return }
+        dictationError = nil
+        Task { await dictation?.dismissError(message) }
     }
 
     func canControlScreenCapture(for document: MeetingDocument) -> Bool {
@@ -346,12 +357,13 @@ final class AppModel {
         }
         do {
             let updated = try validatedExport(value)
+            let previousDraft = settingsDraft.exportDraft
             changingRecording = true
             defer { changingRecording = false }
             for document in documents.values { await persistNotes(document) }
             await setStorage(updated)
             settings.exportFolder = updated.exportRoot.path
-            if settingsDraft.exportDraft == value {
+            if settingsDraft.exportDraft == previousDraft {
                 settingsDraft.exportDraft = settings.exportFolder
             }
             exportError = nil
@@ -398,6 +410,7 @@ final class AppModel {
         documents.removeAll()
         meetings.removeAll()
         selectedID = nil
+        pendingDeleteMeeting = nil
         do { try await store.recoverInterruptedMeetings() }
         catch { self.error = "An interrupted meeting could not be recovered." }
         await refreshMeetings()
@@ -418,7 +431,7 @@ final class AppModel {
 
     func select(_ id: MeetingID?) async {
         selectedID = id
-        guard let id else { return }
+        guard let id, !deletingMeetingIDs.contains(id) else { return }
         if let document = documents[id] {
             refreshAudioArchive(for: document)
             return
@@ -427,27 +440,69 @@ final class AppModel {
               let manifest = meetings.first(where: { $0.meetingID == id }) else { return }
         do {
             guard let details = try await store.details(for: id, privacyMode: manifest.privacyMode) else { return }
-            guard self.store === store else { return }
+            guard self.store === store, !deletingMeetingIDs.contains(id),
+                  meetings.contains(where: { $0.meetingID == id }) else { return }
             let document = documents[id] ?? MeetingDocument(manifest: details.manifest, notes: details.notes,
                 turns: details.turns, screenshotURLs: details.screenshotURLs)
             documents[id] = document
             refreshAudioArchive(for: document)
         } catch {
+            guard !deletingMeetingIDs.contains(id), meetings.contains(where: { $0.meetingID == id }) else { return }
             self.error = "The meeting could not be opened."
         }
+    }
+
+    func directory(for manifest: MeetingManifest) -> URL? {
+        guard let paths else { return nil }
+        let url = paths.meetingDirectory(id: manifest.meetingID, privacyMode: manifest.privacyMode)
+        return try? paths.validatedDirectory(url)
+    }
+
+    func canDeleteMeeting(_ manifest: MeetingManifest) -> Bool {
+        activeID != manifest.meetingID && !changingRecording && !deletingMeetingIDs.contains(manifest.meetingID)
+    }
+
+    func deleteMeeting(_ manifest: MeetingManifest) async {
+        guard canDeleteMeeting(manifest), let store else { return }
+        let id = manifest.meetingID
+        let voiceprints = voiceprints
+        deletingMeetingIDs.insert(id)
+        defer { deletingMeetingIDs.remove(id) }
+        do {
+            try await store.deleteMeeting(id: id, privacyMode: manifest.privacyMode)
+        } catch {
+            self.error = "The meeting could not be deleted."
+            return
+        }
+        if self.store === store {
+            noteWrites.removeValue(forKey: id)?.cancel()
+            titleWrites.removeValue(forKey: id)?.cancel()
+            documents.removeValue(forKey: id)
+            meetings.removeAll { $0.meetingID == id }
+            if selectedID == id { selectedID = nil }
+            await refreshMeetings()
+        }
+        do { try await voiceprints?.removeArchiveRecord(for: id) }
+        catch { self.error = "The meeting was deleted. Its audio retention record could not be removed." }
     }
 
     func start(privacy: Bool) async {
         await beginRecording(privacy: privacy)
     }
 
+    func startRecording(calendarEvent: CalendarEvent) async {
+        await beginRecording(privacy: privacyMode, calendarEvent: calendarEvent)
+    }
+
     func continueMeeting(_ document: MeetingDocument) async {
         guard document.manifest.endedAt != nil, !document.reanalyzing, !document.editingSpeaker,
+              !deletingMeetingIDs.contains(document.manifest.meetingID),
               documents[document.manifest.meetingID] === document else { return }
         await beginRecording(privacy: document.manifest.privacyMode, continuing: document)
     }
 
-    private func beginRecording(privacy: Bool, continuing existing: MeetingDocument? = nil) async {
+    private func beginRecording(privacy: Bool, continuing existing: MeetingDocument? = nil,
+                                calendarEvent: CalendarEvent? = nil) async {
         guard !changingRecording, !isRecording, let paths, let store, let engine else { return }
         if recordingVoiceSample {
             error = "Finish recording the voice sample before starting a meeting."
@@ -487,11 +542,13 @@ final class AppModel {
                 event = nil
             } else {
                 let now = Date()
-                event = prompt?.event ?? calendar.events.first { !$0.isAllDay && $0.startsAt <= now && $0.endsAt > now }
+                event = calendarEvent ?? prompt?.event
+                    ?? calendar.events.first { !$0.isAllDay && $0.startsAt <= now && $0.endsAt > now }
                 let title = event?.title ?? "Meeting · \(now.formatted(date: .abbreviated, time: .shortened))"
                 let engineID = local ? "fluidaudio-parakeet-ultra" : "assemblyai-stt-3-7"
                 manifest = try await store.startMeeting(title: title, captureMode: captureMode,
-                    sttEngine: engineID, privacyMode: privacy, titleSource: event == nil ? .placeholder : .calendar)
+                    sttEngine: engineID, privacyMode: privacy, participants: event?.attendeeNames ?? [],
+                    titleSource: event == nil ? .placeholder : .calendar, calendarEventID: event?.id)
             }
 
             let id = manifest.meetingID
@@ -880,8 +937,13 @@ final class AppModel {
         aiRoute(forPrivacyMode: document.manifest.privacyMode) == .localNotesOnly
     }
 
+    func canEnhance(_ document: MeetingDocument) -> Bool {
+        !document.enhancing && !aiBlocked(for: document) && !aiDisabledLocalOnly(for: document)
+            && (!document.notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !document.turns.isEmpty)
+    }
+
     func enhance(_ document: MeetingDocument) async {
-        guard !document.enhancing, !aiBlocked(for: document) else { return }
+        guard canEnhance(document) else { return }
         let original = document.notes
         let privacyMode = document.manifest.privacyMode
         let localEndpoint = usesLocalLLM(forPrivacyMode: privacyMode) ? settings.localLLMEndpoint : nil
@@ -908,16 +970,19 @@ final class AppModel {
         guard !question.isEmpty, !document.asking, !aiBlocked(for: document) else { return }
         let privacyMode = document.manifest.privacyMode
         let localEndpoint = usesLocalLLM(forPrivacyMode: privacyMode) ? settings.localLLMEndpoint : nil
+        let history = document.chat
         document.asking = true
         defer { document.asking = false }
         do {
             let answer = try await llm(forPrivacyMode: privacyMode).chat(
-                question: question, history: document.chat, transcript: document.transcript,
+                question: question, history: history, transcript: document.transcript,
                 notes: document.notes, privacyMode: privacyMode
             )
+            guard document.chat == history else { return }
             document.chat += [ChatMessage(role: .user, content: question),
                               ChatMessage(role: .assistant, content: answer)]
         } catch {
+            guard document.chat == history else { return }
             self.error = aiFailure(error, localEndpoint: localEndpoint)
         }
     }

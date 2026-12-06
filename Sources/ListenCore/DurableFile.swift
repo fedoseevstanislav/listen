@@ -91,4 +91,66 @@ enum DurableFile {
         }
         return descriptor
     }
+
+    static func removeDirectory(at url: URL) throws {
+        let parentPath = (url.path as NSString).deletingLastPathComponent
+        let parent = open(parentPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+        guard parent >= 0 else {
+            if errno == ENOENT { return }
+            throw error()
+        }
+        defer { close(parent) }
+        try url.lastPathComponent.withCString { try removeDirectory($0, in: parent) }
+    }
+
+    // Walk relative to open directories and never follow a symlink, even if an entry is replaced during removal.
+    private static func removeDirectory(_ name: UnsafePointer<CChar>, in parent: Int32) throws {
+        let descriptor = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard descriptor >= 0 else {
+            if errno == ENOENT { return }
+            throw error()
+        }
+        guard let directory = fdopendir(descriptor) else {
+            let failure = error()
+            close(descriptor)
+            throw failure
+        }
+        defer { closedir(directory) }
+        for name in try entryNames(in: directory) {
+            try name.withUnsafeBufferPointer { name in
+                let child = name.baseAddress!
+                var info = stat()
+                guard fstatat(descriptor, child, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
+                    if errno == ENOENT { return }
+                    throw error()
+                }
+                if info.st_mode & S_IFMT == S_IFDIR {
+                    try removeDirectory(child, in: descriptor)
+                } else if unlinkat(descriptor, child, 0) != 0 && errno != ENOENT {
+                    throw error()
+                }
+            }
+        }
+        if unlinkat(parent, name, AT_REMOVEDIR) != 0 && errno != ENOENT { throw error() }
+    }
+
+    static func entryNames(in directory: UnsafeMutablePointer<DIR>) throws -> [[CChar]] {
+        // APFS directory cursors can skip entries when names are removed during enumeration.
+        var names: [[CChar]] = []
+        while true {
+            errno = 0
+            guard let entry = readdir(directory) else {
+                if errno != 0 { throw error() }
+                break
+            }
+            let length = Int(entry.pointee.d_namlen)
+            withUnsafePointer(to: &entry.pointee.d_name) { tuple in
+                tuple.withMemoryRebound(to: CChar.self, capacity: length + 1) { child in
+                    if child[0] == 46 && (length == 1 || (length == 2 && child[1] == 46)) { return }
+                    names.append(Array(UnsafeBufferPointer(start: child, count: length + 1)))
+                }
+            }
+        }
+        return names
+    }
 }

@@ -72,7 +72,7 @@ public struct AudioArchiveSweeper: Sendable {
                 guard let lock = try MeetingLock.acquire(in: directory) else { return false }
                 locks.append(lock)
             }
-            try withExtendedLifetime(locks) { try removeArchive(id) }
+            try withExtendedLifetime(locks) { try DurableFile.removeDirectory(at: path) }
             return true
         }
     }
@@ -99,7 +99,7 @@ public struct AudioArchiveSweeper: Sendable {
         defer { closedir(directory) }
 
         let wavSuffix = ".wav".utf8CString
-        for name in try entryNames(in: directory) where name.suffix(wavSuffix.count).elementsEqual(wavSuffix) {
+        for name in try DurableFile.entryNames(in: directory) where name.suffix(wavSuffix.count).elementsEqual(wavSuffix) {
             try name.withUnsafeBufferPointer { name in
                 let child = name.baseAddress!
                 var info = stat()
@@ -122,69 +122,5 @@ public struct AudioArchiveSweeper: Sendable {
         let expected = paths.audioDirectory(id: id)
         guard url.isFileURL, url.path == expected.path else { throw StoragePathError.redirectedDirectory }
         return try paths.validatedDirectory(expected)
-    }
-
-    private func removeArchive(_ id: MeetingID) throws {
-        let root = open(paths.privateRoot.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        guard root >= 0 else { throw DurableFile.error() }
-        defer { close(root) }
-        let audio = openat(root, "audio", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        guard audio >= 0 else {
-            if errno == ENOENT { return }
-            throw DurableFile.error()
-        }
-        defer { close(audio) }
-        try id.description.withCString { try Self.removeDirectory($0, in: audio) }
-    }
-
-    // Walk relative to open directories and never follow a symlink, even if an entry is replaced during a sweep.
-    private static func removeDirectory(_ name: UnsafePointer<CChar>, in parent: Int32) throws {
-        let descriptor = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        guard descriptor >= 0 else {
-            if errno == ENOENT { return }
-            throw DurableFile.error()
-        }
-        guard let directory = fdopendir(descriptor) else {
-            let error = DurableFile.error()
-            close(descriptor)
-            throw error
-        }
-        defer { closedir(directory) }
-        for name in try entryNames(in: directory) {
-            try name.withUnsafeBufferPointer { name in
-                let child = name.baseAddress!
-                var info = stat()
-                guard fstatat(descriptor, child, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
-                    if errno == ENOENT { return }
-                    throw DurableFile.error()
-                }
-                if info.st_mode & S_IFMT == S_IFDIR {
-                    try removeDirectory(child, in: descriptor)
-                } else if unlinkat(descriptor, child, 0) != 0 && errno != ENOENT {
-                    throw DurableFile.error()
-                }
-            }
-        }
-        if unlinkat(parent, name, AT_REMOVEDIR) != 0 && errno != ENOENT { throw DurableFile.error() }
-    }
-
-    private static func entryNames(in directory: UnsafeMutablePointer<DIR>) throws -> [[CChar]] {
-        // APFS directory cursors can skip entries when names are removed during enumeration.
-        var names: [[CChar]] = []
-        while true {
-            errno = 0
-            guard let entry = readdir(directory) else {
-                if errno != 0 { throw DurableFile.error() }
-                break
-            }
-            let length = Int(entry.pointee.d_namlen)
-            withUnsafePointer(to: &entry.pointee.d_name) { tuple in
-                tuple.withMemoryRebound(to: CChar.self, capacity: length + 1) { child in
-                    if child[0] == 46 && (length == 1 || (length == 2 && child[1] == 46)) { return }
-                    names.append(Array(UnsafeBufferPointer(start: child, count: length + 1)))
-                }
-            }
-        }
-        return names
     }
 }

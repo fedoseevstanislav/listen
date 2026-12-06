@@ -22,7 +22,9 @@ final class AppSettings {
     private let credentials = KeychainCredentials(service: "org.listen.app.engines")
 
     var speechEngine: SpeechEngine { didSet { defaults.set(speechEngine.rawValue, forKey: "speechEngine") } }
-    private(set) var hasAssemblyAIKey = false
+    private(set) var hasSavedAssemblyAIKey = false
+    private(set) var hasOpenAIKey = false
+    var hasAssemblyAIKey: Bool { environmentAssemblyAIKey != nil || hasSavedAssemblyAIKey }
     var notesEngine: NotesEngine { didSet { defaults.set(notesEngine.rawValue, forKey: "notesEngine") } }
     var defaultPrivacy: Bool { didSet { defaults.set(defaultPrivacy, forKey: "defaultPrivacy") } }
     var exportFolder: String { didSet { defaults.set(exportFolder, forKey: "exportFolder") } }
@@ -93,7 +95,8 @@ final class AppSettings {
         googleAccounts = defaults.data(forKey: "googleAccounts").flatMap {
             try? JSONDecoder().decode([CalendarAccount].self, from: $0)
         } ?? []
-        hasAssemblyAIKey = (try? assemblyAIKey())?.isEmpty == false
+        hasSavedAssemblyAIKey = (try? secret("assemblyai"))?.isEmpty == false
+        hasOpenAIKey = (try? secret("openai-compatible"))?.isEmpty == false
         hasGoogleClientSecret = (try? secret("google-client-secret"))?.isEmpty == false
     }
 
@@ -112,14 +115,24 @@ final class AppSettings {
 
     func saveSecret(_ value: String, account: String) throws {
         if value.isEmpty {
-            try credentials.remove(account: account)
+            try clearSecret(account: account)
         } else {
             try credentials.save(Data(value.utf8), account: account)
+            updateSecretStatus(account: account, saved: true)
         }
-        if account == "assemblyai" {
-            hasAssemblyAIKey = environmentAssemblyAIKey != nil || !value.isEmpty
-        } else if account == "google-client-secret" {
-            hasGoogleClientSecret = !value.isEmpty
+    }
+
+    func clearSecret(account: String) throws {
+        try credentials.remove(account: account)
+        updateSecretStatus(account: account, saved: false)
+    }
+
+    private func updateSecretStatus(account: String, saved: Bool) {
+        switch account {
+        case "assemblyai": hasSavedAssemblyAIKey = saved
+        case "openai-compatible": hasOpenAIKey = saved
+        case "google-client-secret": hasGoogleClientSecret = saved
+        default: break
         }
     }
 }

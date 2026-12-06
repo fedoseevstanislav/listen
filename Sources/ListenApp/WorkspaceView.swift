@@ -14,56 +14,19 @@ struct WorkspaceView: View {
     var body: some View {
         let chatBlocked = model.currentDocument.map { model.aiBlocked(for: $0) } ?? false
         NavigationSplitView {
-            List(selection: $model.selectedID) {
-                let events = model.calendar.events.filter { !$0.isAllDay && $0.endsAt > Date() }
-                if !events.isEmpty {
-                    Section("Upcoming") {
-                        ForEach(events.prefix(8)) { event in
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(event.title).lineLimit(1)
-                                Text(event.startsAt.formatted(date: .abbreviated, time: .shortened))
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-                            .padding(.vertical, 3)
-                        }
-                    }
-                }
-                Section("Recent Meetings") {
-                    ForEach(model.meetings, id: \.meetingID) { meeting in
-                        let date = meeting.startedAt.formatted(date: .abbreviated, time: .shortened)
-                        HStack {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(meeting.title).lineLimit(1)
-                                if meeting.title != date {
-                                    Text(date).font(.caption).foregroundStyle(.secondary)
-                                }
-                            }
-                            Spacer()
-                            if meeting.meetingID == model.recordingMeetingID {
-                                Circle().fill(model.isPaused ? Color.secondary : .red).frame(width: 7, height: 7)
-                                    .accessibilityLabel(model.isPaused ? "Paused" : "Recording")
-                            }
-                            if meeting.privacyMode {
-                                Image(systemName: "lock.fill")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                    .accessibilityLabel("Privacy Mode")
-                            }
-                        }
-                        .padding(.vertical, 3)
-                        .tag(meeting.meetingID)
-                    }
-                }
-            }
-            .listStyle(.sidebar)
-            .navigationSplitViewColumnWidth(min: 200, ideal: 240, max: 320)
+            sidebar
         } detail: {
             VStack(spacing: 0) {
                 if let warning = model.error {
-                    alertBar(warning, dismissible: true)
+                    alertBar(warning) { model.error = nil }
                 } else if let warning = model.exportError {
-                    alertBar(warning, dismissible: false)
+                    alertBar(warning)
+                }
+                if let warning = model.dictationError, warning != model.error {
+                    alertBar(warning, dismiss: model.dismissDictationError)
+                }
+                if let warning = model.hotkeyError {
+                    alertBar(warning, opensListenSettings: true)
                 }
                 if let prompt = model.prompt, !model.isRecording {
                     promptBar(prompt)
@@ -79,6 +42,7 @@ struct WorkspaceView: View {
                     if model.showChat && !chatBlocked {
                         Divider()
                         TranscriptChat(model: model, document: document)
+                            .id(document.manifest.meetingID)
                     }
                 } else {
                     welcome
@@ -166,12 +130,99 @@ struct WorkspaceView: View {
             TitlebarSeparatorHider().frame(width: 0, height: 0)
         }
         .task(id: model.selectedID) { await model.select(model.selectedID) }
+        .alert("Delete Meeting?", isPresented: Binding(
+            get: { model.pendingDeleteMeeting != nil },
+            set: { if !$0 { model.pendingDeleteMeeting = nil } }
+        ), presenting: model.pendingDeleteMeeting) { meeting in
+            Button("Cancel", role: .cancel) {}
+            Button("Delete Meeting", role: .destructive) {
+                Task { await model.deleteMeeting(meeting) }
+            }
+            .disabled(!model.canDeleteMeeting(meeting))
+        } message: { meeting in
+            Text("Permanently delete “\(meeting.title)” and its local audio archive?")
+        }
         .onChange(of: focusedTitle) { previous, _ in
             if let previous { model.submitTitle(for: previous) }
         }
         .onChange(of: chatBlocked) { _, blocked in
             if blocked { model.showChat = false }
         }
+    }
+
+    private var sidebar: some View {
+        let query = model.meetingSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let meetings = query.isEmpty ? model.meetings
+            : model.meetings.filter { $0.title.localizedCaseInsensitiveContains(query) }
+        return VStack(spacing: 0) {
+            TextField("Search meetings", text: $model.meetingSearchQuery)
+                .textFieldStyle(.roundedBorder)
+                .controlSize(.small)
+                .padding(8)
+            List(selection: $model.selectedID) {
+                let events = model.calendar.events.filter { !$0.isAllDay && $0.endsAt > Date() }
+                if !events.isEmpty {
+                    Section("Upcoming") {
+                        ForEach(events.prefix(8)) { event in
+                            Button {
+                                Task { await model.startRecording(calendarEvent: event) }
+                            } label: {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(event.title).lineLimit(1)
+                                    Text(event.startsAt.formatted(date: .abbreviated, time: .shortened))
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.vertical, 3)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(model.isRecording || model.changingRecording)
+                            .help("Click to start recording")
+                        }
+                    }
+                }
+                Section("Recent Meetings") {
+                    ForEach(meetings, id: \.meetingID) { meeting in
+                        let date = meeting.startedAt.formatted(date: .abbreviated, time: .shortened)
+                        HStack {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(meeting.title).lineLimit(1)
+                                if meeting.title != date {
+                                    Text(date).font(.caption).foregroundStyle(.secondary)
+                                }
+                            }
+                            Spacer()
+                            if meeting.meetingID == model.recordingMeetingID {
+                                Circle().fill(model.isPaused ? Color.secondary : .red).frame(width: 7, height: 7)
+                                    .accessibilityLabel(model.isPaused ? "Paused" : "Recording")
+                            }
+                            if meeting.privacyMode {
+                                Image(systemName: "lock.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .accessibilityLabel("Privacy Mode")
+                            }
+                        }
+                        .padding(.vertical, 3)
+                        .tag(meeting.meetingID)
+                        .contextMenu {
+                            Button("Reveal in Finder") {
+                                guard let url = model.directory(for: meeting) else { return }
+                                NSWorkspace.shared.activateFileViewerSelecting([url])
+                            }
+                            Button("Delete Meeting…", role: .destructive) {
+                                model.pendingDeleteMeeting = meeting
+                            }
+                            .disabled(!model.canDeleteMeeting(meeting))
+                        }
+                    }
+                }
+            }
+            .listStyle(.sidebar)
+        }
+        .navigationSplitViewColumnWidth(min: 200, ideal: 240, max: 320)
     }
 
     private var welcome: some View {
@@ -272,20 +323,21 @@ struct WorkspaceView: View {
         .padding(.vertical, 8)
     }
 
-    private func alertBar(_ warning: String, dismissible: Bool) -> some View {
+    private func alertBar(_ warning: String, opensListenSettings: Bool = false, dismiss: (() -> Void)? = nil) -> some View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Image(systemName: "exclamationmark.circle")
                     .foregroundStyle(.secondary)
                 Text(warning)
                 Spacer()
-                if dismissible {
-                    if warning.localizedCaseInsensitiveContains("Settings")
-                        || (warning.localizedCaseInsensitiveContains("AssemblyAI")
-                            && warning.localizedCaseInsensitiveContains("key")) {
-                        SettingsLink { Text("Open Settings…") }
-                    }
-                    Button("Dismiss", systemImage: "xmark") { model.error = nil }
+                if let url = systemSettingsURL(for: warning) {
+                    Button("Open Settings…") { NSWorkspace.shared.open(url) }
+                } else if opensListenSettings || warning.localizedCaseInsensitiveContains("in Settings")
+                            || warning.localizedCaseInsensitiveContains("AssemblyAI credential") {
+                    SettingsLink { Text("Open Settings…") }
+                }
+                if let dismiss {
+                    Button("Dismiss", systemImage: "xmark", action: dismiss)
                         .labelStyle(.iconOnly)
                         .buttonStyle(.borderless)
                 }
@@ -295,6 +347,21 @@ struct WorkspaceView: View {
             .padding(.vertical, 8)
             Divider()
         }
+    }
+
+    private func systemSettingsURL(for warning: String) -> URL? {
+        guard warning.localizedCaseInsensitiveContains("System Settings") else { return nil }
+        let securityPane = "x-apple.systempreferences:com.apple.preference.security"
+        if warning.localizedCaseInsensitiveContains("microphone") {
+            return URL(string: securityPane + "?Privacy_Microphone")
+        }
+        if warning.localizedCaseInsensitiveContains("screen") {
+            return URL(string: securityPane + "?Privacy_ScreenCapture")
+        }
+        if warning.localizedCaseInsensitiveContains("accessibility") {
+            return URL(string: securityPane + "?Privacy_Accessibility")
+        }
+        return URL(string: securityPane)
     }
 
     private var status: String {
@@ -331,7 +398,8 @@ struct WorkspaceView: View {
     }
 
     private func editor(_ document: MeetingDocument) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
+        @Bindable var document = document
+        return VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 5) {
                 TextField("Meeting Title", text: Binding(
                     get: { document.titleDraft ?? document.manifest.title },
@@ -355,6 +423,12 @@ struct WorkspaceView: View {
                 screenshots(document)
             }
             Divider()
+            HStack {
+                Text("Notes").font(.headline)
+                Spacer()
+                copyButton(copied: $document.copiedNotes) { document.notes }
+                    .disabled(document.notes.isEmpty)
+            }
             ZStack(alignment: .topLeading) {
                 if document.notes.isEmpty {
                     Text("Write a note…")
@@ -388,9 +462,11 @@ struct WorkspaceView: View {
             Task { await model.enhance(document) }
         }
         .controlSize(.small)
-        .disabled(document.enhancing || model.aiBlocked(for: document) || model.aiDisabledLocalOnly(for: document))
+        .disabled(!model.canEnhance(document))
         if model.aiBlocked(for: document) {
             Label("Cloud AI blocked", systemImage: "lock.fill").font(.caption).foregroundStyle(.secondary)
+        } else if model.aiDisabledLocalOnly(for: document) {
+            Label("Local notes only", systemImage: "note.text").font(.caption).foregroundStyle(.secondary)
         }
         if document.enhancing { ProgressView().controlSize(.small) }
         if model.canReanalyzeSpeakers(for: document) {
@@ -454,11 +530,18 @@ struct WorkspaceView: View {
                     LazyHStack(spacing: 8) {
                         ForEach(document.screenshotURLs, id: \.self) { url in
                             if let image = NSImage(contentsOf: url) {
-                                Image(nsImage: image)
-                                    .resizable()
-                                    .scaledToFit()
-                                    .frame(width: 96, height: 54)
-                                    .accessibilityLabel("Screenshot")
+                                Button {
+                                    NSWorkspace.shared.open(url)
+                                } label: {
+                                    Image(nsImage: image)
+                                        .resizable()
+                                        .scaledToFit()
+                                        .frame(width: 96, height: 54)
+                                        .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Screenshot")
+                                .help("Open screenshot in Preview")
                             }
                         }
                     }
@@ -471,11 +554,16 @@ struct WorkspaceView: View {
     private func transcript(_ document: MeetingDocument) -> some View {
         @Bindable var document = document
         let isActiveMeeting = model.recordingMeetingID == document.manifest.meetingID
+        let paragraphs = TranscriptParagraph.coalescing(document.turns)
         return ScrollViewReader { proxy in
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
                     Text(isActiveMeeting ? "Live Transcript" : "Transcript").font(.headline)
                     Spacer(minLength: 4)
+                    copyButton(copied: $document.copiedTranscript) {
+                        paragraphs.map { "\($0.speaker): \($0.text)" }.joined(separator: "\n\n")
+                    }
+                    .disabled(paragraphs.isEmpty)
                     if !document.turns.isEmpty {
                         Button("Latest", systemImage: "arrow.down") {
                             document.followLiveTranscript = true
@@ -492,7 +580,7 @@ struct WorkspaceView: View {
                 } else {
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 14) {
-                            ForEach(TranscriptParagraph.coalescing(document.turns)) { paragraph in
+                            ForEach(paragraphs) { paragraph in
                                 VStack(alignment: .leading, spacing: 4) {
                                     speakerMenu(for: paragraph, in: document)
                                     Text(paragraph.text).lineSpacing(3)
@@ -548,6 +636,22 @@ struct WorkspaceView: View {
             }
             .disabled(document.newPersonName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
+    }
+
+    private func copyButton(copied: Binding<Bool>, text: @escaping () -> String) -> some View {
+        Button(copied.wrappedValue ? "Copied" : "Copy",
+               systemImage: copied.wrappedValue ? "checkmark" : "doc.on.doc") {
+            NSPasteboard.general.clearContents()
+            guard NSPasteboard.general.setString(text(), forType: .string) else { return }
+            copied.wrappedValue = true
+            Task {
+                try? await Task.sleep(for: .milliseconds(1_500))
+                copied.wrappedValue = false
+            }
+        }
+        .buttonStyle(.borderless)
+        .controlSize(.small)
+        .disabled(copied.wrappedValue)
     }
 
     private func scrollToLatest(_ proxy: ScrollViewProxy) {
@@ -686,23 +790,37 @@ private struct TranscriptChat: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Chat with Transcript").font(.headline)
+            HStack {
+                Text("Chat with Transcript").font(.headline)
+                Spacer()
+                if !document.chat.isEmpty {
+                    Button("Clear") { document.chat.removeAll() }
+                        .buttonStyle(.borderless)
+                        .controlSize(.small)
+                }
+            }
             if model.aiDisabledLocalOnly(for: document) {
                 Text("Choose an AI engine in Settings to use chat.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             } else {
                 if !document.chat.isEmpty {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 12) {
-                            ForEach(Array(document.chat.enumerated()), id: \.offset) { _, message in
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(message.role == .user ? "You" : "Listen").font(.caption.weight(.semibold))
-                                    Text(message.content).textSelection(.enabled)
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 12) {
+                                ForEach(Array(document.chat.enumerated()), id: \.offset) { index, message in
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(message.role == .user ? "You" : "Listen").font(.caption.weight(.semibold))
+                                        Text(message.content).textSelection(.enabled)
+                                    }
+                                    .id(index)
                                 }
                             }
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         }
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .onChange(of: document.chat.count, initial: true) { _, count in
+                            if count > 0 { proxy.scrollTo(count - 1, anchor: .bottom) }
+                        }
                     }
                     .frame(maxHeight: 150)
                 }
