@@ -110,3 +110,51 @@ public final class WavChunkWriter {
         withUnsafeBytes(of: &encoded) { data.append(contentsOf: $0) }
     }
 }
+
+/// A fixed prefix of the append-only PCM, bounded by the writer's published WAV header.
+struct FlushedWAV {
+    static let bytesPerSecond = WavChunkWriter.sampleRate * 2
+    let byteCount: Int
+    private let handle: FileHandle
+
+    init?(_ url: URL) throws {
+        let descriptor: Int32
+        do { descriptor = try DurableFile.openJournal(url) }
+        catch let error as POSIXError where error.code == .ENOENT { return nil }
+        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+        guard let header = try handle.read(upToCount: WavChunkWriter.headerByteCount),
+              header.count == WavChunkWriter.headerByteCount else { return nil }
+        let (riffSize, pcmSize) = header.withUnsafeBytes { bytes in
+            (Int(UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: 4, as: UInt32.self))),
+             Int(UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: 40, as: UInt32.self))))
+        }
+        guard riffSize == pcmSize + 36, pcmSize.isMultiple(of: 2),
+              try handle.seekToEnd() >= UInt64(WavChunkWriter.headerByteCount + pcmSize) else { return nil }
+        byteCount = pcmSize
+        self.handle = handle
+    }
+
+    func read(from offset: Int, count: Int) throws -> Data {
+        try handle.seek(toOffset: UInt64(WavChunkWriter.headerByteCount + offset))
+        guard let pcm = try handle.read(upToCount: count), pcm.count == count else { throw POSIXError(.EIO) }
+        return pcm
+    }
+
+    func writeSnapshot(to url: URL) throws {
+        let descriptor = try DurableFile.openExclusive(url)
+        defer { close(descriptor) }
+        do {
+            try WavChunkWriter.header(dataBytes: UInt32(byteCount)).withUnsafeBytes {
+                try DurableFile.write($0, to: descriptor)
+            }
+            for offset in stride(from: 0, to: byteCount, by: 1_048_576) {
+                try Task.checkCancellation()
+                let pcm = try read(from: offset, count: min(1_048_576, byteCount - offset))
+                try pcm.withUnsafeBytes { try DurableFile.write($0, to: descriptor) }
+            }
+        } catch {
+            unlink(url.path)
+            throw error
+        }
+    }
+}

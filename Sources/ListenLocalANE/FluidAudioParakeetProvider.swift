@@ -37,18 +37,19 @@ public struct FluidAudioParakeetProvider: STTProvider {
         let result = try await manager.transcribe(input, decoderState: &decoder)
         guard !result.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return [] }
         let duration = Double(samples.count) / 16_000
+        let words = buildWordTimings(from: result.tokenTimings ?? []).map {
+            TranscriptWord(startSec: min(duration, $0.startTime), endSec: min(duration, $0.endTime), text: $0.word)
+        }
         if !diarizeChunks {
-            let words = buildWordTimings(from: result.tokenTimings ?? []).map {
-                ProvisionalTranscript.Word(text: $0.word, startSec: $0.startTime, endSec: $0.endTime)
-            }
             return ProvisionalTranscript.turns(words: words, text: result.text, track: track, duration: duration)
         }
         guard captureMode.needsDiarization(on: track) else {
             return [TranscriptTurn(startSec: 0, endSec: duration, track: track,
-                                   speaker: "Me", speakerSource: .trackDefault, text: result.text)]
+                                   speaker: "Me", speakerSource: .trackDefault, text: result.text,
+                                   words: words.isEmpty ? nil : words)]
         }
         let segments = try await Self.diarize(samples)
-        let turns = Self.align(result, to: segments, track: track, duration: duration)
+        let turns = Self.align(text: result.text, words: words, to: segments, track: track, duration: duration)
         if let voiceprints { return try await voiceprints.match(wavURL: wavURL, turns: turns) }
         return turns
     }
@@ -70,49 +71,49 @@ public struct FluidAudioParakeetProvider: STTProvider {
         }.sorted { $0.start < $1.start }
     }
 
-    private static func align(_ result: ASRResult, to segments: [Segment],
+    private static func align(text: String, words: [TranscriptWord], to segments: [Segment],
                               track: AudioTrack, duration: Double) -> [TranscriptTurn] {
         let speakers = Set(segments.map(\.speaker))
-        let words = buildWordTimings(from: result.tokenTimings ?? [])
         if speakers.count <= 1 || words.isEmpty {
             let speaker = speakers.count == 1 ? speakers.first : nil
             return [TranscriptTurn(startSec: 0, endSec: duration, track: track,
                                    speaker: speaker.map { "Speaker \($0)" } ?? "Unknown",
-                                   speakerSource: speaker == nil ? .trackDefault : .diarizer, text: result.text)]
+                                   speakerSource: speaker == nil ? .trackDefault : .diarizer, text: text,
+                                   words: words.isEmpty ? nil : words)]
         }
 
         struct Line {
             var speaker: String?
             var start: Double
             var end: Double
-            var words: [String]
+            var words: [TranscriptWord]
         }
         var lines: [Line] = []
         var openSegments: [Segment] = []
         var nextSegment = 0
         for word in words {
-            openSegments.removeAll { $0.end <= word.startTime }
-            while nextSegment < segments.count, segments[nextSegment].start < word.endTime {
+            openSegments.removeAll { $0.end <= word.startSec }
+            while nextSegment < segments.count, segments[nextSegment].start < word.endSec {
                 let segment = segments[nextSegment]
-                if segment.end > word.startTime { openSegments.append(segment) }
+                if segment.end > word.startSec { openSegments.append(segment) }
                 nextSegment += 1
             }
             let speaker = openSegments.max {
-                min($0.end, word.endTime) - max($0.start, word.startTime)
-                    < min($1.end, word.endTime) - max($1.start, word.startTime)
+                min($0.end, word.endSec) - max($0.start, word.startSec)
+                    < min($1.end, word.endSec) - max($1.start, word.startSec)
             }?.speaker
             if let index = lines.indices.last, lines[index].speaker == speaker {
-                lines[index].words.append(word.word)
-                lines[index].end = word.endTime
+                lines[index].words.append(word)
+                lines[index].end = word.endSec
             } else {
-                lines.append(Line(speaker: speaker, start: word.startTime, end: word.endTime, words: [word.word]))
+                lines.append(Line(speaker: speaker, start: word.startSec, end: word.endSec, words: [word]))
             }
         }
         return lines.map { line in
             TranscriptTurn(startSec: min(duration, line.start), endSec: min(duration, line.end), track: track,
                            speaker: line.speaker.map { "Speaker \($0)" } ?? "Unknown",
                            speakerSource: line.speaker == nil ? .trackDefault : .diarizer,
-                           text: line.words.joined(separator: " "))
+                           text: line.words.map(\.text).joined(separator: " "), words: line.words)
         }
     }
 }

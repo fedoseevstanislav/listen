@@ -35,9 +35,12 @@ Standard Mode meetings write to `<export_root>/meetings/<meeting_id>/` (UUID v4 
    - Event types:
      - `start`: `{"meeting_id", "title", "capture_mode", "stt_engine"}`
      - `turn`: `{"turn_id": string, "is_final": bool, "start_sec": float, "end_sec": float, "track": "mic"|"system"|"mixed", "speaker": string, "speaker_source": "track_default"|"diarizer"|"voiceprint"|"zoom_ax"|"manual", "text": string}`
+     - `replace_turns`: `{"removed_turn_ids": [string], "turns": [turn], "transcription"?: true}`. Remove those IDs, then insert the supplied turns as one update. An inserted turn may reuse a removed ID.
      - `screenshot`: `{"path": "screenshots/shot_0001.png", "captured_at": "RFC3339", "dhash": "16-hex", "app_bundle": string}`
      - `end`: `{"ended_at": "RFC3339", "total_turns": int, "status": "final"|"failed"}`
-   - A `turn` may include a meeting-local `speaker_cluster`, which identifies the same cluster across label edits. Post-call edits append replacement turns for existing `turn_id` values after `end`. The optional manifest field `speaker_revision_through` records the last amendment published to Markdown.
+   - A turn may include a meeting-local `speaker_cluster` and `words`, an array of `{"start_sec": float, "end_sec": float, "text": string}` with meeting-relative timestamps. Older turns may omit either field.
+   - Transcription updates set `transcription` to `true`. Local updates revise each track's recent draft turns. Stop and crash recovery finalize the latest saved tail. Cloud updates append final turns as they advance through the audio once, favoring low-energy boundaries for live chunks.
+   - Post-call speaker edits append amendments after `end`. They update existing turn IDs or replace existing turns with word-aligned pieces. The optional manifest field `speaker_revision_through` records the last amendment published to Markdown.
 3. **`meeting.md`** — written atomically on meeting finalization, title changes, speaker re-labeling, and note updates. Live snapshots include finalized turns.
    - YAML frontmatter: `source: listen`, `document_id: '<uuid>'`, `title: '<current title>'`, `meeting_date: 'YYYY-MM-DD'`, `started_at: '<RFC3339>'`, `stt_engine: '<id>'`, `participants: [...]`, `privacy_mode: <bool>` (`false` in `<export_root>`, `true` in `private-meetings/`).
    - A title change replaces Markdown and manifest under the meeting lock. A temporary `.pending-title.json` records the update so Listen can complete an interrupted rename on reopen.
@@ -82,6 +85,7 @@ stateDiagram-v2
 - **Device & Bluetooth HFP recovery:** Register C-function-pointer listeners (`AudioObjectAddPropertyListener`, not Swift block removal) on `kAudioHardwarePropertyDefaultOutputDevice` and `kAudioDevicePropertyNominalSampleRate`. Verify effective sample rate against host clock; on rate change or >= 5 s zero-buffer watchdog while system audio is active, transition to `ReconnectingTap` without interrupting `mic` capture.
 - **Crash-safe audio flush:** Flush captured tracks to `Application Support/Listen/audio/<meeting_id>/` at least every `2.0 s` (WAV header or segmented `.m4a` chunks) so an app crash loses at most 2 seconds of audio.
 - **Track-to-speaker mapping:** In `online_solo`, `mic` defaults to `Me` (skipped by remote diarizer) while `system` runs acoustic diarization + voiceprints + optional Zoom `AXUIElement` hints. In `online_shared_mic`, BOTH `mic` and `system` run acoustic diarization + voiceprints. In `offline_room`, `mic` alone runs acoustic diarization + voiceprints.
+- **Live speaker passes:** While recording, Listen checks for new transcript updates about every 20 seconds and uses snapshots of the flushed WAV tracks for analysis. Stop cancels the live pass before speaker analysis runs on the closed archive.
 
 ---
 

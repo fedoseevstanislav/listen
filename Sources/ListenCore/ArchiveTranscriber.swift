@@ -1,13 +1,18 @@
 import Foundation
 
-/// Transcribes new, flushed portions of the capture archive without handing an open WAV to a provider.
+/// Transcribes flushed portions of the capture archive without handing an open WAV to a provider.
 public actor ArchiveTranscriber {
     private let paths: StoragePaths
     private let meeting: MeetingManifest
     private let dispatcher: STTDispatcher
     private let store: MeetingStore
     private var offsets: [AudioTrack: Int] = [:]
-    private static let bytesPerSecond = WavChunkWriter.sampleRate * 2
+    private var tailAnchors: [AudioTrack: Int] = [:]
+    private var pendingCloud: [AudioTrack: (end: Int, result: STTResult)] = [:]
+    private static let bytesPerSecond = FlushedWAV.bytesPerSecond
+    private static let tailBytes = 24 * bytesPerSecond
+    private static let minimumLocalAdvance = 4 * bytesPerSecond
+    private static let localWindowBytes = tailBytes + 8 * bytesPerSecond
 
     public init(paths: StoragePaths, meeting: MeetingManifest, dispatcher: STTDispatcher, store: MeetingStore) {
         self.paths = paths
@@ -18,81 +23,163 @@ public actor ArchiveTranscriber {
 
     /// The session calls this serially while recording and once after the writer has closed.
     public func transcribeAvailable(final: Bool = false) async throws -> [TranscriptTurn] {
+        let directory = try paths.validatedDirectory(paths.audioDirectory(id: meeting.meetingID))
         var turns: [TranscriptTurn] = []
         for (track, filename) in [(AudioTrack.mic, WavChunkWriter.Track.mic), (.system, .system)]
             where meeting.captureMode.permits(track) {
-            while let chunk = try nextChunk(track: track, filename: filename, final: final) {
-                if chunk.hasSpeech {
-                    let result = try await transcribe(chunk, track: track)
-                    try await store.recordSpeechModel(result.speechModelUsed, for: meeting.meetingID)
-                    for turn in result.turns {
-                        let shifted = TranscriptTurn(
-                            turnID: turn.turnID, isFinal: turn.isFinal, startSec: turn.startSec + chunk.start,
-                            endSec: turn.endSec + chunk.start, track: turn.track,
-                            speaker: turn.speaker, speakerSource: turn.speakerSource, text: turn.text,
-                            speakerCluster: meeting.captureMode.needsDiarization(on: track)
-                                ? "\(track.rawValue):live:\(chunk.start):\(turn.speaker)" : "mic:me"
-                        )
-                        try await store.appendTurn(shifted, to: meeting.meetingID)
-                        turns.append(shifted)
-                    }
-                }
-                offsets[track, default: 0] += chunk.pcm.count
-                if !final { break }
+            try Task.checkCancellation()
+            if let pending = pendingCloud[track] {
+                turns += try await save(pending.result, track: track, end: pending.end)
             }
+            guard let wav = try FlushedWAV(directory.appendingPathComponent(filename.rawValue)) else { continue }
+            repeat {
+                let pass = if dispatcher.isCloud {
+                    try await transcribeCloud(wav, track: track, directory: directory, final: final)
+                } else {
+                    try await transcribeLocal(wav, track: track, directory: directory, final: final)
+                }
+                guard let pass else { break }
+                turns += pass
+            } while final && offsets[track, default: 0] < wav.byteCount
         }
+        if final { turns = try await store.finalizeLiveTurns(for: meeting.meetingID) }
         return turns.sorted { $0.startSec < $1.startSec }
     }
 
-    private func transcribe(_ chunk: Chunk, track: AudioTrack) async throws -> STTResult {
-        let directory = try paths.validatedDirectory(paths.audioDirectory(id: meeting.meetingID))
-        let url = directory.appendingPathComponent(".stt-\(UUID().uuidString).wav")
-        defer { try? FileManager.default.removeItem(at: url) }
-        try DurableFile.replace(url, with: WavChunkWriter.header(dataBytes: UInt32(chunk.pcm.count)) + chunk.pcm)
-        return try await dispatcher.transcribe(wavURL: url, track: track, captureMode: meeting.captureMode,
-                                               privacyMode: meeting.privacyMode)
+    private func transcribeCloud(_ wav: FlushedWAV, track: AudioTrack, directory: URL,
+                                 final: Bool) async throws -> [TranscriptTurn]? {
+        let offset = offsets[track, default: 0]
+        let available = wav.byteCount - offset
+        let limit = 20 * Self.bytesPerSecond
+        let count = min(available, limit)
+        guard count >= (final ? 2 : 8 * Self.bytesPerSecond) else { return nil }
+        let pcm = try wav.read(from: offset, count: count)
+        let vad = EnergyVAD()
+        let energies = vad.frameEnergies(in: pcm)
+        let cut: Int
+        if final && available <= limit {
+            cut = count
+        } else {
+            guard let valley = Self.silenceValley(in: energies), valley.energy <= Double(vad.threshold * vad.threshold)
+                    || available >= limit else { return nil }
+            cut = valley.offset
+        }
+        let speech = energies.prefix((cut + EnergyVAD.frameSamples * 2 - 1) / (EnergyVAD.frameSamples * 2))
+            .contains { $0 > Double(vad.threshold * vad.threshold) }
+        if speech {
+            try Task.checkCancellation()
+            // Finish an in-flight upload when Stop cancels the recording loop.
+            let result = try await Task {
+                try await transcribe(Data(pcm.prefix(cut)), from: offset, track: track, directory: directory)
+            }.value
+            let committed = STTResult(turns: result.turns.map { $0.withID($0.turnID, isFinal: true) },
+                                      speechModelUsed: result.speechModelUsed)
+            pendingCloud[track] = (offset + cut, committed)
+            return try await save(committed, track: track, end: offset + cut)
+        }
+        offsets[track] = offset + cut
+        return []
     }
 
-    private struct Chunk {
-        let start: Double
-        let pcm: Data
-
-        var hasSpeech: Bool {
-            // A fast level gate avoids uploading empty or nearly silent archives.
-            pcm.withUnsafeBytes { bytes in
-                let sampleCount = bytes.count / 2
-                for start in stride(from: 0, to: sampleCount, by: EnergyVAD.frameSamples) {
-                    let end = min(start + EnergyVAD.frameSamples, sampleCount)
-                    var energy: Double = 0
-                    for index in start..<end {
-                        let sample = Double(Int16(littleEndian: bytes.loadUnaligned(fromByteOffset: 2 * index, as: Int16.self)))
-                        energy += sample * sample
-                    }
-                    if energy / Double(end - start) > pow(0.01 * 32_768, 2) { return true }
-                }
-                return false
+    private static func silenceValley(in energies: [Double]) -> (offset: Int, energy: Double)? {
+        let bytesPerFrame = EnergyVAD.frameSamples * 2
+        let first = max(8 * bytesPerSecond / bytesPerFrame, energies.count - 8 * bytesPerSecond / bytesPerFrame)
+        let last = energies.count - 2
+        guard first <= last else { return nil }
+        var best = first...first
+        var floor = Double.infinity
+        var runStart = first
+        for frame in first...last {
+            let level = (energies[frame - 1] + energies[frame] + energies[frame + 1]) / 3
+            if level < floor {
+                floor = level
+                runStart = frame
+                best = frame...frame
+            } else if level == floor {
+                if frame - runStart >= best.upperBound - best.lowerBound { best = runStart...frame }
+            } else {
+                runStart = frame + 1
             }
         }
+        return ((best.lowerBound + best.upperBound + 1) * bytesPerFrame / 2, floor)
     }
 
-    private func nextChunk(track: AudioTrack, filename: WavChunkWriter.Track, final: Bool) throws -> Chunk? {
-        let directory = try paths.validatedDirectory(paths.audioDirectory(id: meeting.meetingID))
-        let url = directory.appendingPathComponent(filename.rawValue)
-        let descriptor: Int32
-        do {
-            descriptor = try DurableFile.openJournal(url)
-        } catch let error as POSIXError where error.code == .ENOENT { return nil }
-        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
-        let headerSize = WavChunkWriter.headerByteCount
-        guard let header = try handle.read(upToCount: headerSize), header.count == headerSize else { return nil }
-        let flushed = header.withUnsafeBytes { Int(UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: 40, as: UInt32.self))) }
-        let offset = offsets[track, default: 0]
-        let count = min(flushed - offset, 15 * Self.bytesPerSecond)
-        guard count >= (final ? 2 : 8 * Self.bytesPerSecond) else { return nil }
-        try handle.seek(toOffset: UInt64(headerSize + offset))
-        guard let pcm = try handle.read(upToCount: count), pcm.count == count, count.isMultiple(of: 2) else {
-            return nil
+    private func transcribeLocal(_ wav: FlushedWAV, track: AudioTrack, directory: URL,
+                                 final: Bool) async throws -> [TranscriptTurn]? {
+        let anchor = tailAnchors[track, default: 0]
+        let end = min(wav.byteCount, anchor + Self.localWindowBytes)
+        guard end - offsets[track, default: 0] >= (final ? 2 : Self.minimumLocalAdvance) else { return nil }
+        let pcm = try wav.read(from: anchor, count: end - anchor)
+        let vad = EnergyVAD()
+        let result = if vad.frameEnergies(in: pcm).contains(where: { $0 > Double(vad.threshold * vad.threshold) }) {
+            try await transcribe(pcm, from: anchor, track: track, directory: directory)
+        } else {
+            STTResult(turns: [])
         }
-        return Chunk(start: Double(offset) / Double(Self.bytesPerSecond), pcm: pcm)
+        try Task.checkCancellation()
+        let finish = final && end == wav.byteCount
+        let cutoff = max(anchor, end - Self.tailBytes)
+        let boundary = Double(cutoff) / Double(Self.bytesPerSecond)
+        var revised: [TranscriptTurn] = []
+        var nextAnchor = finish ? end : cutoff
+        for turn in result.turns {
+            if finish || turn.endSec <= boundary {
+                revised.append(turn.withID(turn.turnID, isFinal: true))
+                continue
+            }
+            if let words = turn.words, let split = words.firstIndex(where: { $0.endSec > boundary }), split > 0 {
+                revised.append(turn.slice(words: Array(words[..<split]), id: turn.turnID))
+                let tailID = turn.turnID + ":tail"
+                revised.append(turn.slice(words: Array(words[split...]), id: tailID).withID(tailID, isFinal: false))
+                nextAnchor = min(nextAnchor, Self.byteOffset(words[split].startSec))
+            } else {
+                revised.append(turn.withID(turn.turnID, isFinal: false))
+                nextAnchor = min(nextAnchor, Self.byteOffset(turn.startSec))
+            }
+        }
+        // An untimed result can cover the whole input. Commit that window before reading more audio.
+        if !finish && end - anchor == Self.localWindowBytes && nextAnchor - anchor < Self.minimumLocalAdvance {
+            revised = revised.map { $0.withID($0.turnID, isFinal: true) }
+            nextAnchor = end
+        }
+        return try await save(STTResult(turns: revised, speechModelUsed: result.speechModelUsed),
+                              track: track, end: end, anchor: max(anchor, nextAnchor))
+    }
+
+    private static func byteOffset(_ seconds: Double) -> Int {
+        Int((seconds * Double(WavChunkWriter.sampleRate)).rounded()) * 2
+    }
+
+    private func save(_ result: STTResult, track: AudioTrack, end: Int, anchor: Int? = nil) async throws
+        -> [TranscriptTurn] {
+        try await store.recordSpeechModel(result.speechModelUsed, for: meeting.meetingID)
+        let saved = try await store.replaceLiveTurns(result.turns, on: track, in: meeting.meetingID)
+        // The journal is durable now. Advance even if publishing the derived manifest failed.
+        offsets[track] = end
+        tailAnchors[track] = anchor
+        pendingCloud[track] = nil
+        if let error = saved.manifestError { throw error }
+        return saved.turns
+    }
+
+    private func transcribe(_ pcm: Data, from offset: Int, track: AudioTrack, directory: URL) async throws -> STTResult {
+        let url = directory.appendingPathComponent(".stt-\(UUID().uuidString).wav")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try DurableFile.replace(url, with: WavChunkWriter.header(dataBytes: UInt32(pcm.count)) + pcm)
+        let result = try await dispatcher.transcribe(wavURL: url, track: track, captureMode: meeting.captureMode,
+                                                     privacyMode: meeting.privacyMode)
+        let start = Double(offset) / Double(Self.bytesPerSecond)
+        let shifted = result.turns.map { turn in
+            TranscriptTurn(
+                turnID: turn.turnID, startSec: turn.startSec + start, endSec: turn.endSec + start, track: turn.track,
+                speaker: turn.speaker, speakerSource: turn.speakerSource, text: turn.text,
+                speakerCluster: meeting.captureMode.needsDiarization(on: track)
+                    ? "\(track.rawValue):live:\(start):\(turn.speaker)" : "mic:me",
+                words: turn.words?.map {
+                    TranscriptWord(startSec: $0.startSec + start, endSec: $0.endSec + start, text: $0.text)
+                }
+            )
+        }
+        return STTResult(turns: shifted, speechModelUsed: result.speechModelUsed)
     }
 }

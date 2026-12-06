@@ -71,6 +71,7 @@ public struct MeetingDetails: Sendable {
     public let notes: String
     public let turns: [TranscriptTurn]
     public let screenshotURLs: [URL]
+    public let liveTranscriptSequence: Int
 }
 
 public actor MeetingStore {
@@ -84,6 +85,8 @@ public actor MeetingStore {
         var seq = 0
         var turns: [TranscriptTurn] = []
         var turnIndices: [String: Int] = [:]
+        var liveDraftIDs: Set<String> = []
+        var liveTranscriptSequence = 0
         var screenshots: [LiveEvent.Screenshot] = []
         var end: LiveEvent.End?
         var endSequence: Int?
@@ -101,6 +104,21 @@ public actor MeetingStore {
                     turnIndices[turn.turnID] = turns.count
                     turns.append(turn)
                 }
+                if turn.isFinal { liveDraftIDs.remove(turn.turnID) }
+                revision += 1
+            case .replaceTurns(let replacement):
+                if replacement.transcription == true && !replacement.turns.isEmpty { liveTranscriptSequence = event.seq }
+                let removed = Set(replacement.removedTurnIDs)
+                turns.removeAll { removed.contains($0.turnID) }
+                turns.append(contentsOf: replacement.turns)
+                turns.sort { $0.startSec < $1.startSec }
+                turnIndices = Dictionary(uniqueKeysWithValues: turns.enumerated().map { ($0.element.turnID, $0.offset) })
+                let replacesLiveDraft = !removed.isDisjoint(with: liveDraftIDs)
+                let draftIDs = replacement.turns.filter {
+                    !$0.isFinal && (replacement.transcription == true || replacesLiveDraft || liveDraftIDs.contains($0.turnID))
+                }.map(\.turnID)
+                liveDraftIDs.subtract(removed)
+                liveDraftIDs.formUnion(draftIDs)
                 revision += 1
             case .screenshot(let shot): screenshots.append(shot)
             case .end(let event):
@@ -166,6 +184,96 @@ public actor MeetingStore {
         meeting.manifest.revision += meeting.journal.revision - previousRevision
         active[id] = meeting
         try writeManifest(meeting)
+    }
+
+    /// Replace the uncommitted transcript for one track in a single journal event.
+    func replaceLiveTurns(_ turns: [TranscriptTurn], on track: AudioTrack, in id: MeetingID) throws
+        -> (turns: [TranscriptTurn], manifestError: (any Error)?) {
+        var meeting = try recording(id)
+        let drafts = meeting.journal.turns.filter { $0.track == track && meeting.journal.liveDraftIDs.contains($0.turnID) }
+        var availableIDs = Set(drafts.map(\.turnID))
+        let labeled = drafts.filter { !$0.speakerGroup.hasPrefix("\(track.rawValue):live:") || $0.speakerSource == .manual }
+        let pieces = turns.flatMap { turn -> [TranscriptTurn] in
+            let overlapping = labeled.filter { Self.overlap($0, turn) > 0 }
+            guard let words = turn.words, !overlapping.isEmpty else { return [turn] }
+            let labels = words.map { word -> String? in
+                // Keep existing speaker boundaries while the revised text waits for the next live pass.
+                let match = overlapping.max {
+                    Self.overlap($0, from: word.startSec, to: word.endSec)
+                        < Self.overlap($1, from: word.startSec, to: word.endSec)
+                }
+                if let match, Self.overlap(match, from: word.startSec, to: word.endSec) > 0 { return match.speakerGroup }
+                return overlapping.contains { $0.speakerSource == .manual } ? turn.speakerGroup : nil
+            }
+            let split = turn.splitByWordLabels(labels)
+            return split.isEmpty ? [turn] : split.map { $0.0 }
+        }
+        let revised = pieces.map { turn in
+            let overlaps = drafts.filter { Self.overlap($0, turn) > 0 }
+            let previous = overlaps.filter { availableIDs.contains($0.turnID) }.max {
+                Self.overlap($0, turn) < Self.overlap($1, turn)
+            }
+            if let previous { availableIDs.remove(previous.turnID) }
+            let identified = turn.withID(previous?.turnID ?? turn.turnID, isFinal: turn.isFinal)
+            let best = overlaps.max {
+                Self.overlap($0, turn) < Self.overlap($1, turn)
+            }
+            if let best, best.speakerSource == .manual {
+                return identified.assigningSpeaker(best.speaker, source: .manual, cluster: best.speakerGroup)
+            }
+            // An ID can be reused from a weaker match after the best match's ID was taken.
+            let speaker = previous?.speakerSource == .manual ? best : previous
+            if let speaker, !speaker.speakerGroup.hasPrefix("\(track.rawValue):live:") {
+                return identified.assigningSpeaker(speaker.speaker, source: speaker.speakerSource,
+                                                   cluster: speaker.speakerGroup)
+            }
+            return identified
+        }
+        // A retry after saving a cloud response can encounter the same final IDs.
+        let changed = revised.filter { turn in
+            guard let index = meeting.journal.turnIndices[turn.turnID] else { return true }
+            return meeting.journal.turns[index] != turn && meeting.journal.liveDraftIDs.contains(turn.turnID)
+        }
+        let removed = drafts.filter { !revised.contains($0) }.map(\.turnID)
+        if !removed.isEmpty || !changed.isEmpty {
+            try append(.replaceTurns(.init(removedTurnIDs: removed, turns: changed, transcription: true)),
+                       at: Date(), to: &meeting)
+            meeting.manifest.revision += 1
+            updateParticipants(&meeting)
+            active[id] = meeting
+            do { try writeManifest(meeting) }
+            catch { return (changed, error) }
+        }
+        return (changed, nil)
+    }
+
+    func finalizeLiveTurns(for id: MeetingID) throws -> [TranscriptTurn] {
+        var meeting = try recording(id)
+        if try promoteLiveDrafts(in: &meeting, at: Date()) {
+            active[id] = meeting
+            try writeManifest(meeting)
+        }
+        return meeting.journal.turns
+    }
+
+    private static func overlap(_ lhs: TranscriptTurn, _ rhs: TranscriptTurn) -> Double {
+        overlap(lhs, from: rhs.startSec, to: rhs.endSec)
+    }
+
+    private static func overlap(_ turn: TranscriptTurn, from start: Double, to end: Double) -> Double {
+        min(turn.endSec, end) - max(turn.startSec, start)
+    }
+
+    @discardableResult
+    private func promoteLiveDrafts(in meeting: inout Meeting, at date: Date) throws -> Bool {
+        let drafts = meeting.journal.turns.filter { meeting.journal.liveDraftIDs.contains($0.turnID) }
+        guard !drafts.isEmpty else { return false }
+        try append(.replaceTurns(.init(removedTurnIDs: drafts.map(\.turnID),
+                                      turns: drafts.map { $0.withID($0.turnID, isFinal: true) })),
+                   at: date, to: &meeting)
+        meeting.manifest.revision += 1
+        updateParticipants(&meeting)
+        return true
     }
 
     @discardableResult
@@ -261,12 +369,14 @@ public actor MeetingStore {
         if active[id]?.manifest.privacyMode == privacyMode {
             let meeting = try recording(id)
             return try MeetingDetails(manifest: meeting.manifest, notes: savedNotes(meeting),
-                                      turns: meeting.journal.turns, screenshotURLs: screenshotURLs(in: meeting))
+                                      turns: meeting.journal.turns, screenshotURLs: screenshotURLs(in: meeting),
+                                      liveTranscriptSequence: meeting.journal.liveTranscriptSequence)
         }
         guard let meeting = try completedMeeting(id, privacyMode: privacyMode) else { return nil }
         return try withExtendedLifetime(meeting.lock) {
             try MeetingDetails(manifest: meeting.manifest, notes: savedNotes(meeting),
-                               turns: meeting.journal.turns, screenshotURLs: screenshotURLs(in: meeting))
+                               turns: meeting.journal.turns, screenshotURLs: screenshotURLs(in: meeting),
+                               liveTranscriptSequence: meeting.journal.liveTranscriptSequence)
         }
     }
 
@@ -383,36 +493,55 @@ public actor MeetingStore {
         throws -> MeetingDetails {
         try updateSpeakers(in: id, privacyMode: privacyMode, publishWhileRecording: true) { turns in
             turns.filter { $0.speakerGroup == clusterLabel }.map {
-                $0.assigningSpeaker(name, source: .manual, cluster: clusterLabel)
+                ($0, [$0.assigningSpeaker(name, source: .manual, cluster: clusterLabel)])
             }
         }
     }
 
     public func applyResolvedSpeakers(_ turns: [TranscriptTurn], to id: MeetingID, privacyMode: Bool)
         throws -> MeetingDetails {
-        let byID = Dictionary(turns.map { ($0.turnID, $0) }, uniquingKeysWith: { first, _ in first })
+        let byID = Dictionary(turns.map { ($0.turnID, [$0]) }, uniquingKeysWith: { first, _ in first })
+        return try applyResolvedSpeakers(byID, to: id, privacyMode: privacyMode)
+    }
+
+    func applyResolvedSpeakers(_ replacements: [String: [TranscriptTurn]], to id: MeetingID, privacyMode: Bool,
+                               basedOn snapshot: [TranscriptTurn]? = nil) throws -> MeetingDetails {
+        try Task.checkCancellation()
+        let originals = snapshot.map { Dictionary(uniqueKeysWithValues: $0.map { ($0.turnID, $0) }) }
         return try updateSpeakers(in: id, privacyMode: privacyMode) { current in
             var manualNames: [String: Set<String>] = [:]
-            for turn in current where turn.speakerSource == .manual {
-                if let cluster = byID[turn.turnID]?.speakerCluster {
-                    manualNames[cluster, default: []].insert(turn.speaker)
+            let matches = current.compactMap { turn -> (TranscriptTurn, [TranscriptTurn])? in
+                guard let resolved = replacements[turn.turnID], !resolved.isEmpty else { return nil }
+                if let originals {
+                    guard let original = originals[turn.turnID], original.isFinal == turn.isFinal,
+                          original.startSec == turn.startSec, original.endSec == turn.endSec,
+                          original.text == turn.text, original.words == turn.words else { return nil }
                 }
-            }
-            return current.compactMap { turn in
-                guard let resolved = byID[turn.turnID], let cluster = resolved.speakerCluster else { return nil }
                 if turn.speakerSource == .manual {
-                    return turn.assigningSpeaker(turn.speaker, source: .manual, cluster: cluster)
+                    // The label may have arrived while the diarizer was running.
+                    guard let best = resolved.max(by: { Self.overlap($0, turn) < Self.overlap($1, turn) }),
+                          let cluster = best.speakerCluster else { return nil }
+                    manualNames[cluster, default: []].insert(turn.speaker)
+                    return (turn, [turn.assigningSpeaker(turn.speaker, source: .manual, cluster: cluster)])
                 }
-                if let names = manualNames[cluster], names.count == 1, let name = names.first {
-                    return turn.assigningSpeaker(name, source: .manual, cluster: cluster)
-                }
-                return turn.assigningSpeaker(resolved.speaker, source: resolved.speakerSource, cluster: cluster)
+                return (turn, resolved)
+            }
+            return matches.map { turn, resolved in
+                (turn, resolved.map { piece in
+                    guard let cluster = piece.speakerCluster else { return turn }
+                    if turn.speakerSource == .manual { return piece }
+                    let target = snapshot == nil ? turn : piece
+                    if let names = manualNames[cluster], names.count == 1, let name = names.first {
+                        return target.assigningSpeaker(name, source: .manual, cluster: cluster)
+                    }
+                    return target.assigningSpeaker(piece.speaker, source: piece.speakerSource, cluster: cluster)
+                })
             }
         }
     }
 
     private func updateSpeakers(in id: MeetingID, privacyMode: Bool, publishWhileRecording: Bool = false,
-                                updates: ([TranscriptTurn]) -> [TranscriptTurn]) throws -> MeetingDetails {
+                                updates: ([TranscriptTurn]) -> [(TranscriptTurn, [TranscriptTurn])]) throws -> MeetingDetails {
         let isActive = active[id]?.manifest.privacyMode == privacyMode
         guard var meeting = try (isActive ? recording(id) : completedMeeting(id, privacyMode: privacyMode)) else {
             throw MeetingStoreError.notRecording
@@ -420,35 +549,30 @@ public actor MeetingStore {
         _ = try paths.validatedDirectory(meeting.directory)
         let lock = meeting.lock
         return try withExtendedLifetime(lock) {
-            let changed = updates(meeting.journal.turns).filter { turn in
-                guard let index = meeting.journal.turnIndices[turn.turnID] else { return false }
-                return meeting.journal.turns[index] != turn
-            }
-            if !changed.isEmpty {
+            let changed = updates(meeting.journal.turns).filter { old, revised in revised != [old] }
+            if let (old, revised) = changed.first {
+                let payload: LiveEvent.Payload
+                if changed.count == 1, revised.count == 1, let turn = revised.first, turn.turnID == old.turnID {
+                    payload = .turn(turn)
+                } else {
+                    payload = .replaceTurns(.init(removedTurnIDs: changed.map { $0.0.turnID },
+                                                 turns: changed.flatMap { $0.1 }))
+                }
+                try append(payload, at: Date(), to: &meeting)
                 if isActive {
-                    for turn in changed { try append(.turn(turn), at: Date(), to: &meeting) }
-                    meeting.manifest.revision += changed.count
+                    meeting.manifest.revision += 1
                     updateParticipants(&meeting)
                     active[id] = meeting
                     try writeManifest(meeting)
                 } else {
-                    // Publish the complete amendment batch at once, keeping the existing journal prefix intact.
-                    var data = try DurableFile.readIfPresent(meeting.journalURL) ?? Data()
-                    let date = Date()
-                    for turn in changed {
-                        let event = LiveEvent(seq: meeting.journal.seq + 1, ts: date, payload: .turn(turn))
-                        data.append(try Self.encoder().encode(event))
-                        data.append(10)
-                        meeting.journal.apply(event)
-                    }
-                    try DurableFile.replace(meeting.journalURL, with: data)
                     try publishSpeakerAmendments(&meeting)
                 }
             }
             let notes = try savedNotes(meeting)
             if isActive && publishWhileRecording { try writeMarkdown(meeting, notes: notes) }
             return MeetingDetails(manifest: meeting.manifest, notes: notes, turns: meeting.journal.turns,
-                                  screenshotURLs: screenshotURLs(in: meeting))
+                                  screenshotURLs: screenshotURLs(in: meeting),
+                                  liveTranscriptSequence: meeting.journal.liveTranscriptSequence)
         }
     }
 
@@ -575,6 +699,7 @@ public actor MeetingStore {
     private func finish(_ initial: Meeting, notes: String?, status: MeetingStatus,
                         at date: Date) throws -> MeetingManifest {
         var meeting = initial
+        if meeting.journal.end == nil { try promoteLiveDrafts(in: &meeting, at: date) }
         let end = meeting.journal.end ?? .init(endedAt: max(date, meeting.manifest.startedAt),
                                               totalTurns: meeting.journal.turns.count, status: status)
         guard var stateMachine = CaptureStateMachine(recovering: meeting.manifest.status),
@@ -657,13 +782,31 @@ public actor MeetingStore {
             let event = try Self.decoder().decode(LiveEvent.self, from: Data(line))
             guard event.seq == journal.seq + 1 else { throw MeetingStoreError.invalidJournal }
             if journal.end != nil {
-                guard case .turn(let correction) = event.payload, correction.speakerCluster != nil,
-                      journal.turnIndices[correction.turnID] != nil else { throw MeetingStoreError.invalidJournal }
+                switch event.payload {
+                case .turn(let correction) where correction.speakerCluster != nil
+                    && journal.turnIndices[correction.turnID] != nil:
+                    break
+                case .replaceTurns(let replacement) where replacement.transcription == nil
+                    && !replacement.removedTurnIDs.isEmpty && !replacement.turns.isEmpty
+                    && replacement.turns.allSatisfy({ $0.speakerCluster != nil }):
+                    break
+                default: throw MeetingStoreError.invalidJournal
+                }
             }
             switch event.payload {
             case .start where event.seq == 1: break
             case .start: throw MeetingStoreError.invalidJournal
             default: guard event.seq > 1 else { throw MeetingStoreError.invalidJournal }
+            }
+            if case .replaceTurns(let replacement) = event.payload {
+                let removed = Set(replacement.removedTurnIDs)
+                let inserted = Set(replacement.turns.map(\.turnID))
+                guard removed.count == replacement.removedTurnIDs.count,
+                      inserted.count == replacement.turns.count,
+                      removed.allSatisfy({ journal.turnIndices[$0] != nil }),
+                      inserted.subtracting(removed).allSatisfy({ journal.turnIndices[$0] == nil }) else {
+                    throw MeetingStoreError.invalidJournal
+                }
             }
             journal.apply(event)
             consumed += line.count + 1

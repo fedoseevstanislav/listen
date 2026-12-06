@@ -134,6 +134,28 @@ public struct MeetingManifest: Codable, Sendable {
     }
 }
 
+public struct TranscriptWord: Codable, Equatable, Sendable {
+    public let startSec: Double
+    public let endSec: Double
+    public let text: String
+
+    public init(startSec: Double, endSec: Double, text: String) {
+        self.startSec = startSec
+        self.endSec = endSec
+        self.text = text
+    }
+
+    public init(text: String, startSec: Double, endSec: Double) {
+        self.init(startSec: startSec, endSec: endSec, text: text)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case startSec = "start_sec"
+        case endSec = "end_sec"
+        case text
+    }
+}
+
 public struct TranscriptTurn: Codable, Equatable, Sendable {
     public let turnID: String
     public let isFinal: Bool
@@ -144,10 +166,12 @@ public struct TranscriptTurn: Codable, Equatable, Sendable {
     public let speakerSource: SpeakerSource
     public let speakerCluster: String?
     public let text: String
+    public let words: [TranscriptWord]?
 
     public init(turnID: String = UUID().uuidString.lowercased(), isFinal: Bool = true,
                 startSec: Double, endSec: Double, track: AudioTrack, speaker: String,
-                speakerSource: SpeakerSource, text: String, speakerCluster: String? = nil) {
+                speakerSource: SpeakerSource, text: String, speakerCluster: String? = nil,
+                words: [TranscriptWord]? = nil) {
         self.turnID = turnID
         self.isFinal = isFinal
         self.startSec = startSec
@@ -157,13 +181,25 @@ public struct TranscriptTurn: Codable, Equatable, Sendable {
         self.speakerSource = speakerSource
         self.speakerCluster = speakerCluster
         self.text = text
+        self.words = words
     }
 
     public var speakerGroup: String { speakerCluster ?? "\(track.rawValue):\(speaker)" }
 
     func assigningSpeaker(_ name: String, source: SpeakerSource, cluster: String) -> Self {
         Self(turnID: turnID, isFinal: isFinal, startSec: startSec, endSec: endSec, track: track,
-             speaker: name, speakerSource: source, text: text, speakerCluster: cluster)
+             speaker: name, speakerSource: source, text: text, speakerCluster: cluster, words: words)
+    }
+
+    func withID(_ id: String, isFinal: Bool) -> Self {
+        Self(turnID: id, isFinal: isFinal, startSec: startSec, endSec: endSec, track: track,
+             speaker: speaker, speakerSource: speakerSource, text: text, speakerCluster: speakerCluster, words: words)
+    }
+
+    func slice(words: [TranscriptWord], id: String) -> Self {
+        Self(turnID: id, isFinal: isFinal, startSec: words[0].startSec, endSec: words[words.count - 1].endSec,
+             track: track, speaker: speaker, speakerSource: speakerSource,
+             text: words.map(\.text).joined(separator: " "), speakerCluster: speakerCluster, words: words)
     }
 
     enum CodingKeys: String, CodingKey {
@@ -174,7 +210,7 @@ public struct TranscriptTurn: Codable, Equatable, Sendable {
         case track, speaker
         case speakerSource = "speaker_source"
         case speakerCluster = "speaker_cluster"
-        case text
+        case text, words
     }
 }
 
@@ -182,8 +218,27 @@ public struct LiveEvent: Codable, Sendable {
     public enum Payload: Sendable {
         case start(Start)
         case turn(TranscriptTurn)
+        case replaceTurns(TurnReplacement)
         case screenshot(Screenshot)
         case end(End)
+    }
+
+    public struct TurnReplacement: Codable, Sendable {
+        public let removedTurnIDs: [String]
+        public let turns: [TranscriptTurn]
+        let transcription: Bool?
+
+        init(removedTurnIDs: [String], turns: [TranscriptTurn], transcription: Bool? = nil) {
+            self.removedTurnIDs = removedTurnIDs
+            self.turns = turns
+            self.transcription = transcription
+        }
+
+        enum CodingKeys: String, CodingKey {
+            case removedTurnIDs = "removed_turn_ids"
+            case turns
+            case transcription
+        }
     }
 
     public struct Start: Codable, Sendable {
@@ -231,7 +286,10 @@ public struct LiveEvent: Codable, Sendable {
     public let payload: Payload
 
     enum CodingKeys: String, CodingKey { case seq, ts, type }
-    enum Kind: String, Codable { case start, turn, screenshot, end }
+    enum Kind: String, Codable {
+        case start, turn, screenshot, end
+        case replaceTurns = "replace_turns"
+    }
 
     init(seq: Int, ts: Date, payload: Payload) {
         self.seq = seq
@@ -246,6 +304,7 @@ public struct LiveEvent: Codable, Sendable {
         switch try container.decode(Kind.self, forKey: .type) {
         case .start: payload = .start(try Start(from: decoder))
         case .turn: payload = .turn(try TranscriptTurn(from: decoder))
+        case .replaceTurns: payload = .replaceTurns(try TurnReplacement(from: decoder))
         case .screenshot: payload = .screenshot(try Screenshot(from: decoder))
         case .end: payload = .end(try End(from: decoder))
         }
@@ -261,6 +320,9 @@ public struct LiveEvent: Codable, Sendable {
             try value.encode(to: encoder)
         case .turn(let value):
             try container.encode(Kind.turn, forKey: .type)
+            try value.encode(to: encoder)
+        case .replaceTurns(let value):
+            try container.encode(Kind.replaceTurns, forKey: .type)
             try value.encode(to: encoder)
         case .screenshot(let value):
             try container.encode(Kind.screenshot, forKey: .type)

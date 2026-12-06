@@ -65,4 +65,61 @@ struct MeetingStoreM2Tests {
         #expect(details?.notes == "- New note")
         #expect(!FileManager.default.fileExists(atPath: paths.exportRoot.path))
     }
+
+    @Test(arguments: [false, true])
+    func rollingRevisionUsesTheStrongestDraftOverlapForManualLabels(neighborIDUsed: Bool) async throws {
+        let temp = TestPaths()
+        defer { temp.remove() }
+        let store = MeetingStore(paths: try temp.make())
+        let id = try await store.startMeeting(title: "Meeting", captureMode: .offlineRoom,
+                                              sttEngine: "local").meetingID
+        let manual = TranscriptTurn(isFinal: false, startSec: 1, endSec: 2, track: .mic, speaker: "Assigned",
+                                    speakerSource: .manual, text: "First", speakerCluster: "mic:cluster:A")
+        let neighbor = TranscriptTurn(isFinal: false, startSec: 0, endSec: 1, track: .mic, speaker: "Speaker B",
+                                      speakerSource: .diarizer, text: "Second", speakerCluster: "mic:cluster:B")
+        _ = try await store.replaceLiveTurns([neighbor, manual], on: .mic, in: id)
+        let leading = TranscriptTurn(isFinal: false, startSec: 0, endSec: 0.4, track: .mic, speaker: "Me",
+                                     speakerSource: .trackDefault, text: "Leading", speakerCluster: "mic:live:draft")
+        let revised = TranscriptTurn(isFinal: false, startSec: neighborIDUsed ? 0.4 : 0, endSec: 1.02,
+                                     track: .mic, speaker: "Me",
+                                     speakerSource: .trackDefault, text: "Revised", speakerCluster: "mic:live:draft")
+        let trailing = TranscriptTurn(isFinal: false, startSec: 1.02, endSec: 2, track: .mic, speaker: "Me",
+                                      speakerSource: .trackDefault, text: "Trailing", speakerCluster: "mic:live:draft")
+        _ = try await store.replaceLiveTurns(neighborIDUsed ? [leading, revised, trailing] : [revised, trailing],
+                                             on: .mic, in: id)
+
+        let details = try #require(try await store.details(for: id, privacyMode: false))
+        #expect(details.turns.first?.turnID == neighbor.turnID)
+        #expect(details.turns.map(\.speaker) == (neighborIDUsed ? ["Speaker B", "Speaker B", "Assigned"]
+                                                                : ["Speaker B", "Assigned"]))
+        #expect(details.turns.last?.speakerSource == .manual)
+    }
+
+    @Test
+    func reopeningRejectsTurnDeletionAfterEnd() async throws {
+        let temp = TestPaths()
+        defer { temp.remove() }
+        let paths = try temp.make()
+        let store = MeetingStore(paths: paths)
+        let id = try await store.startMeeting(title: "Meeting", captureMode: .offlineRoom,
+                                              sttEngine: "local").meetingID
+        let turn = TranscriptTurn(startSec: 0, endSec: 1, track: .mic, speaker: "Me",
+                                  speakerSource: .trackDefault, text: "Recorded", speakerCluster: "mic:me")
+        try await store.appendTurn(turn, to: id)
+        try await store.finalizeMeeting(id)
+
+        let journal = paths.meetingDirectory(id: id, privacyMode: false).appendingPathComponent("live.jsonl")
+        let events = try Data(contentsOf: journal).split(separator: 10)
+        let deletion = LiveEvent(seq: events.count + 1, ts: Date(),
+                                 payload: .replaceTurns(.init(removedTurnIDs: [turn.turnID], turns: [])))
+        let handle = try FileHandle(forWritingTo: journal)
+        defer { try? handle.close() }
+        try handle.seekToEnd()
+        try handle.write(contentsOf: MeetingStore.encoder().encode(deletion) + Data([10]))
+
+        let reopened = MeetingStore(paths: paths)
+        await #expect(throws: MeetingStoreError.invalidJournal) {
+            try await reopened.details(for: id, privacyMode: false)
+        }
+    }
 }

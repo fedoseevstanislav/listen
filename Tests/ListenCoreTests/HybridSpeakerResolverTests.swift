@@ -6,6 +6,143 @@ import Testing
 struct HybridSpeakerResolverTests {
     private static let vector: [Float] = [1] + Array(repeating: 0, count: VoiceprintStore.dim - 1)
 
+    private struct ScriptedDiarizer: DiarizationProvider {
+        let result: @Sendable (URL) async throws -> DiarizationResult
+
+        func diarize(wavURL: URL, track: AudioTrack) async throws -> DiarizationResult {
+            try await result(wavURL)
+        }
+    }
+
+    @Test
+    func splitsTimedTurnIntoTwoSpeakersAndPersistsAfterEnd() async throws {
+        let fixture = TestPaths()
+        defer { fixture.remove() }
+        let paths = try fixture.make()
+        let store = MeetingStore(paths: paths)
+        let voiceprints = try VoiceprintStore(paths: paths)
+        let me = try await voiceprints.selfProfile()
+        let guest = try await voiceprints.createProfile(displayName: "Guest")
+        let other: [Float] = [0, 1] + Array(repeating: 0, count: VoiceprintStore.dim - 2)
+        try await voiceprints.enrollSample(profileID: me.id, vector: Self.vector, durationSec: 3)
+        try await voiceprints.enrollSample(profileID: guest.id, vector: other, durationSec: 3)
+        let diarizer = ScriptedDiarizer { _ in
+            .init(segments: [.init(startSec: 0, endSec: 3, clusterLabel: "A"),
+                             .init(startSec: 3, endSec: 6, clusterLabel: "B")],
+                  clusterEmbeddings: ["A": (Self.vector, 3), "B": (other, 3)])
+        }
+        let resolver = HybridSpeakerResolver(diarizer: diarizer, voiceprints: voiceprints, meetings: store)
+        let words: [TranscriptWord] = [
+            .init(startSec: 1, endSec: 1.4, text: "Our"),
+            .init(startSec: 1.5, endSec: 2, text: "plan."),
+            .init(startSec: 3.2, endSec: 3.5, text: "Sounds"),
+            .init(startSec: 3.6, endSec: 4.2, text: "good."),
+        ]
+        let turn = TranscriptTurn(startSec: 1, endSec: 4.2, track: .mic, speaker: "Me",
+                                  speakerSource: .trackDefault, text: "Our plan. Sounds good.", words: words)
+        let meeting = try await store.startMeeting(title: "Meeting", captureMode: .offlineRoom, sttEngine: "fixture")
+        let id = meeting.meetingID
+        try await store.appendTurn(turn, to: id)
+        try await store.finalizeMeeting(id, notes: "Keep the note.")
+        let resolved = try #require(try await resolver.resolveAndApply(to: id, privacyMode: false,
+                                                                      tracks: [.mic: fixture.root], zoomHints: []))
+        let pieces = resolved.meeting.turns
+        #expect(pieces.map(\.speaker) == ["Me", "Guest"])
+        #expect(pieces.map(\.speakerSource) == [.voiceprint, .voiceprint])
+        #expect(pieces.map(\.speakerCluster) == ["mic:cluster:A", "mic:cluster:B"])
+        #expect(pieces.map(\.startSec) == [1, 3.2])
+        #expect(pieces.map(\.endSec) == [2, 4.2])
+        #expect(pieces.map(\.text) == ["Our plan.", "Sounds good."])
+        #expect(pieces.map { $0.words ?? [] } == [Array(words.prefix(2)), Array(words.suffix(2))])
+        #expect(pieces.first?.turnID == turn.turnID)
+        #expect(Set(pieces.map(\.turnID)).count == 2)
+        let reopened = try #require(try await MeetingStore(paths: paths).details(for: id, privacyMode: false))
+        #expect(reopened.turns == pieces)
+        #expect(reopened.notes == "Keep the note.")
+    }
+
+    @Test
+    func shortSingleWordDiarizerJitterDoesNotSplit() async throws {
+        let fixture = TestPaths()
+        defer { fixture.remove() }
+        let paths = try fixture.make()
+        let diarizer = ScriptedDiarizer { _ in
+            .init(segments: [.init(startSec: 0, endSec: 0.9, clusterLabel: "A"),
+                             .init(startSec: 0.9, endSec: 1.15, clusterLabel: "B"),
+                             .init(startSec: 1.15, endSec: 3, clusterLabel: "A")])
+        }
+        let resolver = HybridSpeakerResolver(diarizer: diarizer, voiceprints: try VoiceprintStore(paths: paths),
+                                             meetings: MeetingStore(paths: paths))
+        let words: [TranscriptWord] = [
+            .init(startSec: 0.1, endSec: 0.3, text: "We"),
+            .init(startSec: 0.4, endSec: 0.7, text: "can"),
+            .init(startSec: 0.92, endSec: 1.13, text: "just"),
+            .init(startSec: 1.2, endSec: 1.55, text: "wait"),
+            .init(startSec: 1.6, endSec: 2, text: "here."),
+        ]
+        let turn = TranscriptTurn(startSec: 0.1, endSec: 2, track: .mic, speaker: "Me",
+                                  speakerSource: .trackDefault, text: "We can just wait here.", words: words)
+        let resolution = try await resolver.resolve(mode: .offlineRoom, tracks: [.mic: fixture.root], turns: [turn])
+        #expect(resolution.turns == [turn.assigningSpeaker("Speaker A", source: .diarizer, cluster: "mic:cluster:A")])
+    }
+
+    @Test
+    func livePassReadsOnlyFlushedAudioAndKeepsConcurrentRelabelAndNotes() async throws {
+        let fixture = TestPaths()
+        defer { fixture.remove() }
+        let paths = try fixture.make()
+        let store = MeetingStore(paths: paths)
+        let meeting = try await store.startMeeting(title: "Meeting", captureMode: .offlineRoom, sttEngine: "fixture",
+                                                   privacyMode: true)
+        let id = meeting.meetingID
+        let clock = ContinuousClock.now
+        let writer = try WavChunkWriter(paths: paths, id: id, track: .mic, now: clock)
+        let audio = [Int16](repeating: 8_000, count: WavChunkWriter.sampleRate)
+        try audio.withUnsafeBufferPointer {
+            try writer.append($0, now: clock + .seconds(1))
+            try writer.append($0, now: clock + .seconds(2))
+            try writer.append($0, now: clock + .seconds(2))
+        }
+        let first = TranscriptTurn(startSec: 0, endSec: 0.8, track: .mic, speaker: "Me",
+                                   speakerSource: .trackDefault, text: "First", speakerCluster: "provisional-A")
+        let words: [TranscriptWord] = [
+            .init(startSec: 1, endSec: 1.15, text: "Second"),
+            .init(startSec: 1.2, endSec: 1.4, text: "speaker."),
+            .init(startSec: 1.5, endSec: 1.7, text: "Third"),
+            .init(startSec: 1.8, endSec: 2, text: "speaker."),
+        ]
+        let second = TranscriptTurn(startSec: 1, endSec: 2, track: .mic, speaker: "Me",
+                                    speakerSource: .trackDefault, text: "Second speaker. Third speaker.",
+                                    speakerCluster: "provisional-B", words: words)
+        try await store.appendTurn(first, to: id)
+        try await store.appendTurn(second, to: id)
+        let diarizer = ScriptedDiarizer { snapshot in
+            #expect(snapshot.lastPathComponent.hasPrefix(".speakers-"))
+            let size = try Data(contentsOf: snapshot).count
+            #expect(size == WavChunkWriter.headerByteCount + 2 * FlushedWAV.bytesPerSecond)
+            _ = try await store.relabelSpeaker(in: id, privacyMode: true, clusterLabel: first.speakerGroup, name: "Assigned")
+            _ = try await store.saveNotes("Keep the notes.", for: id, privacyMode: true)
+            return .init(segments: [.init(startSec: 0, endSec: 1, clusterLabel: "A"),
+                                    .init(startSec: 1, endSec: 1.5, clusterLabel: "B"),
+                                    .init(startSec: 1.5, endSec: 2, clusterLabel: "C")])
+        }
+        let resolver = HybridSpeakerResolver(diarizer: diarizer, voiceprints: try VoiceprintStore(paths: paths),
+                                             meetings: store)
+        let result = try #require(try await resolver.resolveLiveAndApply(to: id, privacyMode: true, paths: paths,
+            attendeeHints: [], zoomHints: [], threshold: VoiceprintStore.defaultMatchThreshold))
+        #expect(result.meeting.turns.prefix(2).map(\.turnID) == [first.turnID, second.turnID])
+        #expect(Set(result.meeting.turns.map(\.turnID)).count == 3)
+        #expect(result.meeting.turns.map(\.speaker) == ["Assigned", "Speaker B", "Speaker C"])
+        #expect(result.meeting.turns.map(\.speakerSource) == [.manual, .diarizer, .diarizer])
+        #expect(result.meeting.notes == "Keep the notes.")
+        #expect(!FileManager.default.fileExists(atPath: paths.exportRoot.path))
+        try writer.close()
+        try await store.finalizeMeeting(id)
+        let reopened = try #require(try await MeetingStore(paths: paths).details(for: id, privacyMode: true))
+        #expect(reopened.turns == result.meeting.turns)
+        #expect(reopened.notes == result.meeting.notes)
+    }
+
     private actor Diarizer: DiarizationProvider {
         enum Failure: Error { case unavailable }
 
@@ -31,6 +168,20 @@ struct HybridSpeakerResolverTests {
             return .init(segments: segments,
                          clusterEmbeddings: ["S1": (HybridSpeakerResolverTests.vector, 3)])
         }
+    }
+
+    @Test
+    func missingAudioSkipsOnlyTracksThatNeedDiarization() async throws {
+        let fixture = TestPaths()
+        defer { fixture.remove() }
+        let paths = try fixture.make()
+        let diarizer = Diarizer()
+        let resolver = HybridSpeakerResolver(diarizer: diarizer, voiceprints: try VoiceprintStore(paths: paths),
+                                             meetings: MeetingStore(paths: paths))
+        let resolution = try await resolver.resolve(mode: .onlineSolo, tracks: [:], turns: turns())
+        #expect(resolution.skippedTracks == [.system])
+        #expect(resolution.failedTracks.isEmpty)
+        #expect(await diarizer.tracks.isEmpty)
     }
 
     @Test(arguments: [false, true], [false, true])
@@ -69,10 +220,13 @@ struct HybridSpeakerResolverTests {
         #expect(reopened.notes == "Keep this note.")
         let directory = paths.meetingDirectory(id: id, privacyMode: true)
         let journal = try Data(contentsOf: directory.appendingPathComponent("live.jsonl"))
-        let labels = try journal.split(separator: 10).compactMap { line -> String? in
+        let labels = try journal.split(separator: 10).flatMap { line -> [String] in
             let event = try MeetingStore.decoder().decode(LiveEvent.self, from: Data(line))
-            guard case .turn(let turn) = event.payload, turn.track == .mic else { return nil }
-            return turn.speaker
+            switch event.payload {
+            case .turn(let turn): return turn.track == .mic ? [turn.speaker] : []
+            case .replaceTurns(let batch): return batch.turns.filter { $0.track == .mic }.map(\.speaker)
+            default: return []
+            }
         }
         #expect(labels == ["Unknown", "Me"])
         let markdown = try String(contentsOf: directory.appendingPathComponent("meeting.md"), encoding: .utf8)
