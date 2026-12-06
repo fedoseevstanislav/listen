@@ -30,6 +30,12 @@ public struct OpenAICompatibleLLMProvider: LLMProvider {
                            privacyMode: privacyMode)
     }
 
+    public func suggestTitle(transcript: String, notes: String, privacyMode: Bool) async throws -> String {
+        let response = try await complete(MeetingPromptText.suggestTitle(transcript: transcript, notes: notes),
+                                          privacyMode: privacyMode)
+        return try MeetingTitleGenerator.cleanCloudTitle(response)
+    }
+
     private func complete(_ prompt: String, privacyMode: Bool) async throws -> String {
         try PrivacyGuard.assertCloudAllowed(privacyMode: privacyMode, operation: "LLM:\(id)")
         try Task.checkCancellation()

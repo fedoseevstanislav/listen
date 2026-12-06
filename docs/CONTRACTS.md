@@ -28,7 +28,8 @@ Standard Mode meetings write to `<export_root>/meetings/<meeting_id>/` (UUID v4 
 
 ### 2.1 Files & Atomic Write Rules
 1. **`manifest.json`** — rewritten atomically (`write temp file in same dir -> fsync -> rename`) on state or revision change:
-   - Required fields: `schema_version` (`1`), `meeting_id` (UUID), `title` (string), `started_at` (RFC 3339 UTC), `ended_at` (RFC 3339 UTC or `null`), `privacy_mode` (`false` in `<export_root>`, `true` in `private-meetings/`), `status` (`recording` | `finalizing` | `final` | `failed`), `capture_mode` (`online_solo` | `online_shared_mic` | `offline_room`), `stt_engine` (string), `participants` (array of strings), `revision` (monotonic int starting at `1`, increments only when transcript or notes change — NOT on heartbeat), `heartbeat_at` (RFC 3339 UTC).
+   - Required fields: `schema_version` (`1`), `meeting_id` (UUID), `title` (string), `started_at` (RFC 3339 UTC), `ended_at` (RFC 3339 UTC or `null`), `privacy_mode` (`false` in `<export_root>`, `true` in `private-meetings/`), `status` (`recording` | `finalizing` | `final` | `failed`), `capture_mode` (`online_solo` | `online_shared_mic` | `offline_room`), `stt_engine` (string), `participants` (array of strings), `revision` (monotonic int starting at `1`, increments when the transcript, notes, or title change), `heartbeat_at` (RFC 3339 UTC).
+   - The optional `title_source` field records `placeholder`, `calendar`, `manual`, or `automatic`. Automatic title generation only replaces a `placeholder`.
 2. **`live.jsonl`** — append-only UTF-8 newline-delimited JSON, flushed after each event (never rewritten mid-meeting; finalized transcripts are written to `meeting.md`):
    - Common envelope: `{"seq": int, "ts": "RFC3339", "type": "..."}`
    - Event types:
@@ -37,8 +38,9 @@ Standard Mode meetings write to `<export_root>/meetings/<meeting_id>/` (UUID v4 
      - `screenshot`: `{"path": "screenshots/shot_0001.png", "captured_at": "RFC3339", "dhash": "16-hex", "app_bundle": string}`
      - `end`: `{"ended_at": "RFC3339", "total_turns": int, "status": "final"|"failed"}`
    - A `turn` may include a meeting-local `speaker_cluster`, which identifies the same cluster across label edits. Post-call edits append replacement turns for existing `turn_id` values after `end`. The optional manifest field `speaker_revision_through` records the last amendment published to Markdown.
-3. **`meeting.md`** — written atomically on meeting finalization, speaker re-labeling, and AI note regeneration. Live snapshots include finalized turns.
-   - YAML frontmatter: `source: listen`, `document_id: '<uuid>'`, `meeting_date: 'YYYY-MM-DD'`, `started_at: '<RFC3339>'`, `stt_engine: '<id>'`, `participants: [...]`, `privacy_mode: <bool>` (`false` in `<export_root>`, `true` in `private-meetings/`).
+3. **`meeting.md`** — written atomically on meeting finalization, title changes, speaker re-labeling, and note updates. Live snapshots include finalized turns.
+   - YAML frontmatter: `source: listen`, `document_id: '<uuid>'`, `title: '<current title>'`, `meeting_date: 'YYYY-MM-DD'`, `started_at: '<RFC3339>'`, `stt_engine: '<id>'`, `participants: [...]`, `privacy_mode: <bool>` (`false` in `<export_root>`, `true` in `private-meetings/`).
+   - A title change replaces Markdown and manifest under the meeting lock. A temporary `.pending-title.json` records the update so Listen can complete an interrupted rename on reopen.
    - Body sections in fixed order: `## Notes` (optional user/enhanced notes), `## Screenshots` (optional relative Markdown image links), `## Transcript` followed by one turn per line formatted strictly as `<Speaker Label>: <utterance text>` (no inline timestamps breaking speaker-turn parsers).
 4. **`screenshots/`** — PNG images (`shot_0001.png`, ...) saved **only** while an active screen share is detected and 64-bit perceptual dHash Hamming distance vs previous saved frame exceeds `dhash_threshold` (default `4`, sampled at `screenshot_interval_sec`, default `5`).
 
