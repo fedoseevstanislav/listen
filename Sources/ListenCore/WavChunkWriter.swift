@@ -14,26 +14,50 @@ public final class WavChunkWriter {
     public enum WriterError: Error, Equatable, Sendable {
         case fileTooLarge
         case closed
+        case invalidArchive
     }
 
     public let url: URL
+    public let existingDataBytes: Int
     private var descriptor: Int32
     private var dataBytes: UInt32 = 0
     private var flushedBytes: UInt32 = 0
     private var lastFlush: ContinuousClock.Instant
 
-    public convenience init(paths: StoragePaths, id: MeetingID, track: Track,
+    public convenience init(paths: StoragePaths, id: MeetingID, track: Track, appending: Bool = false,
                 now: ContinuousClock.Instant = ContinuousClock.now) throws {
         let directory = try paths.validatedDirectory(paths.audioDirectory(id: id))
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
-        try self.init(url: directory.appendingPathComponent(track.rawValue), now: now)
+        try self.init(url: directory.appendingPathComponent(track.rawValue), appending: appending, now: now)
     }
 
-    init(url: URL, now: ContinuousClock.Instant = .now) throws {
+    init(url: URL, appending: Bool = false, now: ContinuousClock.Instant = .now) throws {
         self.url = url
-        descriptor = try DurableFile.openExclusive(url)
         lastFlush = now
+        if appending {
+            let fd = open(url.path, O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+            guard fd >= 0 else { throw DurableFile.error() }
+            do {
+                var info = stat()
+                guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1,
+                      let size = try Self.publishedDataBytes(in: FileHandle(fileDescriptor: fd, closeOnDealloc: false))
+                else { throw WriterError.invalidArchive }
+                let end = Int64(Self.headerByteCount + size)
+                // A crash may have left samples beyond the last published header.
+                if info.st_size > end, ftruncate(fd, end) != 0 { throw DurableFile.error() }
+                existingDataBytes = size
+                dataBytes = UInt32(size)
+                flushedBytes = dataBytes
+                descriptor = fd
+            } catch {
+                Darwin.close(fd)
+                throw error
+            }
+            return
+        }
+        existingDataBytes = 0
+        descriptor = try DurableFile.openExclusive(url)
         do {
             try writeHeader()
             try DurableFile.sync(descriptor)
@@ -76,6 +100,19 @@ public final class WavChunkWriter {
         try flush(now: ContinuousClock.now)
     }
 
+    func padWithSilence(to byteCount: Int) throws {
+        guard byteCount > Int(dataBytes) else { return }
+        guard byteCount <= Int(UInt32.max - 36), byteCount.isMultiple(of: 2) else {
+            throw WriterError.fileTooLarge
+        }
+        // Extending a regular file fills the gap with zero PCM without allocating a sample buffer.
+        guard ftruncate(descriptor, Int64(Self.headerByteCount + byteCount)) == 0 else {
+            throw DurableFile.error()
+        }
+        dataBytes = UInt32(byteCount)
+        try flush(now: .now)
+    }
+
     private func flush(now: ContinuousClock.Instant) throws {
         if dataBytes != flushedBytes {
             try writeHeader()
@@ -105,6 +142,17 @@ public final class WavChunkWriter {
         return header
     }
 
+    static func publishedDataBytes(in handle: FileHandle) throws -> Int? {
+        guard let bytes = try handle.read(upToCount: headerByteCount),
+              bytes.count == headerByteCount else { return nil }
+        let size = bytes.withUnsafeBytes {
+            UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: 40, as: UInt32.self))
+        }
+        guard size <= UInt32.max - 36, size.isMultiple(of: 2), bytes == header(dataBytes: size),
+              try handle.seekToEnd() >= UInt64(headerByteCount) + UInt64(size) else { return nil }
+        return Int(size)
+    }
+
     private static func appendLittleEndian<T: FixedWidthInteger>(_ value: T, to data: inout Data) {
         var encoded = value.littleEndian
         withUnsafeBytes(of: &encoded) { data.append(contentsOf: $0) }
@@ -122,15 +170,8 @@ struct FlushedWAV {
         do { descriptor = try DurableFile.openJournal(url) }
         catch let error as POSIXError where error.code == .ENOENT { return nil }
         let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
-        guard let header = try handle.read(upToCount: WavChunkWriter.headerByteCount),
-              header.count == WavChunkWriter.headerByteCount else { return nil }
-        let (riffSize, pcmSize) = header.withUnsafeBytes { bytes in
-            (Int(UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: 4, as: UInt32.self))),
-             Int(UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: 40, as: UInt32.self))))
-        }
-        guard riffSize == pcmSize + 36, pcmSize.isMultiple(of: 2),
-              try handle.seekToEnd() >= UInt64(WavChunkWriter.headerByteCount + pcmSize) else { return nil }
-        byteCount = pcmSize
+        guard let size = try WavChunkWriter.publishedDataBytes(in: handle) else { return nil }
+        byteCount = size
         self.handle = handle
     }
 

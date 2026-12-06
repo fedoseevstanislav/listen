@@ -5,6 +5,7 @@ import SwiftUI
 struct WorkspaceView: View {
     @Bindable var model: AppModel
     @FocusState private var focusedTitle: MeetingID?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(model: AppModel) {
         self.model = model
@@ -40,8 +41,8 @@ struct WorkspaceView: View {
                             }
                             Spacer()
                             if meeting.meetingID == model.recordingMeetingID {
-                                Circle().fill(.red).frame(width: 7, height: 7)
-                                    .accessibilityLabel("Recording")
+                                Circle().fill(model.isPaused ? Color.secondary : .red).frame(width: 7, height: 7)
+                                    .accessibilityLabel(model.isPaused ? "Paused" : "Recording")
                             }
                             if meeting.privacyMode {
                                 Image(systemName: "lock.fill")
@@ -68,11 +69,13 @@ struct WorkspaceView: View {
                     promptBar(prompt)
                 }
                 if let document = model.currentDocument {
+                    Divider()
                     HSplitView {
                         editor(document).frame(minWidth: 300)
                         if model.showTranscript { transcript(document).frame(minWidth: 230, idealWidth: 300) }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .clipped()
                     if model.showChat && !chatBlocked {
                         Divider()
                         TranscriptChat(model: model, document: document)
@@ -108,8 +111,10 @@ struct WorkspaceView: View {
                                 .frame(width: 16, alignment: .center)
                                 .accessibilityHidden(true)
                             Text("Privacy Mode")
+                                .lineLimit(1)
                         }
-                        .frame(width: 112)
+                        .fixedSize()
+                        .padding(.horizontal, 4)
                     }
                     .toggleStyle(.button)
                     .disabled(model.isRecording || model.changingRecording)
@@ -119,7 +124,23 @@ struct WorkspaceView: View {
                         RecordingHUD(model: model)
                     }
                 }
-                ToolbarItem(placement: .primaryAction) {
+                ToolbarItemGroup(placement: .primaryAction) {
+                    if model.recordingMeetingID != nil {
+                        Button {
+                            Task {
+                                if model.isPaused { await model.resumeRecording() }
+                                else { await model.pauseRecording() }
+                            }
+                        } label: {
+                            Label(model.isPaused ? "Resume" : "Pause",
+                                  systemImage: model.isPaused ? "play.fill" : "pause.fill")
+                                .font(.callout.weight(.semibold))
+                                .frame(width: 84, height: 26)
+                        }
+                        .labelStyle(.titleAndIcon)
+                        .disabled(model.changingRecording)
+                        .help(model.isPaused ? "Resume Recording" : "Pause Recording")
+                    }
                     Button {
                         Task {
                             if model.isRecording { await model.stop() }
@@ -280,6 +301,7 @@ struct WorkspaceView: View {
         if model.changingRecording {
             return model.captureState == .finalizing ? "Finishing" : "Please wait"
         }
+        if model.isPaused { return "Paused" }
         switch model.captureState {
         case .idle: return "Ready"
         case .armed: return "Ready to start"
@@ -324,30 +346,9 @@ struct WorkspaceView: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
-            HStack(spacing: 10) {
-                Button("Enhance Notes", systemImage: "sparkles") {
-                    Task { await model.enhance(document) }
-                }
-                .controlSize(.small)
-                .disabled(document.enhancing || model.aiBlocked(for: document) || model.settings.notesEngine == .local)
-                if model.aiBlocked(for: document) {
-                    Label("Cloud AI blocked", systemImage: "lock.fill").font(.caption).foregroundStyle(.secondary)
-                }
-                if document.enhancing { ProgressView().controlSize(.small) }
-                if model.canReanalyzeSpeakers(for: document) {
-                    Button("Re-analyze Speakers", systemImage: "arrow.clockwise") {
-                        Task { await model.reanalyzeSpeakers(for: document) }
-                    }
-                    .buttonStyle(.borderless)
-                    .controlSize(.small)
-                    .disabled(document.reanalyzing || document.editingSpeaker)
-                    if document.reanalyzing {
-                        ProgressView().controlSize(.small).accessibilityLabel("Re-analyzing speakers")
-                    }
-                }
-                if model.canControlScreenCapture(for: document) {
-                    screenCaptureMenu
-                }
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 10) { editorActions(document) }
+                VStack(alignment: .leading, spacing: 6) { editorActions(document) }
             }
             if !document.screenshotURLs.isEmpty || (model.canControlScreenCapture(for: document)
                 && (model.screenShareDetected || model.manualShareOverride)) {
@@ -372,6 +373,40 @@ struct WorkspaceView: View {
         .padding(.horizontal, 36)
         .padding(.vertical, 24)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    @ViewBuilder
+    private func editorActions(_ document: MeetingDocument) -> some View {
+        if document.manifest.endedAt != nil && !model.isRecording && !model.changingRecording {
+            Button("Continue Recording", systemImage: "record.circle") {
+                Task { await model.continueMeeting(document) }
+            }
+            .controlSize(.small)
+            .disabled(document.reanalyzing || document.editingSpeaker)
+        }
+        Button("Enhance Notes", systemImage: "sparkles") {
+            Task { await model.enhance(document) }
+        }
+        .controlSize(.small)
+        .disabled(document.enhancing || model.aiBlocked(for: document) || model.settings.notesEngine == .local)
+        if model.aiBlocked(for: document) {
+            Label("Cloud AI blocked", systemImage: "lock.fill").font(.caption).foregroundStyle(.secondary)
+        }
+        if document.enhancing { ProgressView().controlSize(.small) }
+        if model.canReanalyzeSpeakers(for: document) {
+            Button("Re-analyze Speakers", systemImage: "arrow.clockwise") {
+                Task { await model.reanalyzeSpeakers(for: document) }
+            }
+            .buttonStyle(.borderless)
+            .controlSize(.small)
+            .disabled(document.reanalyzing || document.editingSpeaker)
+            if document.reanalyzing {
+                ProgressView().controlSize(.small).accessibilityLabel("Re-analyzing speakers")
+            }
+        }
+        if model.canControlScreenCapture(for: document) {
+            screenCaptureMenu
+        }
     }
 
     private var screenCaptureMenu: some View {
@@ -435,26 +470,69 @@ struct WorkspaceView: View {
 
     private func transcript(_ document: MeetingDocument) -> some View {
         @Bindable var document = document
-        return VStack(alignment: .leading, spacing: 12) {
-            Text(document.manifest.endedAt == nil ? "Live Transcript" : "Transcript").font(.headline)
-            if document.turns.isEmpty {
-                Text("Transcript will appear here.").foregroundStyle(.secondary).font(.callout)
-                Spacer()
-            } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 14) {
-                        ForEach(TranscriptParagraph.coalescing(document.turns)) { paragraph in
-                            VStack(alignment: .leading, spacing: 4) {
-                                speakerMenu(for: paragraph, in: document)
-                                Text(paragraph.text).lineSpacing(3)
+        let isActiveMeeting = model.recordingMeetingID == document.manifest.meetingID
+        return ScrollViewReader { proxy in
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Text(isActiveMeeting ? "Live Transcript" : "Transcript").font(.headline)
+                    Spacer(minLength: 4)
+                    if !document.turns.isEmpty {
+                        Button("Latest", systemImage: "arrow.down") {
+                            document.followLiveTranscript = true
+                            scrollToLatest(proxy)
+                        }
+                        .buttonStyle(.borderless)
+                        .controlSize(.small)
+                        .help("Jump to Latest")
+                    }
+                }
+                if document.turns.isEmpty {
+                    Text("Transcript will appear here.").foregroundStyle(.secondary).font(.callout)
+                    Spacer()
+                } else {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 14) {
+                            ForEach(TranscriptParagraph.coalescing(document.turns)) { paragraph in
+                                VStack(alignment: .leading, spacing: 4) {
+                                    speakerMenu(for: paragraph, in: document)
+                                    Text(paragraph.text).lineSpacing(3)
+                                }
                             }
+                            Color.clear.frame(height: 1).id("transcript-bottom")
+                        }
+                        .padding(.top, 2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                    }
+                    .scrollIndicators(.visible)
+                    .clipped()
+                    .onScrollPhaseChange { _, phase, context in
+                        let geometry = context.geometry
+                        if phase == .interacting {
+                            document.transcriptScrollStart = geometry.contentOffset.y
+                        } else if phase == .idle {
+                            defer { document.transcriptScrollStart = nil }
+                            guard let start = document.transcriptScrollStart else { return }
+                            let remaining = geometry.contentSize.height - geometry.visibleRect.maxY
+                            if remaining <= 12 { document.followLiveTranscript = true }
+                            else if geometry.contentOffset.y < start { document.followLiveTranscript = false }
+                        } else if phase == .animating {
+                            document.transcriptScrollStart = nil
                         }
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .textSelection(.enabled)
+                    .onChange(of: TranscriptTail(document.turns), initial: true) {
+                        guard isActiveMeeting, document.followLiveTranscript,
+                              document.transcriptScrollStart == nil else { return }
+                        scrollToLatest(proxy)
+                    }
+                    .onChange(of: isActiveMeeting) {
+                        if isActiveMeeting, document.followLiveTranscript { scrollToLatest(proxy) }
+                    }
+                    .onDisappear { document.transcriptScrollStart = nil }
                 }
             }
         }
+        .id(document.manifest.meetingID)
         .padding(18)
         .frame(maxHeight: .infinity, alignment: .topLeading)
         .alert("New Person", isPresented: Binding(
@@ -469,6 +547,24 @@ struct WorkspaceView: View {
                 Task { await model.labelSpeaker(cluster, in: document, newName: name) }
             }
             .disabled(document.newPersonName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+    }
+
+    private func scrollToLatest(_ proxy: ScrollViewProxy) {
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.22)) {
+            proxy.scrollTo("transcript-bottom", anchor: .bottom)
+        }
+    }
+
+    private struct TranscriptTail: Equatable {
+        let count: Int
+        let lastID: String?
+        let lastText: String?
+
+        init(_ turns: [TranscriptTurn]) {
+            count = turns.count
+            lastID = turns.last?.turnID
+            lastText = turns.last?.text
         }
     }
 
@@ -550,29 +646,36 @@ private struct RecordingHUD: View {
         let seconds = Int(elapsed)
         let timer = String(format: "%02d:%02d", seconds / 60, seconds % 60)
         let level = max(model.micLevel, model.systemLevel)
+        let paused = model.isPaused
         HStack(spacing: 8) {
-            Circle().fill(.red)
+            Circle().fill(paused ? Color.secondary : .red)
                 .frame(width: 8, height: 8)
-                .opacity(reduceMotion ? 1 : 0.74 + 0.26 * cos(elapsed * .pi * 1.6))
+                .opacity(paused || reduceMotion ? 1 : 0.74 + 0.26 * cos(elapsed * .pi * 1.6))
             Text(timer).font(.system(.callout, design: .monospaced).weight(.semibold))
                 .frame(minWidth: 42)
                 .fixedSize()
-            HStack(spacing: 2) {
-                ForEach(Self.barWeights.indices, id: \.self) { index in
-                    let motion = reduceMotion ? 1 : 0.76 + 0.24 * sin(elapsed * 17 + Double(index) * 1.7)
-                    Capsule().fill(.red)
-                        .frame(width: 3, height: 3 + 13 * Self.barWeights[index] * level * motion)
+            Group {
+                if paused {
+                    Text("Paused").font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                } else {
+                    HStack(spacing: 2) {
+                        ForEach(Self.barWeights.indices, id: \.self) { index in
+                            let motion = reduceMotion ? 1 : 0.76 + 0.24 * sin(elapsed * 17 + Double(index) * 1.7)
+                            Capsule().fill(.red)
+                                .frame(width: 3, height: 3 + 13 * Self.barWeights[index] * level * motion)
+                        }
+                    }
+                    .animation(reduceMotion ? nil : .linear(duration: 0.07), value: elapsed)
                 }
             }
-            .frame(height: 16)
-            .animation(reduceMotion ? nil : .linear(duration: 0.07), value: elapsed)
+            .frame(width: 42, height: 16)
         }
         .padding(.horizontal, 9)
         .padding(.vertical, 5)
-        .background(.red.opacity(0.09), in: Capsule())
+        .background((paused ? Color.secondary : .red).opacity(0.09), in: Capsule())
         .fixedSize()
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Recording")
+        .accessibilityLabel(paused ? "Paused" : "Recording")
         .accessibilityValue(Text(timer))
     }
 }

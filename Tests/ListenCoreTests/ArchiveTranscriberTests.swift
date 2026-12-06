@@ -55,6 +55,135 @@ struct ArchiveTranscriberTests {
         }
     }
 
+    private actor ContinuationSpeech: STTProvider {
+        nonisolated let id = "continuation-fixture"
+        nonisolated let isCloud: Bool
+        private(set) var inputs: [AudioTrack: Data] = [:]
+        private(set) var privacyModes: [Bool] = []
+
+        init(cloud: Bool) { isCloud = cloud }
+
+        func transcribe(wavURL: URL, track: AudioTrack, captureMode: CaptureMode,
+                        privacyMode: Bool) throws -> [TranscriptTurn] {
+            inputs[track, default: Data()].append(try Data(contentsOf: wavURL).dropFirst(44))
+            privacyModes.append(privacyMode)
+            return [TranscriptTurn(startSec: 0.25, endSec: 0.75, track: track, speaker: "Speaker",
+                                   speakerSource: .trackDefault, text: "Continued",
+                                   words: [.init(startSec: 0.25, endSec: 0.75, text: "Continued")])]
+        }
+    }
+
+    @Test(arguments: [false, true], [false, true])
+    func continuationKeepsOriginalMeetingAndTranscribesOnlyAppendedSamples(privacy: Bool, recover: Bool) async throws {
+        let fixture = TestPaths()
+        defer { fixture.remove() }
+        let paths = try fixture.make()
+        let id = MeetingID()
+        let date = Date(timeIntervalSince1970: 1_800_000_000)
+        let resumedAt = date.addingTimeInterval(100)
+        let stoppedAt = resumedAt.addingTimeInterval(20)
+        let notes = "Keep the original notes."
+        let title = "Quarterly planning"
+        let speech = ContinuationSpeech(cloud: !privacy)
+        let prior = TranscriptTurn(startSec: 0.5, endSec: 1, track: .mic, speaker: "Original",
+                                   speakerSource: .manual, text: "Original discussion", speakerCluster: "mic:original")
+        let png = Data([137, 80, 78, 71, 13, 10, 26, 10])
+        let newPNG = png + Data([1])
+        let first = MeetingStore(paths: paths)
+        _ = try await first.startMeeting(id: id, title: title, captureMode: .onlineSharedMic,
+            sttEngine: speech.id, privacyMode: privacy, titleSource: .manual, at: date)
+        try await first.appendTurn(prior, to: id, at: date.addingTimeInterval(1))
+        try await first.appendScreenshot(to: id, screenShareActive: true, at: date.addingTimeInterval(2)) {
+            ScreenshotFrame(png: png, differenceHash: 0, appBundle: "meeting")
+        }
+        for track in WavChunkWriter.Track.allCases {
+            let writer = try WavChunkWriter(paths: paths, id: id, track: track)
+            try append(seconds: 0..<3, to: writer, at: .now)
+            try writer.close()
+        }
+        let completed = try await first.finalizeMeeting(id, notes: notes, status: recover ? .failed : .final,
+                                                       at: date.addingTimeInterval(3))
+        let sweeper = AudioArchiveSweeper(paths: paths, store: try VoiceprintStore(paths: paths))
+        try await sweeper.registerExistingArchive(meetingID: id, retention: .week,
+                                                  createdAt: date.addingTimeInterval(-8 * 86_400))
+
+        do {
+            let store = MeetingStore(paths: paths)
+            let meeting = try await store.reopenMeeting(id: id, privacyMode: privacy, at: resumedAt)
+            #expect(meeting.meetingID == id)
+            #expect(meeting.status == .recording)
+            #expect(meeting.endedAt == nil)
+            #expect(meeting.startedAt == completed.startedAt)
+            #expect(meeting.revision == completed.revision + 1)
+            #expect(meeting.privacyMode == privacy)
+            await #expect(throws: MeetingStoreError.notRecording) {
+                try await store.reopenMeeting(id: id, privacyMode: privacy)
+            }
+            #expect(try await first.recoverInterruptedMeetings(at: stoppedAt).isEmpty)
+            try await sweeper.sweepExpired(now: resumedAt)
+            let reopened = try #require(try await store.details(for: id, privacyMode: privacy))
+            #expect(reopened.turns == [prior])
+            #expect(reopened.notes == notes)
+            #expect(reopened.screenshotURLs.count == 1)
+            try await store.appendScreenshot(to: id, screenShareActive: true, at: resumedAt) {
+                ScreenshotFrame(png: newPNG, differenceHash: .max, appBundle: "meeting")
+            }
+
+            let mic = CaptureFeed(rate: 16_000)
+            let system = CaptureFeed(rate: 16_000)
+            let writer = try AudioArchiveDrain(paths: paths, id: id, micFeed: mic, systemEnabled: true,
+                                               appending: true, minimumStartSec: prior.endSec)
+            #expect(writer.initialOffsets == [.mic: 96_000, .system: 96_000])
+            try writer.setSystemFeed(system)
+            let worker = ArchiveTranscriber(paths: paths, meeting: meeting,
+                dispatcher: STTDispatcher(provider: speech), store: store, initialOffsets: writer.initialOffsets)
+            #expect(try await worker.transcribeAvailable().isEmpty)
+            #expect(await speech.inputs.isEmpty)
+            let input = [Float](repeating: 0.5, count: 16_000)
+            for feed in [mic, system] {
+                _ = input.withUnsafeBufferPointer { feed.write(from: $0.baseAddress!, count: $0.count) }
+            }
+            try writer.stop()
+            for track in WavChunkWriter.Track.allCases {
+                let url = paths.audioDirectory(id: id).appendingPathComponent(track.rawValue)
+                let bytes = try Data(contentsOf: url)
+                #expect(bytes.prefix(44) == WavChunkWriter.header(dataBytes: 128_000))
+                #expect(bytes.count == 128_044)
+            }
+            if privacy {
+                let cloud = ContinuationSpeech(cloud: true)
+                let blocked = ArchiveTranscriber(paths: paths, meeting: meeting,
+                    dispatcher: STTDispatcher(provider: cloud), store: store, initialOffsets: writer.initialOffsets)
+                await #expect(throws: PrivacyModeBlockedError(operation: "STT:continuation-fixture")) {
+                    try await blocked.transcribeAvailable(final: true)
+                }
+                #expect(await cloud.inputs.isEmpty)
+                #expect(!FileManager.default.fileExists(atPath: paths.exportRoot.path))
+            }
+            _ = try await worker.transcribeAvailable(final: true)
+            if !recover { _ = try await store.finalizeMeeting(id, at: stoppedAt) }
+        }
+
+        let replay = MeetingStore(paths: paths)
+        if recover { #expect(try await replay.recoverInterruptedMeetings(at: stoppedAt).count == 1) }
+        let details = try #require(try await replay.details(for: id, privacyMode: privacy))
+        #expect(details.manifest.status == .final)
+        #expect(details.manifest.endedAt == stoppedAt)
+        #expect(details.manifest.title == title)
+        #expect(details.manifest.titleSource == .manual)
+        #expect(details.notes == notes)
+        #expect(details.turns.first == prior)
+        #expect(details.turns.map(\.startSec) == [0.5, 3.25, 3.25])
+        #expect(details.turns.dropFirst().allSatisfy { $0.isFinal && $0.words?.first?.endSec == 3.75 })
+        #expect(Set(details.turns.dropFirst().map(\.track)) == [.mic, .system])
+        #expect(try details.screenshotURLs.map { try Data(contentsOf: $0) } == [png, newPNG])
+        let appendPCM = Array(repeating: Int16(16_384), count: 16_000).withUnsafeBytes { Data($0) }
+        let inputs = await speech.inputs
+        #expect(inputs == [.mic: appendPCM, .system: appendPCM])
+        #expect(await speech.privacyModes == [privacy, privacy])
+        #expect(FileManager.default.fileExists(atPath: paths.exportRoot.path) == !privacy)
+    }
+
     private struct SplitDiarizer: DiarizationProvider {
         func diarize(wavURL: URL, track: AudioTrack) -> DiarizationResult {
             .init(segments: [.init(startSec: 0, endSec: 1.35, clusterLabel: "A"),

@@ -11,19 +11,26 @@ public struct FluidAudioParakeetProvider: STTProvider {
     private let vad: FluidAudioVAD
     private let voiceprints: (any SpeakerVoiceprintMatching)?
     private let diarizeChunks: Bool
+    private let cachedModelsOnly: Bool
 
-    public init(voiceprints: (any SpeakerVoiceprintMatching)? = nil, diarizeChunks: Bool = true) async throws {
+    public init(voiceprints: (any SpeakerVoiceprintMatching)? = nil, diarizeChunks: Bool = true,
+                cachedModelsOnly: Bool = false) async throws {
         self.diarizeChunks = diarizeChunks
+        self.cachedModelsOnly = cachedModelsOnly
         let configuration = MLModelConfiguration()
         configuration.computeUnits = .cpuAndNeuralEngine
         // Model preparation may fetch weights. Audio is passed only to local inference.
-        let models = try await AsrModels.downloadAndLoad(
-            configuration: configuration, version: .ultra, encoderComputeUnits: .cpuAndNeuralEngine
-        )
+        let models = if cachedModelsOnly {
+            try AsrModels.loadLocal(from: AsrModels.defaultCacheDirectory(for: .ultra), version: .ultra,
+                                    configuration: configuration, encoderComputeUnits: .cpuAndNeuralEngine)
+        } else {
+            try await AsrModels.downloadAndLoad(
+                configuration: configuration, version: .ultra, encoderComputeUnits: .cpuAndNeuralEngine)
+        }
         let manager = AsrManager(config: .default)
         try await manager.loadModels(models)
         self.manager = manager
-        self.vad = try await FluidAudioVAD()
+        self.vad = try await FluidAudioVAD(cachedModelsOnly: cachedModelsOnly)
         self.voiceprints = voiceprints
     }
 
@@ -48,7 +55,7 @@ public struct FluidAudioParakeetProvider: STTProvider {
                                    speaker: "Me", speakerSource: .trackDefault, text: result.text,
                                    words: words.isEmpty ? nil : words)]
         }
-        let segments = try await Self.diarize(samples)
+        let segments = try await Self.diarize(samples, cachedModelsOnly: cachedModelsOnly)
         let turns = Self.align(text: result.text, words: words, to: segments, track: track, duration: duration)
         if let voiceprints { return try await voiceprints.match(wavURL: wavURL, turns: turns) }
         return turns
@@ -60,11 +67,13 @@ public struct FluidAudioParakeetProvider: STTProvider {
         let speaker: String
     }
 
-    private static func diarize(_ samples: [Float]) async throws -> [Segment] {
+    private static func diarize(_ samples: [Float], cachedModelsOnly: Bool) async throws -> [Segment] {
         let manager = OfflineDiarizerManager(config: OfflineDiarizerConfig())
-        let configuration = MLModelConfiguration()
-        configuration.computeUnits = .cpuAndNeuralEngine
-        try await manager.prepareModels(configuration: configuration)
+        if cachedModelsOnly {
+            manager.initialize(models: try FluidAudioDiarizer.loadCachedModels())
+        } else {
+            try await manager.prepareModels(configuration: MLModelConfigurationUtils.defaultConfiguration())
+        }
         let result = try await manager.process(audio: samples)
         return result.segments.map {
             Segment(start: Double($0.startTimeSeconds), end: Double($0.endTimeSeconds), speaker: $0.speakerId)

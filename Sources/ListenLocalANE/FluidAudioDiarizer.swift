@@ -4,14 +4,17 @@ import Foundation
 import ListenCore
 
 public actor FluidAudioDiarizer: DiarizationProvider {
+    private let cachedModelsOnly: Bool
     private var embedder: Task<CampPlusEmbedder, any Error>?
 
-    public init() {}
+    public init(cachedModelsOnly: Bool = false) {
+        self.cachedModelsOnly = cachedModelsOnly
+    }
 
     public func diarize(wavURL: URL, track: AudioTrack) async throws -> ListenCore.DiarizationResult {
         let samples = try AudioConverter(sampleRate: 16_000).resampleAudioFile(wavURL)
         guard !samples.isEmpty else { return .init(segments: []) }
-        let segments = try await Self.segments(from: samples)
+        let segments = try await Self.segments(from: samples, cachedModelsOnly: cachedModelsOnly)
         var embeddings: [String: ListenCore.DiarizationResult.Embedding] = [:]
         let minimumFrames = Int(16_000 * VoiceprintStore.minSpeechDuration)
         let maximumFrames = 160_000
@@ -42,11 +45,14 @@ public actor FluidAudioDiarizer: DiarizationProvider {
         return .init(segments: segments, clusterEmbeddings: embeddings)
     }
 
-    private nonisolated static func segments(from samples: [Float]) async throws -> [ListenCore.DiarizedSegment] {
+    private nonisolated static func segments(from samples: [Float], cachedModelsOnly: Bool) async throws
+        -> [ListenCore.DiarizedSegment] {
         let manager = OfflineDiarizerManager(config: OfflineDiarizerConfig())
-        let configuration = MLModelConfiguration()
-        configuration.computeUnits = .cpuAndNeuralEngine
-        try await manager.prepareModels(configuration: configuration)
+        if cachedModelsOnly {
+            manager.initialize(models: try loadCachedModels())
+        } else {
+            try await manager.prepareModels(configuration: MLModelConfigurationUtils.defaultConfiguration())
+        }
         let result = try await manager.process(audio: samples)
         return result.segments.compactMap { segment -> ListenCore.DiarizedSegment? in
             let start = Double(segment.startTimeSeconds)
@@ -56,9 +62,47 @@ public actor FluidAudioDiarizer: DiarizationProvider {
         }
     }
 
+    static func loadCachedModels() throws -> OfflineDiarizerModels {
+        struct Parameters: Decodable {
+            struct Tensor: Decodable {
+                let data: String
+                enum CodingKeys: String, CodingKey { case data = "data_base64" }
+            }
+            let tensors: [String: Tensor]
+        }
+        typealias Names = ModelNames.OfflineDiarizer
+        let directory = MLModelConfigurationUtils.defaultModelsDirectory(for: .diarizer)
+        let data = try Data(contentsOf: directory.appendingPathComponent(Names.pldaParameters))
+        let parameters = try JSONDecoder().decode(Parameters.self, from: data)
+        guard let psi = parameters.tensors["psi"],
+              let bytes = Data(base64Encoded: psi.data, options: .ignoreUnknownCharacters),
+              !bytes.isEmpty, bytes.count.isMultiple(of: 4) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        let values = bytes.withUnsafeBytes { raw in
+            stride(from: 0, to: raw.count, by: 4).map { offset in
+                let bits = raw.loadUnaligned(fromByteOffset: offset, as: UInt32.self)
+                return Double(Float(bitPattern: UInt32(littleEndian: bits)))
+            }
+        }
+        func model(_ file: String, units: MLComputeUnits = .cpuAndNeuralEngine) throws -> MLModel {
+            try MLModel(contentsOf: directory.appendingPathComponent(file),
+                        configuration: MLModelConfigurationUtils.defaultConfiguration(computeUnits: units))
+        }
+        return try OfflineDiarizerModels(segmentationModel: model(Names.segmentationPath),
+            fbankModel: model(Names.fbankPath, units: .cpuOnly), embeddingModel: model(Names.embeddingPath),
+            pldaRhoModel: model(Names.pldaRhoPath), pldaPsi: values, compilationDuration: 0)
+    }
+
     private func loadEmbedder() async throws -> CampPlusEmbedder {
         if let embedder { return try await embedder.value }
-        let task = Task { try await CampPlusEmbedder.load() }
+        let task = Task { [cachedModelsOnly] in
+            if cachedModelsOnly {
+                let directory = MLModelConfigurationUtils.defaultModelsDirectory(for: .campPlus)
+                return CampPlusEmbedder(models: try CampPlusModels.load(from: directory))
+            }
+            return try await CampPlusEmbedder.load()
+        }
         embedder = task
         do { return try await task.value }
         catch {

@@ -36,7 +36,8 @@ public struct AudioArchiveSweeper: Sendable {
     }
 
     /// Adds archives made by older versions or left behind by an interrupted finalization.
-    public func registerExistingArchive(meetingID: MeetingID, retention: AudioTTL, createdAt: Date) async throws {
+    public func registerExistingArchive(meetingID: MeetingID, retention: AudioTTL, createdAt: Date,
+                                        replace: Bool = false) async throws {
         let url = try validatedArchive(paths.audioDirectory(id: meetingID), for: meetingID)
         let tracks = [WavChunkWriter.Track.mic, .system].map { url.appendingPathComponent($0.rawValue) }
         var bytes: Int64 = 0
@@ -53,7 +54,7 @@ public struct AudioArchiveSweeper: Sendable {
         }
         guard exists else { return }
         try await store.recordArchive(id: meetingID, path: url, bytes: bytes, createdAt: createdAt,
-                                      expiresAt: retention.expiration(for: createdAt), replace: false)
+                                      expiresAt: retention.expiration(for: createdAt), replace: replace)
     }
 
     public func updateRetention(_ retention: AudioTTL, now _: Date = Date()) async throws {
@@ -64,7 +65,15 @@ public struct AudioArchiveSweeper: Sendable {
     public func sweepExpired(now: Date = Date()) async throws {
         try await store.sweepArchives(now: now) { id, path in
             _ = try validatedArchive(path, for: id)
-            try removeArchive(id)
+            var locks: [MeetingLock] = []
+            for privacyMode in [false, true] {
+                let directory = try paths.validatedDirectory(paths.meetingDirectory(id: id, privacyMode: privacyMode))
+                guard try DurableFile.existsWithoutFollowingSymlink(directory) else { continue }
+                guard let lock = try MeetingLock.acquire(in: directory) else { return false }
+                locks.append(lock)
+            }
+            try withExtendedLifetime(locks) { try removeArchive(id) }
+            return true
         }
     }
 

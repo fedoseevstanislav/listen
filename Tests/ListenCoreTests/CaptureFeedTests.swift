@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import ListenCore
 
@@ -48,6 +49,52 @@ struct CaptureFeedTests {
         let fixture = TestPaths()
         defer { fixture.remove() }
         let engine = AudioCaptureEngine(paths: try fixture.make())
-        #expect(await engine.takeRecordingLevels(for: MeetingID()) == nil)
+        let id = MeetingID()
+        #expect(await engine.takeRecordingLevels(for: id) == nil)
+        #expect(await engine.setPaused(true, for: id) == nil)
+        #expect(await engine.setPaused(false, for: id) == nil)
+    }
+
+    @Test
+    func sharedPauseDropsSamplesAndLevelsFromBothTracks() throws {
+        let fixture = TestPaths()
+        defer { fixture.remove() }
+        let paths = try fixture.make()
+        let id = MeetingID()
+        let pause = CapturePause()
+        let mic = CaptureFeed(rate: 16_000, pause: pause)
+        let system = CaptureFeed(rate: 16_000, pause: pause)
+        let drain = try AudioArchiveDrain(paths: paths, id: id, micFeed: mic, systemEnabled: true,
+                                          appending: false, minimumStartSec: 0)
+        try drain.setSystemFeed(system)
+
+        let before = [Float](repeating: 0.5, count: 320)
+        let after = [Float](repeating: -0.5, count: 480)
+        for feed in [mic, system] {
+            #expect(before.withUnsafeBufferPointer { feed.write(from: $0.baseAddress!, count: $0.count) } == 0.5)
+        }
+        pause.set(true)
+        for feed in [mic, system] {
+            #expect(after.withUnsafeBufferPointer { feed.write(from: $0.baseAddress!, count: $0.count) } == 0)
+            let levels = feed.takeLevels()
+            #expect(levels.rms == 0)
+            #expect(levels.peak == 0)
+        }
+        pause.set(false)
+        for feed in [mic, system] {
+            #expect(feed.takeLevels().peak == 0)
+            #expect(after.withUnsafeBufferPointer { feed.write(from: $0.baseAddress!, count: $0.count) } == 0.5)
+        }
+        try drain.stop()
+
+        for track in WavChunkWriter.Track.allCases {
+            let url = paths.audioDirectory(id: id).appendingPathComponent(track.rawValue)
+            let bytes = try Data(contentsOf: url)
+            let samples = bytes.dropFirst(WavChunkWriter.headerByteCount).withUnsafeBytes {
+                Array($0.bindMemory(to: Int16.self))
+            }
+            #expect(bytes.prefix(44) == WavChunkWriter.header(dataBytes: 1_600))
+            #expect(samples == Array(repeating: 16_384, count: 320) + Array(repeating: -16_384, count: 480))
+        }
     }
 }

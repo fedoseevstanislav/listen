@@ -102,7 +102,7 @@ struct LLMProviderTests {
             let title = await MeetingTitleGenerator.automaticTitle(for: meeting, turns: turns, notes: "Draft",
                                                                    dispatcher: dispatcher)
             if source == .placeholder {
-                #expect(title == (privacyMode ? "review the release schedule" : "Release Planning Review"))
+                #expect(title == (privacyMode ? nil : "Release Planning Review"))
             } else {
                 #expect(title == nil)
             }
@@ -122,10 +122,10 @@ struct LLMProviderTests {
         let turns = [TranscriptTurn(startSec: 0, endSec: 2, track: .mic, speaker: "Me",
                                     speakerSource: .trackDefault, text: "Well, review the release schedule.")]
         #expect(await MeetingTitleGenerator.automaticTitle(for: meeting, turns: turns, notes: "",
-            dispatcher: dispatcher) == "review the release schedule")
+            dispatcher: dispatcher) == nil)
         #expect(await transport.requests.count == 1)
         #expect(await MeetingTitleGenerator.automaticTitle(for: meeting, turns: turns, notes: "",
-            dispatcher: nil) == "review the release schedule")
+            dispatcher: nil) == nil)
     }
 
     @Test

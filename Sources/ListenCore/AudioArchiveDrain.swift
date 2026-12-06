@@ -67,20 +67,41 @@ final class AudioArchiveDrain: @unchecked Sendable {
 
     private let queue = DispatchQueue(label: "Listen audio writer", qos: .userInitiated)
     private let timer: any DispatchSourceTimer
+    let initialOffsets: [AudioTrack: Int]
     private var mic: Track
     private var system: Track?
     private var failure: (any Error)?
     private var samples = [Float](repeating: 0, count: 4_096)
     private var pcm: [Int16] = []
 
-    convenience init(paths: StoragePaths, id: MeetingID, micFeed: CaptureFeed, systemEnabled: Bool) throws {
-        let mic = try WavChunkWriter(paths: paths, id: id, track: .mic)
-        let system = systemEnabled ? try WavChunkWriter(paths: paths, id: id, track: .system) : nil
-        self.init(micWriter: mic, micFeed: micFeed, systemWriter: system)
+    convenience init(paths: StoragePaths, id: MeetingID, micFeed: CaptureFeed, systemEnabled: Bool,
+                     appending: Bool, minimumStartSec: Double) throws {
+        func openTrack(_ track: WavChunkWriter.Track) throws -> WavChunkWriter {
+            do { return try WavChunkWriter(paths: paths, id: id, track: track, appending: appending) }
+            catch let error as POSIXError where appending && error.code == .ENOENT {
+                return try WavChunkWriter(paths: paths, id: id, track: track)
+            }
+        }
+        let mic = try openTrack(.mic)
+        let system = systemEnabled ? try openTrack(.system) : nil
+        var start = 0
+        if appending {
+            let samples = (minimumStartSec * Double(WavChunkWriter.sampleRate)).rounded(.up)
+            guard samples.isFinite, samples >= 0, samples <= Double((UInt32.max - 36) / 2) else {
+                throw WavChunkWriter.WriterError.fileTooLarge
+            }
+            // Tracks start the new segment together, including when retention removed older audio.
+            start = max(mic.existingDataBytes, system?.existingDataBytes ?? 0, Int(samples) * 2)
+            try mic.padWithSilence(to: start)
+            try system?.padWithSilence(to: start)
+        }
+        let offsets: [AudioTrack: Int] = systemEnabled ? [.mic: start, .system: start] : [.mic: start]
+        self.init(micWriter: mic, micFeed: micFeed, systemWriter: system, initialOffsets: offsets)
     }
 
     init(micWriter: WavChunkWriter, micFeed: CaptureFeed, systemWriter: WavChunkWriter? = nil,
-         detectSpeech: Bool = false) {
+         detectSpeech: Bool = false, initialOffsets: [AudioTrack: Int] = [:]) {
+        self.initialOffsets = initialOffsets
         mic = Track(writer: micWriter, speechGate: detectSpeech ? PCM16SpeechGate() : nil)
         mic.select(micFeed)
         if let systemWriter { system = Track(writer: systemWriter) }

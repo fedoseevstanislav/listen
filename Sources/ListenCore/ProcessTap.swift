@@ -101,7 +101,7 @@ private final class TapInput: Sendable {
     let hostTime = Atomic<UInt64>(0)
     let sampleTime = Atomic<UInt64>(0)
 
-    init(rate: Double) { feed = CaptureFeed(rate: rate) }
+    init(rate: Double, pause: CapturePause) { feed = CaptureFeed(rate: rate, pause: pause) }
 }
 
 private let listenTapIOProc: AudioDeviceIOProc = { _, _, input, inputTime, _, _, context in
@@ -140,7 +140,7 @@ final class ProcessTap {
         input!.feed
     }
 
-    init() throws {
+    init(pause: CapturePause) throws {
         let description = CATapDescription(monoGlobalTapButExcludeProcesses: [])
         description.name = "Listen system audio"
         description.isPrivate = true
@@ -161,7 +161,7 @@ final class ProcessTap {
                   (8_000...384_000).contains(format.mSampleRate) else {
                 throw AudioCaptureError.unsupportedFormat
             }
-            let source = TapInput(rate: format.mSampleRate)
+            let source = TapInput(rate: format.mSampleRate, pause: pause)
             input = source
             let configuration: [String: Any] = [
                 kAudioAggregateDeviceNameKey: "Listen system input",
