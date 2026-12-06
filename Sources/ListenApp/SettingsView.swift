@@ -25,8 +25,11 @@ struct SettingsView: View {
                         .onSubmit(applyExport)
                     HStack {
                         Button("Choose Folder…", action: chooseExport)
-                        Button("Apply", action: applyExport)
-                            .disabled(!canApplyExport)
+                            .disabled(model.isRecording || model.changingRecording)
+                        if draft.exportDraft != settings.exportFolder {
+                            Button("Apply", action: applyExport)
+                                .disabled(!canApplyExport)
+                        }
                     }
                     if let error = model.exportError {
                         Label(error, systemImage: "exclamationmark.circle.fill").foregroundStyle(.red)
@@ -50,12 +53,9 @@ struct SettingsView: View {
                         ForEach(SpeechEngine.allCases) { Text($0.rawValue).tag($0) }
                     }
                     if settings.speechEngine == .assemblyAI {
-                        SecureField("AssemblyAI API Key", text: $draft.assemblyKey)
-                        Button("Save AssemblyAI Key") {
-                            saveSecret(draft.assemblyKey, account: "assemblyai")
-                            draft.assemblyKey = ""
-                        }
-                        .disabled(draft.assemblyKey.isEmpty)
+                        credentialField("AssemblyAI API Key", saveTitle: "Save AssemblyAI Key",
+                                        value: $draft.assemblyKey, account: "assemblyai",
+                                        saved: settings.hasSavedAssemblyAIKey)
                     }
                 }
                 Section("Notes & Chat") {
@@ -65,12 +65,9 @@ struct SettingsView: View {
                     if settings.notesEngine == .compatible {
                         TextField("Chat Completions URL", text: $settings.compatibleEndpoint)
                         TextField("Model", text: $settings.compatibleModel)
-                        SecureField("API Key", text: $draft.openAIKey)
-                        Button("Save API Key") {
-                            saveSecret(draft.openAIKey, account: "openai-compatible")
-                            draft.openAIKey = ""
-                        }
-                        .disabled(draft.openAIKey.isEmpty)
+                        credentialField("OpenAI-compatible API Key", saveTitle: "Save API Key",
+                                        value: $draft.openAIKey, account: "openai-compatible",
+                                        saved: settings.hasOpenAIKey)
                     }
                     if settings.notesEngine == .codex || settings.notesEngine == .compatible {
                         Toggle("Use Local LLM in Privacy Mode", isOn: $settings.privacyModeUsesLocalLLM)
@@ -96,6 +93,7 @@ struct SettingsView: View {
                 }
                 if let message = draft.credentialMessage { Text(message).foregroundStyle(.secondary) }
             }
+            .onDisappear { draft.credentialMessage = nil }
             .tabItem { Label("Engines", systemImage: "cpu") }
 
             Form {
@@ -113,9 +111,9 @@ struct SettingsView: View {
                 .disabled(!settings.dictationHotkeyEnabled)
                 Section("3. Allow Accessibility Access") {
                     LabeledContent("Accessibility") {
-                        Text(model.dictationAccessibility ? "Allowed" : "Permission needed to paste")
+                        Text(model.dictationAccessibility ? "Allowed" : "Permission needed")
                     }
-                    Text("Enable Listen in System Settings → Privacy & Security → Accessibility, then return here.")
+                    Text("Required to paste dictated text into other apps and for single-modifier shortcuts (like Right ⌥) to trigger while other apps are focused.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     HStack {
@@ -140,8 +138,7 @@ struct SettingsView: View {
         }
         .formStyle(.grouped)
         .padding(12)
-        .frame(width: 580)
-        .frame(minHeight: 400, idealHeight: 420, maxHeight: 480)
+        .frame(minWidth: 520, idealWidth: 540, minHeight: 540, idealHeight: 580, maxHeight: 680)
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             model.refreshDictationAccessibility()
         }
@@ -359,16 +356,24 @@ struct SettingsView: View {
         return Section("Local LLM (Loopback Only)") {
             HStack {
                 TextField("Model", text: $settings.localLLMModel)
+                if !model.availableLocalModels.isEmpty {
+                    Menu("Installed Models") {
+                        ForEach(model.availableLocalModels, id: \.self) { name in
+                            Button {
+                                settings.localLLMModel = name
+                            } label: {
+                                if name == settings.localLLMModel { Label(name, systemImage: "checkmark") }
+                                else { Text(name) }
+                            }
+                        }
+                    }
+                    .menuStyle(.borderlessButton)
+                    .controlSize(.small)
+                    .fixedSize()
+                }
                 Button("Refresh") { Task { await model.refreshLocalModels() } }
                     .controlSize(.small)
                     .disabled(model.loadingLocalModels)
-            }
-            if !model.availableLocalModels.isEmpty {
-                Menu("Installed Models") {
-                    ForEach(model.availableLocalModels, id: \.self) { name in
-                        Button(name) { settings.localLLMModel = name }
-                    }
-                }
             }
             TextField("Endpoint", text: $settings.localLLMEndpoint)
                 .onChange(of: settings.localLLMEndpoint) { _, _ in
@@ -410,20 +415,51 @@ struct SettingsView: View {
         panel.canChooseDirectories = true
         panel.canCreateDirectories = true
         if panel.runModal() == .OK, let url = panel.url {
-            model.settingsDraft.exportDraft = url.path
-            model.validateExport(model.settingsDraft.exportDraft)
+            guard url.path != model.settings.exportFolder else {
+                model.settingsDraft.exportDraft = model.settings.exportFolder
+                model.validateExport(model.settings.exportFolder)
+                return
+            }
+            Task { await model.changeExport(url.path) }
         }
     }
 
-    @discardableResult
-    private func saveSecret(_ value: String, account: String) -> Bool {
-        do {
-            try model.settings.saveSecret(value, account: account)
-            model.settingsDraft.credentialMessage = "Credential saved in Keychain."
-            return true
-        } catch {
-            model.settingsDraft.credentialMessage = "Keychain could not save the credential."
-            return false
+    private func credentialField(_ title: String, saveTitle: String, value: Binding<String>,
+                                 account: String, saved: Bool) -> some View {
+        let draft = model.settingsDraft
+        return Group {
+            SecureField(title, text: Binding(get: { value.wrappedValue }, set: {
+                value.wrappedValue = $0
+                draft.credentialMessage = nil
+            }))
+            HStack {
+                Button(saveTitle) {
+                    do {
+                        try model.settings.saveSecret(value.wrappedValue, account: account)
+                        value.wrappedValue = ""
+                        draft.credentialMessage = nil
+                    } catch {
+                        draft.credentialMessage = "Keychain could not save the credential."
+                    }
+                }
+                .disabled(value.wrappedValue.isEmpty)
+                if saved {
+                    Label("Saved in Keychain", systemImage: "checkmark.circle")
+                        .font(.caption)
+                        .foregroundStyle(.green)
+                    Button("Clear", role: .destructive) {
+                        do {
+                            try model.settings.clearSecret(account: account)
+                            value.wrappedValue = ""
+                            draft.credentialMessage = "Credential cleared from Keychain."
+                        } catch {
+                            draft.credentialMessage = "Keychain could not clear the credential."
+                        }
+                    }
+                    .accessibilityLabel("Clear \(title)")
+                }
+            }
+            .controlSize(.small)
         }
     }
 }

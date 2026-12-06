@@ -47,7 +47,7 @@ final class MeetingLock: Sendable {
 
     static func acquire(in directory: URL) throws -> MeetingLock? {
         let url = directory.appendingPathComponent(".active.lock")
-        let descriptor = open(url.path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0o600)
+        let descriptor = open(url.path, O_RDWR | O_CREAT | O_NOFOLLOW_ANY | O_CLOEXEC | O_NONBLOCK, 0o600)
         guard descriptor >= 0 else { throw DurableFile.error() }
         var information = stat()
         guard fstat(descriptor, &information) == 0, information.st_mode & S_IFMT == S_IFREG,
@@ -155,7 +155,8 @@ public actor MeetingStore {
     @discardableResult
     public func startMeeting(id: MeetingID = MeetingID(), title: String, captureMode: CaptureMode,
                              sttEngine: String, privacyMode: Bool = false, participants: [String] = [],
-                             titleSource: MeetingTitleSource? = nil, at date: Date = Date()) throws -> MeetingManifest {
+                             titleSource: MeetingTitleSource? = nil, calendarEventID: String? = nil,
+                             at date: Date = Date()) throws -> MeetingManifest {
         let directory = try paths.validatedDirectory(paths.meetingDirectory(id: id, privacyMode: privacyMode))
         try FileManager.default.createDirectory(at: directory.deletingLastPathComponent(),
                                                 withIntermediateDirectories: true,
@@ -164,7 +165,8 @@ public actor MeetingStore {
         guard let lock = try MeetingLock.acquire(in: directory) else { throw POSIXError(.EWOULDBLOCK) }
         var meeting = Meeting(directory: directory, lock: lock, manifest: MeetingManifest(
             id: id, title: title, startedAt: date, privacyMode: privacyMode,
-            captureMode: captureMode, sttEngine: sttEngine, participants: participants, titleSource: titleSource
+            captureMode: captureMode, sttEngine: sttEngine, participants: participants, titleSource: titleSource,
+            calendarEventID: calendarEventID
         ))
         try writeManifest(meeting)
         let descriptor = try DurableFile.openExclusive(meeting.journalURL)
@@ -393,6 +395,23 @@ public actor MeetingStore {
                     return manifest
                 }
         }.sorted { $0.startedAt > $1.startedAt }
+    }
+
+    public func deleteMeeting(id: MeetingID, privacyMode: Bool) throws {
+        guard active[id] == nil else { throw POSIXError(.EBUSY) }
+        let root = try paths.validatedDirectory(paths.meetingsRoot(privacyMode: privacyMode))
+        let directory = try paths.validatedDirectory(paths.meetingDirectory(id: id, privacyMode: privacyMode))
+        guard directory.pathComponents.dropLast().elementsEqual(root.pathComponents) else {
+            throw StoragePathError.redirectedDirectory
+        }
+        guard try DurableFile.existsWithoutFollowingSymlink(directory) else { return }
+        let archive = try paths.validatedDirectory(paths.audioDirectory(id: id))
+        guard let lock = try MeetingLock.acquire(in: directory) else { throw POSIXError(.EBUSY) }
+        try withExtendedLifetime(lock) {
+            // Keep the meeting available for retry if removing its archive fails.
+            try DurableFile.removeDirectory(at: archive)
+            try DurableFile.removeDirectory(at: directory)
+        }
     }
 
     public func details(for id: MeetingID, privacyMode: Bool) throws -> MeetingDetails? {

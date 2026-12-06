@@ -69,6 +69,7 @@ public struct MeetingManifest: Codable, Sendable {
     public let meetingID: MeetingID
     public internal(set) var title: String
     public internal(set) var titleSource: MeetingTitleSource?
+    public let calendarEventID: String?
     public let startedAt: Date
     public internal(set) var endedAt: Date?
     public let privacyMode: Bool
@@ -82,10 +83,12 @@ public struct MeetingManifest: Codable, Sendable {
     public internal(set) var heartbeatAt: Date
 
     init(id: MeetingID, title: String, startedAt: Date, privacyMode: Bool, captureMode: CaptureMode,
-         sttEngine: String, participants: [String], titleSource: MeetingTitleSource? = nil) {
+         sttEngine: String, participants: [String], titleSource: MeetingTitleSource? = nil,
+         calendarEventID: String? = nil) {
         meetingID = id
         self.title = title
         self.titleSource = titleSource
+        self.calendarEventID = calendarEventID
         self.startedAt = startedAt
         endedAt = nil
         self.privacyMode = privacyMode
@@ -102,6 +105,7 @@ public struct MeetingManifest: Codable, Sendable {
         case meetingID = "meeting_id"
         case title
         case titleSource = "title_source"
+        case calendarEventID = "calendar_event_id"
         case startedAt = "started_at"
         case endedAt = "ended_at"
         case privacyMode = "privacy_mode"
@@ -120,6 +124,7 @@ public struct MeetingManifest: Codable, Sendable {
         try container.encode(meetingID, forKey: .meetingID)
         try container.encode(title, forKey: .title)
         try container.encodeIfPresent(titleSource, forKey: .titleSource)
+        try container.encodeIfPresent(calendarEventID, forKey: .calendarEventID)
         try container.encode(startedAt, forKey: .startedAt)
         try container.encode(endedAt, forKey: .endedAt)
         try container.encode(privacyMode, forKey: .privacyMode)

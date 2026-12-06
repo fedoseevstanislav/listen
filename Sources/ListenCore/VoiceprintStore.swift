@@ -275,6 +275,10 @@ public actor VoiceprintStore {
                        expiresAt.map { .text(Self.timestamp($0)) } ?? .null])
     }
 
+    public func removeArchiveRecord(for id: MeetingID) throws {
+        try db.change("DELETE FROM audio_archives WHERE meeting_id = ?", [.text(id.description)])
+    }
+
     func updateArchiveRetention(_ retention: AudioTTL) throws {
         try db.transaction {
             let archives = try db.query("SELECT meeting_id, created_at FROM audio_archives") {

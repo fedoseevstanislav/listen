@@ -146,6 +146,105 @@ struct MeetingStoreTests {
         #expect(Set(files) == [".active.lock", "manifest.json", "live.jsonl", "meeting.md"])
     }
 
+    @Test(arguments: [false, true])
+    func deleteMeetingRemovesOnlyTheSelectedMeetingAndArchive(privacyMode: Bool) async throws {
+        let temp = TestPaths()
+        defer { temp.remove() }
+        let paths = try temp.make()
+        let store = MeetingStore(paths: paths)
+        let fileManager = FileManager.default
+        let target = try await store.startMeeting(title: "Target", captureMode: .offlineRoom,
+                                                 sttEngine: "local", privacyMode: privacyMode)
+        let sibling = try await store.startMeeting(title: "Sibling", captureMode: .offlineRoom,
+                                                  sttEngine: "local", privacyMode: privacyMode)
+        let targetDirectory = paths.meetingDirectory(id: target.meetingID, privacyMode: privacyMode)
+        let screenshots = targetDirectory.appendingPathComponent("screenshots")
+        try fileManager.createDirectory(at: screenshots, withIntermediateDirectories: false)
+        try Data([1]).write(to: screenshots.appendingPathComponent("shot_0001.png"))
+        for meeting in [target, sibling] {
+            let mic = try WavChunkWriter(paths: paths, id: meeting.meetingID, track: .mic)
+            try mic.close()
+            _ = try await store.finalizeMeeting(meeting.meetingID, notes: "Meeting notes")
+        }
+
+        try await store.deleteMeeting(id: target.meetingID, privacyMode: !privacyMode)
+        #expect(fileManager.fileExists(atPath: paths.audioDirectory(id: target.meetingID).path))
+
+        try await store.deleteMeeting(id: target.meetingID, privacyMode: privacyMode)
+        try await store.deleteMeeting(id: target.meetingID, privacyMode: privacyMode)
+
+        let siblingDirectory = paths.meetingDirectory(id: sibling.meetingID, privacyMode: privacyMode)
+        #expect(!fileManager.fileExists(atPath: targetDirectory.path))
+        #expect(!fileManager.fileExists(atPath: paths.audioDirectory(id: target.meetingID).path))
+        #expect(try readManifest(siblingDirectory).meetingID == sibling.meetingID)
+        #expect(fileManager.fileExists(atPath: paths.audioDirectory(id: sibling.meetingID).path))
+        #expect(try await store.listMeetings().map(\.meetingID) == [sibling.meetingID])
+    }
+
+    @Test(arguments: [false, true])
+    func deleteMeetingRefusesRedirectedDirectories(privacyMode: Bool) async throws {
+        let temp = TestPaths()
+        defer { temp.remove() }
+        let paths = try temp.make()
+        let store = MeetingStore(paths: paths)
+        let fileManager = FileManager.default
+        let meeting = try await store.startMeeting(title: "Keep", captureMode: .offlineRoom,
+                                                  sttEngine: "local", privacyMode: privacyMode)
+        let id = meeting.meetingID
+        _ = try await store.finalizeMeeting(id)
+        let directory = paths.meetingDirectory(id: id, privacyMode: privacyMode)
+        let redirectedID = MeetingID()
+        let redirectedDirectory = paths.meetingDirectory(id: redirectedID, privacyMode: privacyMode)
+        try fileManager.createSymbolicLink(at: redirectedDirectory, withDestinationURL: directory)
+
+        await #expect(throws: StoragePathError.redirectedDirectory) {
+            try await store.deleteMeeting(id: redirectedID, privacyMode: privacyMode)
+        }
+
+        let archive = paths.audioDirectory(id: id)
+        try fileManager.createDirectory(at: archive.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fileManager.createSymbolicLink(at: archive, withDestinationURL: directory)
+        await #expect(throws: StoragePathError.redirectedDirectory) {
+            try await store.deleteMeeting(id: id, privacyMode: privacyMode)
+        }
+        #expect(try readManifest(directory).meetingID == id)
+        #expect(try fileManager.destinationOfSymbolicLink(atPath: redirectedDirectory.path) == directory.path)
+        #expect(try fileManager.destinationOfSymbolicLink(atPath: archive.path) == directory.path)
+    }
+
+    @Test
+    func deleteMeetingRefusesAnActiveRecording() async throws {
+        let temp = TestPaths()
+        defer { temp.remove() }
+        let paths = try temp.make()
+        let store = MeetingStore(paths: paths)
+        let otherStore = MeetingStore(paths: paths)
+        let meeting = try await store.startMeeting(title: "Recording", captureMode: .offlineRoom, sttEngine: "local")
+        for deletingStore in [store, otherStore] {
+            await #expect(throws: POSIXError(.EBUSY)) {
+                try await deletingStore.deleteMeeting(id: meeting.meetingID, privacyMode: false)
+            }
+        }
+        let final = try await store.finalizeMeeting(meeting.meetingID)
+        #expect(final.status == .final)
+    }
+
+    @Test
+    func calendarEventIDSurvivesManifestRoundTrip() async throws {
+        let temp = TestPaths()
+        defer { temp.remove() }
+        let paths = try temp.make()
+        let store = MeetingStore(paths: paths)
+        let meeting = try await store.startMeeting(title: "Calendar meeting", captureMode: .offlineRoom,
+            sttEngine: "local", participants: ["Participant"], titleSource: .calendar, calendarEventID: "event-1")
+        _ = try await store.finalizeMeeting(meeting.meetingID)
+        let directory = paths.meetingDirectory(id: meeting.meetingID, privacyMode: false)
+        let persisted = try readManifest(directory)
+        #expect(persisted.calendarEventID == "event-1")
+        #expect(persisted.titleSource == .calendar)
+        #expect(persisted.participants == ["Participant"])
+    }
+
     @Test
     func testScreenshotsRequireShareIntervalAndHashDistance() async throws {
         let temp = TestPaths()

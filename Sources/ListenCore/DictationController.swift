@@ -257,7 +257,7 @@ public actor DictationController {
 
     private static func message(for error: any Error) -> String {
         if error is PrivacyModeBlockedError { return "Privacy Mode requires Parakeet Ultra for dictation." }
-        if error as? AudioCaptureError == .microphoneDenied { return "Allow microphone access to dictate." }
+        if error as? AudioCaptureError == .microphoneDenied { return "Allow microphone access in System Settings to dictate." }
         if error as? TextInsertionError == .accessibilityRequired {
             return "Allow Accessibility access in System Settings to paste dictation."
         }
