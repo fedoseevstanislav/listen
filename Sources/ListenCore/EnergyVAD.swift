@@ -1,3 +1,5 @@
+import Foundation
+
 public struct EnergyVAD: Sendable {
     public static let frameSamples = 320
     public let threshold: Float
@@ -16,6 +18,21 @@ public struct EnergyVAD: Sendable {
     public func detect(in samples: [Float]) -> [Bool] {
         stride(from: 0, to: samples.count, by: Self.frameSamples).map { start in
             isSpeech(samples[start..<min(start + Self.frameSamples, samples.count)])
+        }
+    }
+
+    func frameEnergies(in pcm: Data) -> [Double] {
+        pcm.withUnsafeBytes { bytes in
+            let sampleCount = bytes.count / 2
+            return stride(from: 0, to: sampleCount, by: Self.frameSamples).map { start in
+                let end = min(start + Self.frameSamples, sampleCount)
+                var energy = 0.0
+                for index in start..<end {
+                    let sample = Double(Int16(littleEndian: bytes.loadUnaligned(fromByteOffset: 2 * index, as: Int16.self)))
+                    energy += sample * sample
+                }
+                return energy / Double(end - start) / (32_768 * 32_768)
+            }
         }
     }
 }

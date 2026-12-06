@@ -1,17 +1,7 @@
 import Foundation
 
 public enum ProvisionalTranscript {
-    public struct Word: Sendable {
-        let text: String
-        let startSec: Double
-        let endSec: Double
-
-        public init(text: String, startSec: Double, endSec: Double) {
-            self.text = text
-            self.startSec = startSec
-            self.endSec = endSec
-        }
-    }
+    public typealias Word = TranscriptWord
 
     static func speaker(for track: AudioTrack) -> String {
         switch track {
@@ -23,34 +13,63 @@ public enum ProvisionalTranscript {
 
     public static func turns(words: [Word], text: String, track: AudioTrack, duration: Double) -> [TranscriptTurn] {
         let speaker = speaker(for: track)
-        func turn(_ text: String, from start: Double, to end: Double) -> TranscriptTurn {
-            TranscriptTurn(startSec: min(duration, start), endSec: min(duration, end), track: track,
-                           speaker: speaker, speakerSource: .trackDefault, text: text)
+        func turn(_ words: [TranscriptWord]) -> TranscriptTurn {
+            TranscriptTurn(startSec: words[0].startSec, endSec: words[words.count - 1].endSec, track: track,
+                           speaker: speaker, speakerSource: .trackDefault,
+                           text: words.map(\.text).joined(separator: " "), words: words)
         }
-        guard let first = words.first else { return [turn(text, from: 0, to: duration)] }
+        guard let first = words.first else {
+            return [TranscriptTurn(startSec: 0, endSec: duration, track: track, speaker: speaker,
+                                   speakerSource: .trackDefault, text: text)]
+        }
 
         var turns: [TranscriptTurn] = []
         var start = first.startSec
         var end = start
-        var line: [String] = []
+        var line: [TranscriptWord] = []
         var sentenceEnded = false
         for word in words {
             if !line.isEmpty && (word.startSec - end > 1.5 || sentenceEnded) {
-                turns.append(turn(line.joined(separator: " "), from: start, to: end))
+                turns.append(turn(line))
                 start = word.startSec
                 line.removeAll(keepingCapacity: true)
             }
-            line.append(word.text)
+            line.append(TranscriptWord(startSec: min(duration, word.startSec), endSec: min(duration, word.endSec),
+                                       text: word.text))
             end = word.endSec
             sentenceEnded = end - start >= 8 && Self.endsSentence(word.text)
         }
-        turns.append(turn(line.joined(separator: " "), from: start, to: end))
+        turns.append(turn(line))
         return turns
     }
 
     private static func endsSentence(_ word: String) -> Bool {
         let last = word.reversed().first { !"\"'”’»)]}".contains($0) }
         return last.map { ".!?…。！？".contains($0) } ?? false
+    }
+}
+
+extension TranscriptTurn {
+    func splitByWordLabels(_ labels: [String?]) -> [(TranscriptTurn, String)] {
+        guard let words, words.count >= 2, words.count == labels.count else { return [] }
+        var runs: [(start: Int, label: String)] = []
+        var start = 0
+        while start < words.count {
+            var end = start + 1
+            while end < words.count && labels[end] == labels[start] { end += 1 }
+            if let label = labels[start], end - start >= 2 || words[end - 1].endSec - words[start].startSec >= 0.45,
+               runs.last?.label != label {
+                runs.append((start, label))
+            }
+            start = end
+        }
+        guard runs.count >= 2 else { return [] }
+        return runs.indices.map { index in
+            let start = index == 0 ? 0 : runs[index].start
+            let end = index + 1 < runs.count ? runs[index + 1].start : words.count
+            let id = index == 0 ? turnID : UUID().uuidString.lowercased()
+            return (slice(words: Array(words[start..<end]), id: id), runs[index].label)
+        }
     }
 }
 

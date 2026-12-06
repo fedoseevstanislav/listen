@@ -33,12 +33,15 @@ final class MeetingDocument {
     var newPersonName = ""
     var attendeeNames: [String] = []
     var clusterEmbeddings: [String: DiarizationResult.Embedding] = [:]
+    @ObservationIgnored var transcriptRevision: Int
+    @ObservationIgnored var liveTranscriptSequence = 0
 
     init(manifest: MeetingManifest, notes: String = "", turns: [TranscriptTurn] = [], screenshotURLs: [URL] = []) {
         self.manifest = manifest
         self.notes = notes
         self.turns = turns
         self.screenshotURLs = screenshotURLs
+        transcriptRevision = manifest.revision
     }
 
     var transcript: String {
@@ -102,6 +105,7 @@ final class AppModel {
     private var activeID: MeetingID?
     @ObservationIgnored private var detector: CallDetector?
     @ObservationIgnored private var pipeline: Task<Void, Never>?
+    @ObservationIgnored private var liveSpeakers: Task<Void, Never>?
     @ObservationIgnored private var recordingLevels: Task<Void, Never>?
     @ObservationIgnored private var transcriber: Task<ArchiveTranscriber, any Error>?
     @ObservationIgnored private var triggerDeadline: Task<Void, Never>?
@@ -417,6 +421,7 @@ final class AppModel {
             pipeline = Task { [weak self] in
                 await self?.transcribeWhileRecording(document, engine: engine)
             }
+            startLiveSpeakers(for: document, paths: paths)
         } catch AudioCaptureError.microphoneDenied {
             self.error = "Allow microphone access in System Settings to record."
         } catch {
@@ -509,6 +514,7 @@ final class AppModel {
             scheduleTriggers()
         }
         pipeline?.cancel()
+        liveSpeakers?.cancel()
         let monitor = screenshotMonitor
         screenshotMonitor = nil
         manualShareOverride = false
@@ -534,6 +540,8 @@ final class AppModel {
         }
         await stoppedScreenshots
         await pipeline?.value
+        await liveSpeakers?.value
+        liveSpeakers = nil
         do {
             if let transcriber {
                 let worker = try await transcriber.value
@@ -740,14 +748,43 @@ final class AppModel {
                 privacyMode: manifest.privacyMode, tracks: tracks, attendeeHints: document.attendeeNames, zoomHints: zoomHints,
                 threshold: settings.voiceprintMatchThreshold
             ), documents[manifest.meetingID] === document else { return }
-            updateManifest(result.meeting.manifest, in: document)
-            document.turns = result.meeting.turns
+            updateTranscript(result.meeting, in: document)
             document.clusterEmbeddings = result.resolution.clusterEmbeddings
             if !result.resolution.failedTracks.isEmpty {
                 self.error = "Speaker identification could not finish for all audio tracks. Listen kept the available transcript."
             }
         } catch {
             self.error = "Speaker identification could not finish. Listen kept the available transcript."
+        }
+    }
+
+    private func startLiveSpeakers(for document: MeetingDocument, paths: StoragePaths) {
+        guard let speakerResolver else { return }
+        let manifest = document.manifest
+        let zoomHints: [String]? = manifest.captureMode == .offlineRoom ? [] : nil
+        liveSpeakers = Task { [weak self, weak document] in
+            var lastSequence = 0
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(20)) } catch { return }
+                guard let self, let document, self.recordingMeetingID == manifest.meetingID else { return }
+                guard document.liveTranscriptSequence > lastSequence else { continue }
+                // A live pass is opportunistic. The closed archive is analyzed at Stop.
+                guard let result = try? await speakerResolver.resolveLiveAndApply(to: manifest.meetingID,
+                    privacyMode: manifest.privacyMode, paths: paths, attendeeHints: document.attendeeNames,
+                    zoomHints: zoomHints, threshold: self.settings.voiceprintMatchThreshold),
+                    !Task.isCancelled, self.recordingMeetingID == manifest.meetingID,
+                    self.documents[manifest.meetingID] === document else { continue }
+                let isCurrent = result.analyzedSequence == result.meeting.liveTranscriptSequence
+                    && result.meeting.manifest.revision >= document.transcriptRevision
+                self.updateTranscript(result.meeting, in: document)
+                guard isCurrent else { continue }
+                if !result.resolution.clusterEmbeddings.isEmpty {
+                    document.clusterEmbeddings.merge(result.resolution.clusterEmbeddings) { _, updated in updated }
+                }
+                if result.resolution.failedTracks.isEmpty && result.resolution.skippedTracks.isEmpty {
+                    lastSequence = result.analyzedSequence
+                }
+            }
         }
     }
 
@@ -767,8 +804,7 @@ final class AppModel {
             let current = try await speakerResolver.relabelSpeaker(meetingID: manifest.meetingID, clusterLabel: cluster,
                 targetProfile: profile, embedding: document.clusterEmbeddings[cluster]?.vector,
                 durationSec: document.clusterEmbeddings[cluster]?.durationSec ?? 0, privacyMode: manifest.privacyMode)
-            updateManifest(current.manifest, in: document)
-            document.turns = current.turns
+            updateTranscript(current, in: document)
             document.newPersonCluster = nil
             try await reloadPeople()
             await refreshMeetings()
@@ -799,8 +835,7 @@ final class AppModel {
             self.error = "This name is already in People. Select the existing profile."
         } catch {
             if let updated = try? await store.details(for: manifest.meetingID, privacyMode: manifest.privacyMode) {
-                updateManifest(updated.manifest, in: document)
-                document.turns = updated.turns
+                updateTranscript(updated, in: document)
             }
             self.error = "Listen could not complete the speaker assignment."
         }
@@ -897,20 +932,31 @@ final class AppModel {
             captureState = machine.state
             do {
                 if let worker = try await transcriber?.value, !Task.isCancelled {
-                    let turns = try await worker.transcribeAvailable()
-                    if !turns.isEmpty, let store { await refreshTranscript(document, store: store) }
+                    _ = try await worker.transcribeAvailable()
                 }
             } catch {
                 if !Task.isCancelled { self.error = "Live transcription paused. Listen will retry from the audio archive." }
             }
+            if !Task.isCancelled, let store { await refreshTranscript(document, store: store) }
         }
     }
 
     private func refreshTranscript(_ document: MeetingDocument, store: MeetingStore) async {
         let manifest = document.manifest
-        if let details = try? await store.details(for: manifest.meetingID, privacyMode: manifest.privacyMode) {
-            document.turns = details.turns
+        guard let details = try? await store.details(for: manifest.meetingID, privacyMode: manifest.privacyMode),
+              !Task.isCancelled else { return }
+        updateTranscript(details, in: document)
+    }
+
+    private func updateTranscript(_ details: MeetingDetails, in document: MeetingDocument) {
+        guard documents[details.manifest.meetingID] === document,
+              details.manifest.revision >= document.transcriptRevision else { return }
+        document.transcriptRevision = details.manifest.revision
+        document.liveTranscriptSequence = details.liveTranscriptSequence
+        if details.manifest.revision > document.manifest.revision {
+            updateManifest(details.manifest, in: document)
         }
+        if document.turns != details.turns { document.turns = details.turns }
     }
 
     private func refreshMeetings() async {

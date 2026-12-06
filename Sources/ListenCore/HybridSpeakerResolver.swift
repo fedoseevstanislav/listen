@@ -49,6 +49,8 @@ public struct HybridSpeakerResolver: Sendable {
         public let turns: [TranscriptTurn]
         public let clusterEmbeddings: [String: DiarizationResult.Embedding]
         public let failedTracks: Set<AudioTrack>
+        public let skippedTracks: Set<AudioTrack>
+        let replacements: [String: [TranscriptTurn]]
     }
 
     public func resolveAndApply(to id: MeetingID, privacyMode: Bool, tracks: [AudioTrack: URL],
@@ -57,9 +59,44 @@ public struct HybridSpeakerResolver: Sendable {
         async throws -> (meeting: MeetingDetails, resolution: Resolution)? {
         guard let meeting = try await meetings.details(for: id, privacyMode: privacyMode),
               !meeting.turns.isEmpty else { return nil }
+        return try await resolveAndApply(meeting, tracks: tracks, attendeeHints: attendeeHints,
+                                         zoomHints: zoomHints, threshold: threshold)
+    }
+
+    @concurrent
+    public func resolveLiveAndApply(to id: MeetingID, privacyMode: Bool, paths: StoragePaths,
+                                    attendeeHints: [String], zoomHints: [String]?,
+                                    threshold: Double) async throws
+        -> (meeting: MeetingDetails, resolution: Resolution, analyzedSequence: Int)? {
+        guard let meeting = try await meetings.details(for: id, privacyMode: privacyMode),
+              meeting.manifest.status == .recording, !meeting.turns.isEmpty else { return nil }
+        let directory = try paths.validatedDirectory(paths.audioDirectory(id: id))
+        var snapshots: [AudioTrack: URL] = [:]
+        defer {
+            for url in snapshots.values { try? FileManager.default.removeItem(at: url) }
+        }
+        for (track, filename) in [(AudioTrack.mic, WavChunkWriter.Track.mic), (.system, .system)]
+            where meeting.manifest.captureMode.needsDiarization(on: track) && meeting.turns.contains(where: { $0.track == track }) {
+            try Task.checkCancellation()
+            guard let wav = try FlushedWAV(directory.appendingPathComponent(filename.rawValue)),
+                  wav.byteCount >= 2 * FlushedWAV.bytesPerSecond else { continue }
+            let url = directory.appendingPathComponent(".speakers-\(UUID().uuidString).wav")
+            try wav.writeSnapshot(to: url)
+            snapshots[track] = url
+        }
+        let result = try await resolveAndApply(meeting, tracks: snapshots, attendeeHints: attendeeHints,
+                                               zoomHints: zoomHints, threshold: threshold)
+        return (result.meeting, result.resolution, meeting.liveTranscriptSequence)
+    }
+
+    private func resolveAndApply(_ meeting: MeetingDetails, tracks: [AudioTrack: URL], attendeeHints: [String],
+                                 zoomHints: [String]?, threshold: Double)
+        async throws -> (meeting: MeetingDetails, resolution: Resolution) {
         let resolution = try await resolve(mode: meeting.manifest.captureMode, tracks: tracks, turns: meeting.turns,
                                            attendeeHints: attendeeHints, zoomHints: zoomHints, threshold: threshold)
-        let updated = try await meetings.applyResolvedSpeakers(resolution.turns, to: id, privacyMode: privacyMode)
+        try Task.checkCancellation()
+        let updated = try await meetings.applyResolvedSpeakers(resolution.replacements, to: meeting.manifest.meetingID,
+            privacyMode: meeting.manifest.privacyMode, basedOn: meeting.turns)
         return (updated, resolution)
     }
 
@@ -68,19 +105,24 @@ public struct HybridSpeakerResolver: Sendable {
                         threshold: Double = VoiceprintStore.defaultMatchThreshold) async throws -> Resolution {
         var assignments: [String: (name: String, source: SpeakerSource)] = [:]
         var embeddings: [String: DiarizationResult.Embedding] = [:]
-        var clusterByTurnID: [String: String] = [:]
+        var piecesByTurnID: [String: [(TranscriptTurn, String)]] = [:]
         var unresolvedSystemClusters: Set<String> = []
         var failedTracks: Set<AudioTrack> = []
+        var skippedTracks: Set<AudioTrack> = []
         for track in [AudioTrack.mic, .system] where mode.permits(track) {
+            try Task.checkCancellation()
             let trackTurns = turns.filter { $0.track == track }
             guard !trackTurns.isEmpty else { continue }
             if !mode.needsDiarization(on: track) {
                 let key = "mic:me"
                 assignments[key] = ("Me", .trackDefault)
-                for turn in trackTurns { clusterByTurnID[turn.turnID] = key }
+                for turn in trackTurns { piecesByTurnID[turn.turnID] = [(turn, key)] }
                 continue
             }
-            guard let url = tracks[track] else { continue }
+            guard let url = tracks[track] else {
+                skippedTracks.insert(track)
+                continue
+            }
             let result: DiarizationResult
             do {
                 result = try await diarizer.diarize(wavURL: url, track: track)
@@ -91,6 +133,7 @@ public struct HybridSpeakerResolver: Sendable {
                 failedTracks.insert(track)
                 continue
             }
+            try Task.checkCancellation()
             for (label, embedding) in result.clusterEmbeddings {
                 let key = Self.clusterKey(track, label)
                 embeddings[key] = embedding
@@ -109,24 +152,24 @@ public struct HybridSpeakerResolver: Sendable {
             var cursor = 0
             for turn in orderedTurns {
                 while cursor < segments.count && segments[cursor].endSec <= turn.startSec { cursor += 1 }
-                var totals: [String: Double] = [:]
-                var index = cursor
-                while index < segments.count && segments[index].startSec < turn.endSec {
-                    let segment = segments[index]
-                    let overlap = min(segment.endSec, turn.endSec) - max(segment.startSec, turn.startSec)
-                    if overlap > 0 { totals[segment.clusterLabel, default: 0] += overlap }
-                    index += 1
-                }
-                guard let label = totals.keys.sorted().max(by: { totals[$0, default: 0] < totals[$1, default: 0] })
+                var end = cursor
+                while end < segments.count && segments[end].startSec < turn.endSec { end += 1 }
+                let overlapping = segments[cursor..<end]
+                guard let label = Self.majorityLabel(from: turn.startSec, to: turn.endSec, in: overlapping)
                 else { continue }
-                let key = Self.clusterKey(track, label)
-                clusterByTurnID[turn.turnID] = key
-                if assignments[key] == nil {
-                    let prefix = mode == .onlineSharedMic ? (track == .mic ? "Mic " : "System ") : ""
-                    assignments[key] = ("\(prefix)Speaker \(label)", .diarizer)
-                }
-                if track == .system, assignments[key]?.source == .diarizer {
-                    unresolvedSystemClusters.insert(key)
+                let wordLabels = turn.words?.map { Self.majorityLabel(from: $0.startSec, to: $0.endSec, in: overlapping) }
+                let split = turn.speakerSource == .manual ? [] : turn.splitByWordLabels(wordLabels ?? [])
+                let pieces = split.isEmpty ? [(turn, label)] : split
+                piecesByTurnID[turn.turnID] = pieces.map { piece, label in
+                    let key = Self.clusterKey(track, label)
+                    if assignments[key] == nil {
+                        let prefix = mode == .onlineSharedMic ? (track == .mic ? "Mic " : "System ") : ""
+                        assignments[key] = ("\(prefix)Speaker \(label)", .diarizer)
+                    }
+                    if track == .system, assignments[key]?.source == .diarizer {
+                        unresolvedSystemClusters.insert(key)
+                    }
+                    return (piece, key)
                 }
             }
         }
@@ -143,22 +186,41 @@ public struct HybridSpeakerResolver: Sendable {
                 assignments[key] = (name, .zoomAX)
             }
         }
-        let resolved = turns.map { turn in
-            if let key = clusterByTurnID[turn.turnID], let assignment = assignments[key] {
-                if turn.speakerSource == .manual {
-                    return turn.assigningSpeaker(turn.speaker, source: .manual, cluster: key)
+        var replacements: [String: [TranscriptTurn]] = [:]
+        let resolved = turns.flatMap { turn -> [TranscriptTurn] in
+            if let pieces = piecesByTurnID[turn.turnID] {
+                let updated = pieces.map { piece, key in
+                    guard let assignment = assignments[key] else { return piece }
+                    if piece.speakerSource == .manual {
+                        return piece.assigningSpeaker(piece.speaker, source: .manual, cluster: key)
+                    }
+                    return piece.assigningSpeaker(assignment.name, source: assignment.source, cluster: key)
                 }
-                return turn.assigningSpeaker(assignment.name, source: assignment.source, cluster: key)
+                replacements[turn.turnID] = updated
+                return updated
             }
             // Earlier live clients persisted Unknown even when the track was known.
             if turn.speaker == "Unknown", turn.speakerSource == .trackDefault,
                turn.track != .mixed, mode.permits(turn.track), tracks[turn.track] != nil {
-                return turn.assigningSpeaker(ProvisionalTranscript.speaker(for: turn.track), source: .trackDefault,
-                                             cluster: turn.speakerGroup)
+                let updated = turn.assigningSpeaker(ProvisionalTranscript.speaker(for: turn.track),
+                                                    source: .trackDefault, cluster: turn.speakerGroup)
+                replacements[turn.turnID] = [updated]
+                return [updated]
             }
-            return turn
+            return [turn]
         }
-        return Resolution(turns: resolved, clusterEmbeddings: embeddings, failedTracks: failedTracks)
+        return Resolution(turns: resolved, clusterEmbeddings: embeddings, failedTracks: failedTracks,
+                          skippedTracks: skippedTracks, replacements: replacements)
+    }
+
+    private static func majorityLabel(from start: Double, to end: Double, in segments: ArraySlice<DiarizedSegment>)
+        -> String? {
+        var totals: [String: Double] = [:]
+        for segment in segments where segment.startSec < end {
+            let overlap = min(segment.endSec, end) - max(segment.startSec, start)
+            if overlap > 0 { totals[segment.clusterLabel, default: 0] += overlap }
+        }
+        return totals.keys.sorted().max { totals[$0, default: 0] < totals[$1, default: 0] }
     }
 
     public func relabelSpeaker(meetingID: MeetingID, clusterLabel: String, targetProfile: SpeakerProfile,

@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import ListenCore
 
@@ -12,7 +13,24 @@ struct TranscriptFlowTests {
         #expect(timed.map(\.speaker) == [label])
         #expect(untimed.map(\.speaker) == [label])
         #expect(timed.first?.speakerSource == .trackDefault)
+        #expect(timed.first?.words == [.init(startSec: 0.25, endSec: 1, text: "Hello")])
+        #expect(untimed.first?.words == nil)
         #expect(untimed.first?.endSec == 1)
+    }
+
+    @Test
+    func readsLegacyJournalTurnWithoutWordTimings() throws {
+        let json = """
+        {"seq":2,"ts":"2026-12-01T00:00:00Z","type":"turn","turn_id":"legacy","is_final":true,
+         "start_sec":0,"end_sec":1,"track":"mic","speaker":"Me","speaker_source":"track_default","text":"Hello"}
+        """
+        let event = try MeetingStore.decoder().decode(LiveEvent.self, from: Data(json.utf8))
+        guard case .turn(let turn) = event.payload else {
+            Issue.record("Expected a turn event")
+            return
+        }
+        #expect(turn.words == nil)
+        #expect(turn.text == "Hello")
     }
 
     @Test
