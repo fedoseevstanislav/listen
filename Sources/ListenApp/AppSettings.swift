@@ -41,6 +41,7 @@ final class AppSettings {
         didSet { defaults.set(privacyModeUsesLocalLLM, forKey: "privacyModeUsesLocalLLM") }
     }
     var googleClientID: String { didSet { defaults.set(googleClientID, forKey: "googleClientID") } }
+    private(set) var hasGoogleClientSecret = false
     var appleCalendar: Bool { didSet { defaults.set(appleCalendar, forKey: "appleCalendar") } }
     let screenshotInterval: TimeInterval
     let screenshotThreshold: Int
@@ -93,6 +94,7 @@ final class AppSettings {
             try? JSONDecoder().decode([CalendarAccount].self, from: $0)
         } ?? []
         hasAssemblyAIKey = (try? assemblyAIKey())?.isEmpty == false
+        hasGoogleClientSecret = (try? secret("google-client-secret"))?.isEmpty == false
     }
 
     private var environmentAssemblyAIKey: String? {
@@ -116,6 +118,8 @@ final class AppSettings {
         }
         if account == "assemblyai" {
             hasAssemblyAIKey = environmentAssemblyAIKey != nil || !value.isEmpty
+        } else if account == "google-client-secret" {
+            hasGoogleClientSecret = !value.isEmpty
         }
     }
 }

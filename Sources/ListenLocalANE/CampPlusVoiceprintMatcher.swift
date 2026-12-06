@@ -1,3 +1,4 @@
+import AVFoundation
 import FluidAudio
 import Foundation
 import ListenCore
@@ -12,6 +13,36 @@ public struct CampPlusVoiceprintMatcher: SpeakerVoiceprintMatching {
         self.profiles = profiles
         self.threshold = max(0.35, min(0.75, threshold))
         embedder = try await CampPlusEmbedder.load()
+    }
+
+    public func extractEmbedding(from wavURL: URL) async throws -> (vector: [Float], durationSec: Double) {
+        let sampleRate = 16_000.0
+        let maximumSeconds = 30
+        let converter = AudioConverter(sampleRate: sampleRate)
+        let file = try AVAudioFile(forReading: wavURL)
+        let frameLimit = AVAudioFramePosition(file.processingFormat.sampleRate * Double(maximumSeconds))
+        let samples: [Float]
+        if file.length > frameLimit {
+            // Bound the source read as well as the input to the embedding model.
+            guard let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat,
+                                                frameCapacity: AVAudioFrameCount(frameLimit)) else {
+                throw CocoaError(.fileReadUnknown)
+            }
+            try file.read(into: buffer)
+            samples = try converter.resampleBuffer(buffer)
+        } else {
+            samples = try converter.resampleAudioFile(wavURL)
+        }
+        let sampleCount = min(samples.count, Int(sampleRate) * maximumSeconds)
+        let durationSec = Double(sampleCount) / sampleRate
+        guard durationSec >= VoiceprintStore.minSpeechDuration else {
+            throw VoiceprintStoreError.insufficientSpeech
+        }
+        try Task.checkCancellation()
+        let embedding = try await embedder.embed(audio: sampleCount == samples.count
+                                                 ? samples : Array(samples.prefix(sampleCount)))
+        guard let vector = VoiceprintStore.normalized(embedding) else { throw VoiceprintStoreError.invalidVector }
+        return (vector, durationSec)
     }
 
     public func match(wavURL: URL, turns: [TranscriptTurn]) async throws -> [TranscriptTurn] {

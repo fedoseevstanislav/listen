@@ -39,22 +39,39 @@ public actor AudioEngineDictationCapturer: DictationAudioCapturer {
     private var drain: AudioArchiveDrain?
     private var wavURL: URL?
     private var starting = false
+    private var meter = AudioMeterLevel()
 
     public init(paths: StoragePaths) { self.paths = paths }
 
     public func configureStorage(_ paths: StoragePaths) { self.paths = paths }
 
     public func start() async throws {
+        try await start(temporaryWAV: nil)
+    }
+
+    /// Records from the microphone into a temporary file owned by the caller.
+    public func startVoiceSample(at url: URL) async throws {
+        try await start(temporaryWAV: url)
+    }
+
+    private func start(temporaryWAV: URL?) async throws {
         guard !starting, drain == nil else { throw AudioCaptureError.alreadyRecording }
         starting = true
         defer { starting = false }
         guard await AVCaptureDevice.requestAccess(for: .audio) else { throw AudioCaptureError.microphoneDenied }
         try Task.checkCancellation()
         let source = try MicrophoneSource()
-        let directory = try paths.validatedDirectory(paths.dictationTempDirectory)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
-                                                attributes: [.posixPermissions: 0o700])
-        let url = try paths.validatedDirectory(directory.appendingPathComponent("\(UUID().uuidString).wav"))
+        let url: URL
+        if let temporaryWAV {
+            // Validate the caller's destination against the current export folder before opening it.
+            _ = try StoragePaths(exportRoot: paths.exportRoot, privateRoot: temporaryWAV)
+            url = temporaryWAV
+        } else {
+            let directory = try paths.validatedDirectory(paths.dictationTempDirectory)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+            url = try paths.validatedDirectory(directory.appendingPathComponent("\(UUID().uuidString).wav"))
+        }
         let writer = try WavChunkWriter(url: url)
         do {
             try source.start()
@@ -65,7 +82,12 @@ public actor AudioEngineDictationCapturer: DictationAudioCapturer {
         }
         microphone = source
         wavURL = url
-        drain = AudioArchiveDrain(micWriter: writer, micFeed: source.feed, detectSpeech: true)
+        drain = AudioArchiveDrain(micWriter: writer, micFeed: source.feed, detectSpeech: temporaryWAV == nil)
+    }
+
+    public func takeLevel() async -> Double {
+        guard let microphone else { return 0 }
+        return meter.update(from: microphone.feed)
     }
 
     public func stop() throws -> DictationRecording {
@@ -74,6 +96,7 @@ public actor AudioEngineDictationCapturer: DictationAudioCapturer {
         microphone = nil
         self.drain = nil
         self.wavURL = nil
+        meter = AudioMeterLevel()
         do {
             let hasSpeech = try drain.stop()
             return DictationRecording(wavURL: wavURL, hasSpeech: hasSpeech)
@@ -150,6 +173,10 @@ public actor DictationController {
         guard state == .listening || state == .transcribing else { return }
         privacyLatched = true
         if transcribingCloud { completion?.cancel() }
+    }
+
+    public func dismissError(_ message: String) {
+        if state == .error(message) { state = .idle }
     }
 
     private func begin(mode: DictationMode, privacyMode: Bool) {

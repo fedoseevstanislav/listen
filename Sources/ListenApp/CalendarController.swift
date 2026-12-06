@@ -90,9 +90,10 @@ final class CalendarController {
     }
 
     private func googleClient() throws -> GoogleCalendarClient {
-        guard !settings.googleClientID.isEmpty else { throw GoogleCalendarError.missingCredentials }
+        let clientID = settings.googleClientID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clientID.isEmpty else { throw GoogleCalendarError.missingCredentials }
         if let google { return google }
-        let client = try GoogleCalendarClient(clientID: settings.googleClientID,
+        let client = try GoogleCalendarClient(clientID: clientID,
                                               clientSecret: settings.secret("google-client-secret") ?? "",
                                               tokenStore: MacKeychainTokenStore())
         google = client

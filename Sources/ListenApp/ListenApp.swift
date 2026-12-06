@@ -60,6 +60,15 @@ private struct ListenMenu: View {
         } else if let event = model.nextEvent {
             Text("\(event.title) · \(event.startsAt.formatted(date: .omitted, time: .shortened))")
         }
+        if model.settings.dictationHotkeyEnabled {
+            let status = model.dictationStatus ?? model.dictationError ?? model.hotkeyError ?? "Ready"
+            let title = "Dictation: \(model.settings.dictationShortcut.displayName) — \(status)"
+            if model.dictationError != nil || model.hotkeyError != nil {
+                Label(title, systemImage: "exclamationmark.triangle")
+            } else {
+                Text(title).foregroundStyle(.secondary)
+            }
+        }
         if model.isRecording {
             if model.recordingMeetingID != nil {
                 Button(model.isPaused ? "Resume Recording" : "Pause Recording") {
