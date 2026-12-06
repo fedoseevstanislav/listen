@@ -66,8 +66,12 @@ final class AppModel {
     var error: String?
     private(set) var exportError: String?
     private(set) var changingRecording = false
+    private(set) var micLevel: Double = 0
+    private(set) var systemLevel: Double = 0
+    private(set) var recordingElapsedSec: Double = 0
 
     private(set) var manualShareOverride = false
+    private(set) var screenShareDetected = false
     private(set) var screenshotAccess = false
     private(set) var screenshotError: String?
     private(set) var dictationState: DictationController.State = .idle
@@ -95,6 +99,7 @@ final class AppModel {
     private var activeID: MeetingID?
     @ObservationIgnored private var detector: CallDetector?
     @ObservationIgnored private var pipeline: Task<Void, Never>?
+    @ObservationIgnored private var recordingLevels: Task<Void, Never>?
     @ObservationIgnored private var transcriber: Task<ArchiveTranscriber, any Error>?
     @ObservationIgnored private var triggerDeadline: Task<Void, Never>?
     @ObservationIgnored private var retentionTask: Task<Void, Never>?
@@ -111,6 +116,7 @@ final class AppModel {
 
     var currentDocument: MeetingDocument? { selectedID.flatMap { documents[$0] } }
     var isRecording: Bool { activeID != nil }
+    var recordingMeetingID: MeetingID? { captureState == .finalizing ? nil : activeID }
     var hasAssemblyAIKey: Bool { settings.hasAssemblyAIKey }
     var nextEvent: CalendarEvent? { calendar.events.first { !$0.isAllDay && $0.startsAt >= Date() } }
 
@@ -131,8 +137,8 @@ final class AppModel {
         }
     }
 
-    func showsScreenshotControls(for document: MeetingDocument) -> Bool {
-        activeID == document.manifest.meetingID && captureState != .finalizing
+    func canControlScreenCapture(for document: MeetingDocument) -> Bool {
+        recordingMeetingID == document.manifest.meetingID
     }
 
     func setManualShareOverride(_ enabled: Bool) {
@@ -353,7 +359,7 @@ final class AppModel {
         error = nil
         let now = Date()
         let event = prompt?.event ?? calendar.events.first { !$0.isAllDay && $0.startsAt <= now && $0.endsAt > now }
-        let title = prompt?.event?.title ?? now.formatted(date: .abbreviated, time: .shortened)
+        let title = prompt?.event?.title ?? "Meeting · \(now.formatted(date: .omitted, time: .shortened))"
         let mode = captureMode
         let local = privacy || settings.speechEngine == .parakeet
         let key: String?
@@ -383,9 +389,11 @@ final class AppModel {
             activeID = id
             documents[id] = document
             selectedID = id
+            showTranscript = true
             prompt = nil
             privacyMode = privacy
             captureState = await engine.machine.state
+            startRecordingLevels(for: id, engine: engine)
             await startScreenshots(for: document, store: store)
             await refreshMeetings()
             transcriber = Task {
@@ -405,9 +413,24 @@ final class AppModel {
         }
     }
 
+    private func startRecordingLevels(for id: MeetingID, engine: AudioCaptureEngine) {
+        recordingLevels = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let levels = await engine.takeRecordingLevels(for: id), !Task.isCancelled,
+                      let self, self.recordingMeetingID == id else { return }
+                self.micLevel = levels.mic
+                self.systemLevel = levels.system
+                let elapsed = levels.elapsed.components
+                self.recordingElapsedSec = Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18
+                do { try await Task.sleep(for: .milliseconds(67)) } catch { return }
+            }
+        }
+    }
+
     private func startScreenshots(for document: MeetingDocument, store: MeetingStore) async {
         let id = document.manifest.meetingID
         manualShareOverride = false
+        screenShareDetected = false
         screenshotAccess = CGPreflightScreenCaptureAccess()
         screenshotError = nil
         let monitor = ScreenShareMonitor(meetingID: id, store: store, interval: settings.screenshotInterval,
@@ -418,7 +441,14 @@ final class AppModel {
             await self.refreshScreenshots(for: document, store: store)
         } onError: { [weak self] error in
             await self?.reportScreenshotError(error, meetingID: id)
+        } onShareChanged: { [weak self] detected in
+            await self?.updateScreenShareDetection(detected, meetingID: id)
         }
+    }
+
+    private func updateScreenShareDetection(_ detected: Bool, meetingID: MeetingID) {
+        guard recordingMeetingID == meetingID else { return }
+        screenShareDetected = detected
     }
 
     private func refreshScreenshots(for document: MeetingDocument, store: MeetingStore) async {
@@ -449,6 +479,11 @@ final class AppModel {
         guard !changingRecording, let id = activeID, let document = documents[id], let engine, let store else { return }
         changingRecording = true
         captureState = .finalizing
+        recordingLevels?.cancel()
+        recordingLevels = nil
+        micLevel = 0
+        systemLevel = 0
+        recordingElapsedSec = 0
         defer {
             pipeline = nil
             transcriber = nil
@@ -461,6 +496,7 @@ final class AppModel {
         let monitor = screenshotMonitor
         screenshotMonitor = nil
         manualShareOverride = false
+        screenShareDetected = false
         screenshotError = nil
         async let stoppedScreenshots: Void = monitor?.stop() ?? ()
         let stoppedAt = Date()
@@ -587,7 +623,7 @@ final class AppModel {
             guard let details = try await store.details(for: manifest.meetingID, privacyMode: manifest.privacyMode),
                   !details.turns.isEmpty else { return }
             let resolved = try await speakerResolver.resolve(
-                mode: manifest.captureMode, tracks: archiveTracks(for: manifest.meetingID, paths: paths),
+                mode: manifest.captureMode, tracks: paths.archiveTracks(for: manifest.meetingID),
                 turns: details.turns, attendeeHints: document.attendeeNames, zoomHints: zoomHints,
                 threshold: settings.voiceprintMatchThreshold
             )
@@ -596,19 +632,12 @@ final class AppModel {
             document.manifest = updated.manifest
             document.turns = updated.turns
             document.clusterEmbeddings = resolved.clusterEmbeddings
+            if !resolved.failedTracks.isEmpty {
+                self.error = "Speaker identification could not finish for all audio tracks. Listen kept the available transcript."
+            }
         } catch {
             self.error = "Speaker identification could not finish. Listen kept the available transcript."
         }
-    }
-
-    private func archiveTracks(for id: MeetingID, paths: StoragePaths) throws -> [AudioTrack: URL] {
-        let directory = try paths.validatedDirectory(paths.audioDirectory(id: id))
-        var urls: [AudioTrack: URL] = [:]
-        for (track, filename) in [(AudioTrack.mic, WavChunkWriter.Track.mic), (.system, .system)] {
-            let url = try paths.validatedDirectory(directory.appendingPathComponent(filename.rawValue))
-            if FileManager.default.fileExists(atPath: url.path) { urls[track] = url }
-        }
-        return urls
     }
 
     func labelSpeaker(_ cluster: String, in document: MeetingDocument, person: SpeakerProfile? = nil,
@@ -636,10 +665,13 @@ final class AppModel {
             if document.clusterEmbeddings[cluster] == nil, manifest.endedAt != nil,
                let track = current.turns.first(where: { $0.speakerGroup == cluster })?.track,
                cluster.hasPrefix("\(track.rawValue):cluster:"), let paths,
-               let url = try archiveTracks(for: manifest.meetingID, paths: paths)[track] {
+               let url = try paths.archiveTracks(for: manifest.meetingID)[track] {
                 do {
                     let resolution = try await speakerResolver.resolve(mode: manifest.captureMode, tracks: [track: url],
                         turns: current.turns, zoomHints: [], threshold: settings.voiceprintMatchThreshold)
+                    if resolution.failedTracks.contains(track) {
+                        self.error = "The speaker label was saved. Its voice sample could not be enrolled."
+                    }
                     document.clusterEmbeddings.merge(resolution.clusterEmbeddings) { first, _ in first }
                     if let embedding = document.clusterEmbeddings[cluster] {
                         _ = try await speakerResolver.relabelSpeaker(meetingID: manifest.meetingID, clusterLabel: cluster,

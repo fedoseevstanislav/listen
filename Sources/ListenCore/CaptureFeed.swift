@@ -1,0 +1,58 @@
+import Synchronization
+
+final class CaptureFeed: Sendable {
+    let rate: Double
+    let ring: SPSCRingBuffer<Float>
+    private let meter = Atomic<UInt64>(0)
+
+    init(rate: Double) {
+        self.rate = rate
+        ring = SPSCRingBuffer(capacity: max(4_096, Int(rate * 4)))
+    }
+
+    // Called by the ring's single producer. The meter owns no sample storage.
+    @discardableResult
+    func write(from samples: UnsafePointer<Float>, count: Int) -> Float {
+        guard count > 0 else { return 0 }
+        ring.write(from: samples, count: count)
+        var energy: Double = 0
+        var peak: Float = 0
+        for index in 0..<count {
+            let sample = samples[index]
+            guard sample.isFinite else { continue }
+            let magnitude = min(1, abs(sample))
+            peak = max(peak, magnitude)
+            energy += Double(magnitude) * Double(magnitude)
+        }
+        let rms = Float((energy / Double(count)).squareRoot())
+        // Keep short bursts until the reader takes the next snapshot. Positive Float bit patterns sort by magnitude.
+        let pending = meter.load(ordering: .relaxed)
+        let rmsBits = UInt64(rms.bitPattern)
+        let peakBits = peak.bitPattern
+        let combined = max(rmsBits, pending >> 32) << 32
+            | UInt64(max(peakBits, UInt32(truncatingIfNeeded: pending)))
+        if !meter.compareExchange(expected: pending, desired: combined, ordering: .relaxed).exchanged {
+            // The reader cleared the slot after the load. With one producer there is nothing left to merge.
+            meter.store(rmsBits << 32 | UInt64(peakBits), ordering: .relaxed)
+        }
+        return peak
+    }
+
+    func takeLevels() -> (rms: Float, peak: Float) {
+        // A stalled or detached source contributes no stale level on the next tick.
+        let bits = meter.exchange(0, ordering: .relaxed)
+        return (Float(bitPattern: UInt32(bits >> 32)), Float(bitPattern: UInt32(truncatingIfNeeded: bits)))
+    }
+}
+
+struct AudioMeterLevel {
+    private var value: Double = 0
+
+    mutating func update(from feed: CaptureFeed?) -> Double {
+        let (rms, peak) = feed?.takeLevels() ?? (0, 0)
+        let level = Double(max(rms, peak * 0.6)).squareRoot()
+        let next = max(level, value * 0.65)
+        value = next < 0.01 ? 0 : next
+        return value
+    }
+}

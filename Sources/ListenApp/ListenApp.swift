@@ -49,7 +49,7 @@ private final class ListenAppDelegate: NSObject, NSApplicationDelegate {
 }
 
 private struct ListenMenu: View {
-    let model: AppModel
+    @Bindable var model: AppModel
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
@@ -67,7 +67,7 @@ private struct ListenMenu: View {
             }
             .disabled(model.changingRecording)
         } else {
-            Button(model.privacyMode ? "Start Private Recording" : "Start Recording") {
+            Button("Start Recording") {
                 Task {
                     await model.start(privacy: model.privacyMode)
                     if model.error != nil { openWorkspace() }
@@ -75,6 +75,8 @@ private struct ListenMenu: View {
             }
             .disabled(model.changingRecording)
         }
+        Toggle("Privacy Mode", isOn: $model.privacyMode)
+            .disabled(model.isRecording || model.changingRecording)
         Divider()
         Button("Open Listen", action: openWorkspace)
         SettingsLink()

@@ -83,12 +83,13 @@ public actor ArchiveTranscriber {
             descriptor = try DurableFile.openJournal(url)
         } catch let error as POSIXError where error.code == .ENOENT { return nil }
         let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
-        guard let header = try handle.read(upToCount: 44), header.count == 44 else { return nil }
+        let headerSize = WavChunkWriter.headerByteCount
+        guard let header = try handle.read(upToCount: headerSize), header.count == headerSize else { return nil }
         let flushed = header.withUnsafeBytes { Int(UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: 40, as: UInt32.self))) }
         let offset = offsets[track, default: 0]
         let count = min(flushed - offset, 15 * Self.bytesPerSecond)
         guard count >= (final ? 2 : 8 * Self.bytesPerSecond) else { return nil }
-        try handle.seek(toOffset: UInt64(44 + offset))
+        try handle.seek(toOffset: UInt64(headerSize + offset))
         guard let pcm = try handle.read(upToCount: count), pcm.count == count, count.isMultiple(of: 2) else {
             return nil
         }
