@@ -124,6 +124,7 @@ struct WorkspaceView: View {
             }
         }
         .navigationTitle("Listen")
+        .searchable(text: $model.meetingSearchQuery, placement: .sidebar, prompt: "Search meetings")
         .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
         .frame(minWidth: 770, minHeight: 470)
         .background {
@@ -154,12 +155,7 @@ struct WorkspaceView: View {
         let query = model.meetingSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         let meetings = query.isEmpty ? model.meetings
             : model.meetings.filter { $0.title.localizedCaseInsensitiveContains(query) }
-        return VStack(spacing: 0) {
-            TextField("Search meetings", text: $model.meetingSearchQuery)
-                .textFieldStyle(.roundedBorder)
-                .controlSize(.small)
-                .padding(8)
-            List(selection: $model.selectedID) {
+        return List(selection: $model.selectedID) {
                 let events = model.calendar.events.filter { !$0.isAllDay && $0.endsAt > Date() }
                 if !events.isEmpty {
                     Section("Upcoming") {
@@ -221,8 +217,7 @@ struct WorkspaceView: View {
                 }
             }
             .listStyle(.sidebar)
-        }
-        .navigationSplitViewColumnWidth(min: 200, ideal: 240, max: 320)
+            .navigationSplitViewColumnWidth(min: 200, ideal: 240, max: 320)
     }
 
     private var welcome: some View {
