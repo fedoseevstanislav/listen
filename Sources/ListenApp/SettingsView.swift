@@ -57,8 +57,8 @@ struct SettingsView: View {
                     Picker("Speech to Text", selection: $settings.speechEngine) {
                         ForEach(SpeechEngine.allCases) { Text($0.displayName).tag($0) }
                     }
-                    .help("Choose the transcription engine for standard meetings and dictation")
-                    if settings.speechEngine == .assemblyAI {
+                    .help("Choose the transcription engine for standard meetings")
+                    if settings.speechEngine == .assemblyAI || settings.dictationSpeechEngine == .assemblyAI {
                         credentialField("AssemblyAI API Key", saveTitle: "Save AssemblyAI Key",
                                         value: $draft.assemblyKey, account: "assemblyai",
                                         saved: settings.hasSavedAssemblyAIKey)
@@ -111,6 +111,20 @@ struct SettingsView: View {
             .tag(SettingsTab.engines)
 
             Form {
+                Section {
+                    Picker("Speech Engine", selection: $settings.dictationSpeechEngine) {
+                        Text(SpeechEngine.parakeet.displayName).tag(SpeechEngine.parakeet)
+                        Text("AssemblyAI (Cloud)").tag(SpeechEngine.assemblyAI)
+                    }
+                    .help("Parakeet runs on-device for fast dictation. This setting is independent of your meeting engine.")
+                    if model.privacyMode {
+                        Text("Privacy Mode always uses on-device Parakeet for dictation.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    } else if settings.dictationSpeechEngine == .assemblyAI && !settings.hasAssemblyAIKey {
+                        Text("Cloud dictation requires an AssemblyAI API key. Add it in Engines.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
                 Section("1. Enable Dictation") {
                     Toggle("Enable Global Shortcut", isOn: $settings.dictationHotkeyEnabled)
                         .onChange(of: settings.dictationHotkeyEnabled) { model.configureDictationHotkey() }

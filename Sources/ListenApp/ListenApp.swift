@@ -1,4 +1,5 @@
 import AppKit
+import ListenCore
 import SwiftUI
 
 @main
@@ -8,6 +9,7 @@ struct ListenApp: App {
     private let model: AppModel
 
     init() {
+        WorkspaceSplitPreferences.resetLegacyFrames(in: .standard)
         let model = AppModel()
         self.model = model
         Task { await model.startup() }

@@ -377,6 +377,41 @@ struct DictationControllerTests {
     }
 
     @Test(.timeLimit(.minutes(1)))
+    func privacyReroutesDictationWhenTheDownloadIsCancelled() async throws {
+        let fixture = TestPaths()
+        defer { fixture.remove() }
+        let audio = Audio(paths: try fixture.make())
+        let provider = Provider()
+        let inserter = Inserter(wavURL: audio.url)
+        let selectionStarted = AsyncStream<Void>.makeStream()
+        let cancelDownload = AsyncStream<Void>.makeStream()
+        let warmups = Mutex<[Bool]>([])
+        let controller = DictationController(audio: audio, textInserter: inserter, onListening: { isPrivate in
+            warmups.withLock { $0.append(isPrivate) }
+        }) { isPrivate in
+            if isPrivate { return STTDispatcher(provider: provider) }
+            selectionStarted.continuation.yield(())
+            var download = cancelDownload.stream.makeAsyncIterator()
+            _ = await download.next()
+            throw CancellationError()
+        }
+
+        await controller.handle(.menuToggle, privacyMode: false)
+        #expect(await controller.state == .listening)
+        #expect(warmups.withLock { $0 } == [false])
+        await controller.handle(.menuToggle, privacyMode: false)
+        var selection = selectionStarted.stream.makeAsyncIterator()
+        _ = await selection.next()
+        await controller.privacyModeEnabled()
+        cancelDownload.continuation.finish()
+        await controller.waitForCompletion()
+
+        #expect(await controller.state == .idle)
+        #expect(await provider.privacyModes == [true])
+        #expect(await inserter.texts == ["Recorded decision."])
+    }
+
+    @Test(.timeLimit(.minutes(1)))
     func enablingPrivacyCancelsAnInFlightCloudTranscription() async throws {
         let fixture = TestPaths()
         defer { fixture.remove() }

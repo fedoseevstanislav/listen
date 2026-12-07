@@ -19,6 +19,7 @@ public struct FluidAudioParakeetProvider: STTProvider {
         self.cachedModelsOnly = cachedModelsOnly
         let configuration = MLModelConfiguration()
         configuration.computeUnits = .cpuAndNeuralEngine
+        try Task.checkCancellation()
         // Model preparation may fetch weights. Audio is passed only to local inference.
         let models = if cachedModelsOnly {
             try AsrModels.loadLocal(from: AsrModels.defaultCacheDirectory(for: .ultra), version: .ultra,
@@ -29,6 +30,7 @@ public struct FluidAudioParakeetProvider: STTProvider {
         }
         let manager = AsrManager(config: .default)
         try await manager.loadModels(models)
+        try Task.checkCancellation()
         self.manager = manager
         self.vad = try await FluidAudioVAD(cachedModelsOnly: cachedModelsOnly)
         self.voiceprints = voiceprints
