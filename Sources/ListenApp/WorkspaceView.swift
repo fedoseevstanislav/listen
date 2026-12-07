@@ -15,9 +15,6 @@ struct WorkspaceView: View {
     }
 
     var body: some View {
-        let chatBlocked = model.currentDocument.map { model.aiBlocked(for: $0) } ?? false
-        let chatOff = model.currentDocument.map { model.aiDisabledLocalOnly(for: $0) } ?? false
-        let chatUnavailable = chatBlocked || chatOff
         WorkspaceSplitLayout(columnVisibility: $model.columnVisibility) {
             sidebar
         } detail: {
@@ -37,18 +34,7 @@ struct WorkspaceView: View {
                     promptBar(prompt)
                 }
                 if let document = model.currentDocument {
-                    Color.clear.frame(height: 1)
-                    HSplitView {
-                        editor(document).frame(minWidth: 300)
-                        if model.showTranscript { transcript(document).frame(minWidth: 230, idealWidth: 300) }
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .clipped()
-                    if model.showChat && !chatUnavailable {
-                        Divider()
-                        TranscriptChat(model: model, document: document)
-                            .id(document.manifest.meetingID)
-                    }
+                    editor(document)
                 } else {
                     welcome
                 }
@@ -85,23 +71,33 @@ struct WorkspaceView: View {
                         meetingActionsMenu(for: document)
                     }
                     ToolbarItemGroup {
-                        Toggle(isOn: $model.showTranscript) {
+                        Toggle(isOn: Binding(
+                            get: { model.isShowingTranscript },
+                            set: { _ in model.toggleInspector(.transcript) }
+                        )) {
                             Label("Transcript", systemImage: "text.alignleft")
                         }
                         .toggleStyle(.button)
                         .labelStyle(.iconOnly)
-                        .help(model.showTranscript ? "Hide the transcript" : "Show the transcript")
-                        Toggle(isOn: $model.showChat) {
+                        .help(model.isShowingTranscript ? "Hide the transcript" : "Show the transcript")
+                        Toggle(isOn: Binding(
+                            get: { model.isShowingChat },
+                            set: { _ in model.toggleInspector(.chat) }
+                        )) {
                             Label("Chat", systemImage: "bubble.left")
                         }
                         .toggleStyle(.button)
                         .labelStyle(.iconOnly)
-                        .disabled(chatUnavailable)
-                        .help(chatBlocked ? "Cloud AI is blocked for this private meeting"
-                              : chatOff ? "Choose an AI engine in Settings to use chat" : "Ask questions about this meeting")
+                        .help(model.isShowingChat ? "Hide chat" : "Ask questions about this meeting")
                     }
                 }
             }
+        }
+        .inspector(isPresented: Binding(
+            get: { model.showInspector && model.currentDocument != nil },
+            set: { model.showInspector = $0 }
+        )) {
+            inspectorContent
         }
         .task(id: model.selectedID) { await model.select(model.selectedID) }
         .onAppear { model.refreshDictationAccessibility() }
@@ -126,8 +122,35 @@ struct WorkspaceView: View {
         .onChange(of: focusedTitle) { previous, _ in
             if let previous { model.submitTitle(for: previous) }
         }
-        .onChange(of: chatUnavailable) { _, unavailable in
-            if unavailable { model.showChat = false }
+    }
+
+    @ViewBuilder
+    private var inspectorContent: some View {
+        if let document = model.currentDocument {
+            VStack(spacing: 0) {
+                Picker("Inspector", selection: $model.inspectorTab) {
+                    Text("Transcript").tag(InspectorTab.transcript)
+                    Text("Chat").tag(InspectorTab.chat)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .padding(.horizontal, 14)
+                .padding(.top, 10)
+                .padding(.bottom, 8)
+
+                Divider()
+
+                switch model.inspectorTab {
+                case .transcript:
+                    transcript(document)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                case .chat:
+                    TranscriptChat(model: model, document: document)
+                        .id(document.manifest.meetingID)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                }
+            }
+            .inspectorColumnWidth(min: 280, ideal: 340, max: 480)
         }
     }
 
@@ -693,8 +716,8 @@ struct WorkspaceView: View {
                         onShowTranscriptParagraph: { id in
                             document.dismissCitationPopover()
                             document.followLiveTranscript = false
+                            model.showTranscriptInspector()
                             document.requestedTranscriptParagraphID = id
-                            model.showTranscript = true
                         }
                     )
                     .id(document.manifest.meetingID)
@@ -1299,8 +1322,10 @@ private struct RecordingHUD: View {
 private struct TranscriptChat: View {
     let model: AppModel
     @Bindable var document: MeetingDocument
+    @Environment(\.openSettings) private var openSettings
 
     var body: some View {
+        let chatBlocked = model.aiBlocked(for: document)
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text("Chat with Transcript").font(.headline)
@@ -1311,37 +1336,35 @@ private struct TranscriptChat: View {
                         .controlSize(.small)
                         .help("Clear this meeting’s chat")
                 }
-                Button("Close chat", systemImage: "xmark") { model.showChat = false }
-                    .labelStyle(.iconOnly)
-                    .buttonStyle(.borderless)
-                    .controlSize(.small)
-                    .help("Close chat")
             }
-            if model.aiDisabledLocalOnly(for: document) {
-                Text("Choose an AI engine in Settings to use chat.")
+            if chatBlocked || model.aiDisabledLocalOnly(for: document) {
+                Text(chatBlocked ? "Private meeting · Cloud AI is blocked"
+                                 : "Choose an AI engine in Settings to use chat.")
                     .font(.callout)
                     .foregroundStyle(.secondary)
-            } else {
-                if !document.chat.isEmpty {
-                    ScrollViewReader { proxy in
-                        ScrollView {
-                            VStack(alignment: .leading, spacing: 12) {
-                                ForEach(Array(document.chat.enumerated()), id: \.offset) { index, message in
-                                    VStack(alignment: .leading, spacing: 4) {
-                                        Text(message.role == .user ? "You" : "Listen").font(.caption.weight(.semibold))
-                                        messageText(message.content).textSelection(.enabled)
-                                    }
-                                    .id(index)
-                                }
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                        .onChange(of: document.chat.count, initial: true) { _, count in
-                            if count > 0 { proxy.scrollTo(count - 1, anchor: .bottom) }
-                        }
-                    }
-                    .frame(maxHeight: 150)
+                Button(chatBlocked ? "Enable Local AI…" : "Choose Engine…") {
+                    model.settingsDraft.selectedTab = .engines
+                    openSettings()
                 }
+            } else {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 12) {
+                            ForEach(Array(document.chat.enumerated()), id: \.offset) { index, message in
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(message.role == .user ? "You" : "Listen").font(.caption.weight(.semibold))
+                                    messageText(message.content).textSelection(.enabled)
+                                }
+                                .id(index)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .onChange(of: document.chat.count, initial: true) { _, count in
+                        if count > 0 { proxy.scrollTo(count - 1, anchor: .bottom) }
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 if !matchingRecipes.isEmpty && !document.asking {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 4) {
@@ -1362,7 +1385,7 @@ private struct TranscriptChat: View {
                 }
                 HStack {
                     TextField("Ask about this meeting", text: $document.chatQuestion,
-                              prompt: Text("Ask about this meeting · Type / for recipes"))
+                              prompt: Text("Ask or type / for recipes"))
                         .onSubmit(send)
                         .help("Enter a question about this meeting")
                     if document.asking { ProgressView().controlSize(.small) }
