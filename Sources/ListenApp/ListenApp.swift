@@ -58,17 +58,17 @@ struct ListenApp: App {
                 .disabled(model.currentDocument.map { $0.paragraphs.isEmpty || $0.copiedTranscript } ?? true)
             }
             CommandGroup(after: .toolbar) {
-                Button(model.showTranscript ? "Hide Transcript" : "Show Transcript") {
-                    model.showTranscript.toggle()
+                Button(model.isShowingTranscript ? "Hide Transcript" : "Show Transcript") {
+                    model.toggleInspector(.transcript)
                 }
                 .keyboardShortcut("\\")
                 .disabled(model.currentDocument == nil)
 
-                Button(model.showChat ? "Hide Chat" : "Show Chat") {
-                    model.showChat.toggle()
+                Button(model.isShowingChat ? "Hide Chat" : "Show Chat") {
+                    model.toggleInspector(.chat)
                 }
                 .keyboardShortcut("j")
-                .disabled(!model.canShowChat)
+                .disabled(model.currentDocument == nil)
             }
         }
 

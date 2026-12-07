@@ -10,6 +10,10 @@ enum SettingsTab: Hashable {
     case general, engines, dictation, calendars, people, dictionary
 }
 
+enum InspectorTab: Hashable {
+    case transcript, chat
+}
+
 @MainActor @Observable
 final class SettingsDraft {
     var selectedTab: SettingsTab = .general
@@ -192,8 +196,8 @@ final class AppModel {
     let audioPlayer = MeetingAudioPlayer()
     let screenshotThumbnails = ScreenshotThumbnailCache()
     var columnVisibility: NavigationSplitViewVisibility = .all
-    var showTranscript = false
-    var showChat = false
+    var showInspector = false
+    var inspectorTab: InspectorTab = .transcript
     private(set) var meetings: [MeetingManifest] = []
     var meetingSearchQuery = ""
     private var searchedMeetings: (request: MeetingSearchRequest, ids: Set<MeetingID>)?
@@ -330,14 +334,26 @@ final class AppModel {
     var recordingMeeting: MeetingManifest? { recordingMeetingID.flatMap { documents[$0]?.manifest } }
     var canToggleRecording: Bool { isRecording ? !changingRecording : canStartRecording }
     var canToggleRecordingPause: Bool { recordingMeetingID != nil && !changingRecording }
-    var canShowChat: Bool {
-        guard let document = currentDocument else { return false }
-        return !aiBlocked(for: document) && !aiDisabledLocalOnly(for: document)
-    }
+    var isShowingTranscript: Bool { showInspector && inspectorTab == .transcript }
+    var isShowingChat: Bool { showInspector && inspectorTab == .chat }
     var hasAssemblyAIKey: Bool { settings.hasAssemblyAIKey }
     var nextEvent: CalendarEvent? { calendar.events.first { !$0.isAllDay && $0.startsAt >= Date() } }
     var meetingsFolder: URL { paths?.exportRoot ?? URL(fileURLWithPath: settings.exportFolder, isDirectory: true) }
     var promptTitle: String? { prompt.map { $0.event?.title ?? "Call detected — microphone in use" } }
+
+    func toggleInspector(_ tab: InspectorTab) {
+        if showInspector && inspectorTab == tab {
+            showInspector = false
+        } else {
+            inspectorTab = tab
+            showInspector = true
+        }
+    }
+
+    func showTranscriptInspector() {
+        inspectorTab = .transcript
+        showInspector = true
+    }
 
     static let privacyModeHelp = "Applies to the next recording: on-device transcription, local-only storage, blocks cloud AI"
 
@@ -1066,7 +1082,7 @@ final class AppModel {
                 updateManifest(manifest, in: document)
             }
             selectedID = id
-            showTranscript = true
+            showTranscriptInspector()
             document.followLiveTranscript = true
             prompt = nil
             privacyMode = manifest.privacyMode
