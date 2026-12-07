@@ -46,6 +46,7 @@ final class MeetingDocument {
     var manifest: MeetingManifest
     var titleDraft: String?
     var notes: String
+    var editingNotes: Bool
     var hasUnsavedNotes = false
     @ObservationIgnored var notesRevision = 0
     @ObservationIgnored var recordingGeneration = 0
@@ -87,6 +88,7 @@ final class MeetingDocument {
     init(manifest: MeetingManifest, notes: String = "", turns: [TranscriptTurn] = [], screenshotURLs: [URL] = []) {
         self.manifest = manifest
         self.notes = notes
+        editingNotes = manifest.status == .recording || notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         self.turns = turns
         self.paragraphs = TranscriptParagraph.coalescing(turns)
         self.screenshotURLs = screenshotURLs
@@ -1190,6 +1192,12 @@ final class AppModel {
         scheduleNoteSave(document, debounced: true)
     }
 
+    func toggleNoteTask(atLine lineIndex: Int, in document: MeetingDocument) {
+        guard canEditNotes(in: document), !document.enhancing else { return }
+        let updated = NotesMarkdown.togglingTask(atLine: lineIndex, in: document.notes)
+        if updated != document.notes { editNotes(updated, in: document) }
+    }
+
     func canEditNotes(in document: MeetingDocument) -> Bool {
         storageReady && !isQuitting && captureState != .finalizing
             && documents[document.manifest.meetingID] === document
@@ -1358,6 +1366,7 @@ final class AppModel {
             }
             document.previousNotesBeforeEnhance = original
             setNotes(updated, in: document)
+            document.editingNotes = false
             do { try await flushNotes(in: document) }
             catch { self.error = "The notes could not be saved." }
         } catch {
@@ -1396,6 +1405,7 @@ final class AppModel {
               let original = document.previousNotesBeforeEnhance else { return }
         document.previousNotesBeforeEnhance = nil
         editNotes(original, in: document)
+        document.editingNotes = original.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     func askChat(_ question: String, in document: MeetingDocument) async {

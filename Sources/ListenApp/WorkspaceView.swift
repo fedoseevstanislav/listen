@@ -518,6 +518,18 @@ struct WorkspaceView: View {
             HStack {
                 Text("Notes").font(.headline)
                 Spacer()
+                Group {
+                    if document.editingNotes {
+                        Button("Done") { document.editingNotes = false }
+                            .help("Show formatted notes")
+                    } else {
+                        Button("Edit") { document.editingNotes = true }
+                            .disabled(document.enhancing || !model.canEditNotes(in: document))
+                            .help("Edit notes in Markdown")
+                    }
+                }
+                .buttonStyle(.borderless)
+                .controlSize(.small)
                 copyButton(copied: document.copiedNotes, contentName: "notes") { model.copyNotes(in: document) }
                     .disabled(document.notes.isEmpty)
             }
@@ -537,21 +549,33 @@ struct WorkspaceView: View {
             if let brief = document.previousBrief {
                 previousMeetingBrief(brief, document: document)
             }
-            ZStack(alignment: .topLeading) {
-                if document.notes.isEmpty {
-                    Text("Write a note…")
-                        .foregroundStyle(.secondary)
-                        .padding(.leading, 5)
-                        .padding(.top, 1)
-                        .allowsHitTesting(false)
+            Group {
+                if document.editingNotes {
+                    ZStack(alignment: .topLeading) {
+                        if document.notes.isEmpty {
+                            Text("Write a note…")
+                                .foregroundStyle(.secondary)
+                                .padding(.leading, 5)
+                                .padding(.top, 1)
+                                .allowsHitTesting(false)
+                        }
+                        TextEditor(text: Binding(get: { document.notes }, set: { model.editNotes($0, in: document) }))
+                            .font(.body)
+                            .scrollContentBackground(.hidden)
+                            .accessibilityLabel("Meeting notes")
+                            .disabled(document.enhancing || !model.canEditNotes(in: document))
+                            .help("Write or edit notes for this meeting")
+                    }
+                } else {
+                    NotesMarkdownView(
+                        markdown: document.notes,
+                        canEdit: model.canEditNotes(in: document) && !document.enhancing,
+                        onToggleTask: { line in model.toggleNoteTask(atLine: line, in: document) },
+                        onStartEditing: { document.editingNotes = true }
+                    )
                 }
-                TextEditor(text: Binding(get: { document.notes }, set: { model.editNotes($0, in: document) }))
-                    .font(.body)
-                    .scrollContentBackground(.hidden)
-                    .accessibilityLabel("Meeting notes")
-                    .disabled(document.enhancing || !model.canEditNotes(in: document))
-                    .help("Write or edit notes for this meeting")
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
         .padding(.horizontal, 36)
         .padding(.vertical, 24)
