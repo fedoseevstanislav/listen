@@ -212,6 +212,8 @@ final class AppModel {
     var privacyMode: Bool {
         didSet {
             if privacyMode, !oldValue {
+                cancelDictationLearning()
+                dictationPolishTask?.cancel()
                 dictationParakeet.requireCachedModels()
                 Task { await dictation?.privacyModeEnabled() }
                 if dictationState == .listening {
@@ -246,6 +248,7 @@ final class AppModel {
     private(set) var hotkeyError: String?
     private(set) var dictationAccessibility = false
     private(set) var dictionary = PersonalDictionary()
+    private(set) var dictionarySuggestions: [DictionarySuggestion] = []
     private(set) var chatRecipes = ChatRecipe.builtIns
 
     @ObservationIgnored private var screenshotMonitor: ScreenShareMonitor?
@@ -259,6 +262,11 @@ final class AppModel {
     @ObservationIgnored private var dictationHUDPrivacy = false
     private let dictationHUD = DictationHUDController()
     @ObservationIgnored private var dictationCommand: Task<Void, Never>?
+    @ObservationIgnored private var dictationPolishTask: Task<String, Never>?
+    @ObservationIgnored private let dictationEditObserver = DictationEditObserver()
+    @ObservationIgnored private var dictationLearningWrite: Task<Void, Never>?
+    @ObservationIgnored private var dictionarySuggestionStore: DictionarySuggestionStore?
+    @ObservationIgnored private var dictionarySuggestionUpdate: Task<Void, Never>?
     private let dictationParakeet = DictationParakeetCache { cachedModelsOnly in
         try await FluidAudioParakeetProvider(diarizeChunks: false, cachedModelsOnly: cachedModelsOnly)
     }
@@ -305,11 +313,14 @@ final class AppModel {
         )
         calendar = CalendarController(settings: settings)
         privacyMode = settings.defaultPrivacy
+        settings.onDictationLearningDisabled = { [weak self] in self?.cancelDictationLearning() }
     }
 
     deinit {
         dictationUpdates?.cancel()
         dictationLevels?.cancel()
+        dictationPolishTask?.cancel()
+        dictationLearningWrite?.cancel()
     }
 
     var currentDocument: MeetingDocument? { selectedID.flatMap { documents[$0] } }
@@ -433,7 +444,7 @@ final class AppModel {
     }
 
     func sendDictation(_ action: DictationController.Action) {
-        guard !recordingVoiceSample, let dictation else { return }
+        guard !isQuitting, !recordingVoiceSample, let dictation else { return }
         let previous = dictationCommand
         let mode = settings.dictationMode
         let privacy = privacyMode
@@ -445,7 +456,7 @@ final class AppModel {
     }
 
     var canToggleDictationFromMenu: Bool {
-        dictation != nil && !recordingVoiceSample && dictationState != .transcribing
+        dictation != nil && !isQuitting && !recordingVoiceSample && dictationState != .transcribing
     }
 
     func toggleDictationFromMenu() {
@@ -459,13 +470,20 @@ final class AppModel {
             return
         }
         let audio = AudioEngineDictationCapturer(paths: paths)
-        let controller = DictationController(audio: audio, textInserter: PasteboardTextInserter(),
+        let inserter = PasteboardTextInserter()
+        inserter.shouldCaptureInsertionAnchor = { [weak self] in self?.allowsDictationLearning == true }
+        inserter.onInserted = { [weak self] anchor in self?.observeDictationEdits(anchor) }
+        let controller = DictationController(audio: audio, textInserter: inserter,
                                              isPrivacyEnabled: { [weak self] in
             await self?.privacyMode ?? true
         }, dictionary: { [weak self] in
             await self?.dictionary ?? PersonalDictionary()
+        }, cleanFillers: { [weak self] in
+            await self?.settings.dictationCleanFillers ?? false
+        }, polishText: { [weak self] text, vocabulary, privateSession in
+            await self?.polishDictation(text, vocabulary: vocabulary, privateSession: privateSession) ?? text
         }, onListening: { [weak self] privateSession in
-            await self?.warmDictationSpeech(privateSession: privateSession)
+            await self?.dictationDidStart(privateSession: privateSession)
         }) { [weak self] privacy in
             guard let self else { throw CancellationError() }
             return try await self.dictationDispatcher(privateSession: privacy)
@@ -511,16 +529,58 @@ final class AppModel {
                 guard !Task.isCancelled, let self, dictationState == .listening else { return }
                 dictationLevel = level
                 dictationHUD.update(state: .listening, level: level, privacyMode: dictationHUDPrivacy)
-                do { try await Task.sleep(for: .milliseconds(67)) } catch { return }
+                do { try await Task.sleep(for: .milliseconds(33)) } catch { return }
             }
         }
+    }
+
+    private func polishDictation(_ text: String, vocabulary: [String], privateSession: Bool) async -> String {
+        let privacyMode = privateSession || self.privacyMode
+        guard !Task.isCancelled, !isQuitting, settings.dictationLLMPolish, !aiBlocked(forPrivacyMode: privacyMode),
+              let llm = try? self.llm(forPrivacyMode: privacyMode), llm.supportsGeneration else { return text }
+        let task = Task {
+            await DictationCleanup.polish(text) {
+                try await llm.polishDictation(text: text, vocabulary: vocabulary, privacyMode: privacyMode)
+            }
+        }
+        dictationPolishTask = task
+        defer { dictationPolishTask = nil }
+        let result = await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
+        return task.isCancelled ? text : result
+    }
+
+    private var allowsDictationLearning: Bool {
+        !privacyMode && settings.dictationLearnFromEdits && storageReady && !isQuitting
+    }
+
+    private func observeDictationEdits(_ anchor: DictationInsertionAnchor) {
+        dictationEditObserver.observe(anchor: anchor, isAllowed: { [weak self] in
+            self?.allowsDictationLearning == true
+        }, onCorrections: { [weak self] pairs in
+            guard let self, allowsDictationLearning else { return }
+            dictationLearningWrite = updateDictionarySuggestions { [weak self] store in
+                guard let self, allowsDictationLearning else { throw CancellationError() }
+                return try await store.record(pairs, existingDictionary: dictionary)
+            }
+        })
+    }
+
+    private func cancelDictationLearning() {
+        dictationEditObserver.cancel()
+        dictationLearningWrite?.cancel()
+        dictationLearningWrite = nil
     }
 
     private func dictationSpeechRoute(privateSession: Bool) -> DictationSpeechRoute {
         DictationSpeechRoute(engine: settings.dictationSpeechEngine, privateSession: privateSession, privacyMode: privacyMode)
     }
 
-    private func warmDictationSpeech(privateSession: Bool) {
+    private func dictationDidStart(privateSession: Bool) {
+        cancelDictationLearning()
         if case .parakeet(let cachedModelsOnly) = dictationSpeechRoute(privateSession: privateSession) {
             dictationParakeet.warm(cachedModelsOnly: cachedModelsOnly)
         }
@@ -624,7 +684,7 @@ final class AppModel {
         for document in documents.values { cancelEnhancement(in: document) }
         searchedMeetings = nil
         self.paths = paths
-        loadLanguageSettings(paths)
+        await loadLanguageSettings(paths)
         let store = MeetingStore(paths: paths)
         self.store = store
         if let engine { await engine.configureStorage(paths) }
@@ -667,10 +727,20 @@ final class AppModel {
         }
     }
 
-    private func loadLanguageSettings(_ paths: StoragePaths) {
+    private func loadLanguageSettings(_ paths: StoragePaths) async {
+        cancelDictationLearning()
+        await dictionarySuggestionUpdate?.value
+        dictionarySuggestionUpdate = nil
         settingsDraft.languageSettingsMessage = nil
         do { dictionary = try PersonalDictionaryStore(paths: paths).load() }
         catch { settingsDraft.languageSettingsMessage = "The personal dictionary could not be opened." }
+        let suggestions = DictionarySuggestionStore(paths: paths)
+        dictionarySuggestionStore = suggestions
+        do { dictionarySuggestions = try await suggestions.load() }
+        catch {
+            dictionarySuggestions = []
+            settingsDraft.languageSettingsMessage = "Dictionary suggestions could not be opened."
+        }
         do { chatRecipes = try ChatRecipeStore(paths: paths).load() }
         catch { settingsDraft.languageSettingsMessage = "Chat recipes could not be opened." }
     }
@@ -688,6 +758,57 @@ final class AppModel {
             settingsDraft.languageSettingsMessage = "The personal dictionary could not be saved."
             return false
         }
+    }
+
+    func approveSuggestionAsReplacement(_ suggestion: DictionarySuggestion) {
+        var updated = dictionary
+        if let index = updated.replacements.firstIndex(where: {
+            $0.spoken.caseInsensitiveCompare(suggestion.spoken) == .orderedSame
+        }) {
+            let id = updated.replacements[index].id
+            updated.replacements[index] = ReplacementRule(id: id, spoken: suggestion.spoken, written: suggestion.written)
+        } else {
+            updated.replacements.append(ReplacementRule(spoken: suggestion.spoken, written: suggestion.written))
+        }
+        approveSuggestion(suggestion, in: updated)
+    }
+
+    func approveSuggestionAsWord(_ suggestion: DictionarySuggestion) {
+        approveSuggestion(suggestion, in: dictionary)
+    }
+
+    private func approveSuggestion(_ suggestion: DictionarySuggestion, in dictionary: PersonalDictionary) {
+        var updated = dictionary
+        if let index = updated.terms.firstIndex(where: { $0.caseInsensitiveCompare(suggestion.written) == .orderedSame }) {
+            updated.terms[index] = suggestion.written
+        } else {
+            updated.terms.append(suggestion.written)
+        }
+        if saveDictionary(updated) { dismissSuggestion(suggestion) }
+    }
+
+    func dismissSuggestion(_ suggestion: DictionarySuggestion) {
+        _ = updateDictionarySuggestions { store in try await store.dismiss(id: suggestion.id) }
+    }
+
+    private func updateDictionarySuggestions(
+        _ update: @escaping @MainActor (DictionarySuggestionStore) async throws -> [DictionarySuggestion]
+    ) -> Task<Void, Never>? {
+        guard storageReady, let store = dictionarySuggestionStore else { return nil }
+        let previous = dictionarySuggestionUpdate
+        let task = Task { [weak self] in
+            await previous?.value
+            guard !Task.isCancelled else { return }
+            do {
+                self?.dictionarySuggestions = try await update(store)
+            } catch is CancellationError {
+                return
+            } catch {
+                self?.settingsDraft.languageSettingsMessage = "Dictionary suggestions could not be saved."
+            }
+        }
+        dictionarySuggestionUpdate = task
+        return task
     }
 
     func saveChatRecipes(_ updated: [ChatRecipe]) -> Bool {
@@ -1323,6 +1444,8 @@ final class AppModel {
 
     func beginQuitting() {
         isQuitting = true
+        cancelDictationLearning()
+        dictationPolishTask?.cancel()
         for document in documents.values { cancelEnhancement(in: document) }
         audioPlayer.stop()
     }
@@ -1372,7 +1495,11 @@ final class AppModel {
     }
 
     func aiBlocked(for document: MeetingDocument) -> Bool {
-        aiRoute(forPrivacyMode: document.manifest.privacyMode) == .blockedCloud
+        aiBlocked(forPrivacyMode: document.manifest.privacyMode)
+    }
+
+    private func aiBlocked(forPrivacyMode privacyMode: Bool) -> Bool {
+        aiRoute(forPrivacyMode: privacyMode) == .blockedCloud
     }
 
     func aiDisabledLocalOnly(for document: MeetingDocument) -> Bool {

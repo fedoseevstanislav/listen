@@ -66,6 +66,7 @@ public struct FoundationProcessRunner: ProcessRunner {
               fcntl(reader.fileDescriptor, F_SETFL, O_NONBLOCK) == 0 else {
             throw DurableFile.error()
         }
+        try cancellation.check()
         let pid = try spawn(executable: executable, arguments: arguments,
                             input: input.fileHandleForReading.fileDescriptor,
                             output: output.fileHandleForWriting.fileDescriptor)
@@ -248,6 +249,10 @@ public struct CodexCLIProvider: LLMProvider {
         let response = try await complete(MeetingPromptText.suggestTitle(transcript: transcript, notes: notes),
                                           privacyMode: privacyMode)
         return try MeetingTitleGenerator.cleanCloudTitle(response)
+    }
+
+    public func polishDictation(text: String, vocabulary: [String], privacyMode: Bool) async throws -> String {
+        try await complete(MeetingPromptText.polishDictation(text: text, vocabulary: vocabulary), privacyMode: privacyMode)
     }
 
     private func complete(_ prompt: String, privacyMode: Bool) async throws -> String {
