@@ -6,9 +6,32 @@ struct WorkspaceSplitLayout<Sidebar: View, Detail: View>: View {
     @ViewBuilder let detail: () -> Detail
 
     var body: some View {
-        NavigationSplitView(sidebar: sidebar, detail: detail)
-            .navigationTitle("Listen")
-            .frame(minWidth: 770, minHeight: 488)
+        NavigationSplitView(sidebar: sidebar) {
+            detail()
+                .background {
+                    TitlebarSeparatorHider().frame(width: 0, height: 0)
+                }
+        }
+        .navigationTitle("Listen")
+        .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
+        .frame(minWidth: 770, minHeight: 488)
+    }
+}
+
+private struct TitlebarSeparatorHider: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView { ProbeView() }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        if let window = nsView.window, window.titlebarSeparatorStyle != .none {
+            window.titlebarSeparatorStyle = .none
+        }
+    }
+
+    private final class ProbeView: NSView {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            window?.titlebarSeparatorStyle = .none
+        }
     }
 }
 

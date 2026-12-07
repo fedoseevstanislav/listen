@@ -162,6 +162,11 @@ struct SettingsView: View {
                     Text("Required to paste dictated text into other apps and for single-modifier shortcuts (like Right ⌥) to trigger while other apps are focused.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                    if !model.dictationAccessibility {
+                        Text("Updated Listen? If Listen is already enabled in Accessibility, select it, click minus (–) to remove the old entry, then click plus (+) to add Listen back.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                     HStack {
                         Button("Open Accessibility Settings…") {
                             if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {

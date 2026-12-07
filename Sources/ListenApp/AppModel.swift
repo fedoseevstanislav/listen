@@ -529,7 +529,7 @@ final class AppModel {
                 guard !Task.isCancelled, let self, dictationState == .listening else { return }
                 dictationLevel = level
                 dictationHUD.update(state: .listening, level: level, privacyMode: dictationHUDPrivacy)
-                do { try await Task.sleep(for: .milliseconds(33)) } catch { return }
+                do { try await Task.sleep(for: .milliseconds(80)) } catch { return }
             }
         }
     }
