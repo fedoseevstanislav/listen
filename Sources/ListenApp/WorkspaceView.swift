@@ -458,7 +458,12 @@ struct WorkspaceView: View {
     }
 
     private func editor(_ document: MeetingDocument) -> some View {
-        VStack(alignment: .leading, spacing: 14) {
+        let participants = MeetingParticipants.summarize(
+            paragraphs: document.paragraphs,
+            manifestParticipants: document.manifest.participants,
+            calendarAttendees: document.attendeeNames + (document.manifest.calendarAttendeeNames ?? [])
+        )
+        return VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 5) {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     TextField("Meeting Title", text: Binding(
@@ -514,6 +519,7 @@ struct WorkspaceView: View {
                 && (model.screenShareDetected || model.manualShareOverride)) {
                 screenshots(document)
             }
+            if !participants.isEmpty { participantSection(participants) }
             Divider()
             HStack {
                 Text("Notes").font(.headline)
@@ -569,10 +575,19 @@ struct WorkspaceView: View {
                 } else {
                     NotesMarkdownView(
                         markdown: document.notes,
+                        paragraphs: document.paragraphs,
+                        document: document,
                         canEdit: model.canEditNotes(in: document) && !document.enhancing,
                         onToggleTask: { line in model.toggleNoteTask(atLine: line, in: document) },
-                        onStartEditing: { document.editingNotes = true }
+                        onStartEditing: { document.editingNotes = true },
+                        onShowTranscriptParagraph: { id in
+                            document.dismissCitationPopover()
+                            document.followLiveTranscript = false
+                            document.requestedTranscriptParagraphID = id
+                            model.showTranscript = true
+                        }
                     )
+                    .id(document.manifest.meetingID)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -586,6 +601,34 @@ struct WorkspaceView: View {
         )) {
             if let draft = document.audioSampleDraft {
                 AudioSamplesSheet(model: model, document: document, draft: draft)
+            }
+        }
+    }
+
+    private func participantSection(_ participants: [MeetingParticipant]) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text("Participants")
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.secondary)
+            ParticipantFlowLayout {
+                ForEach(participants) { participant in
+                    let background = participant.isSelf
+                        ? AnyShapeStyle(Color.accentColor.opacity(0.14))
+                        : AnyShapeStyle(HierarchicalShapeStyle.quaternary.opacity(0.55))
+                    HStack(spacing: 5) {
+                        Image(systemName: "person.fill").font(.caption2)
+                            .accessibilityHidden(true)
+                        Text(participant.name)
+                            .font(.caption.weight(participant.isSelf ? .semibold : .medium))
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(background, in: Capsule())
+                    .help(participant.spoke
+                        ? "Spoke in \(participant.turnCount) \(participant.turnCount == 1 ? "segment" : "segments") · \(elapsedTimestamp(participant.speakingDurationSec))"
+                        : "Listed participant")
+                }
             }
         }
     }
@@ -841,6 +884,7 @@ struct WorkspaceView: View {
                                     }
                                     Text(paragraph.text).lineSpacing(3)
                                 }
+                                .id(paragraph.id)
                             }
                             Color.clear.frame(height: 1).id("transcript-bottom")
                         }
@@ -871,6 +915,14 @@ struct WorkspaceView: View {
                     }
                     .onChange(of: isActiveMeeting) {
                         if isActiveMeeting, document.followLiveTranscript { scrollToLatest(proxy) }
+                    }
+                    .onChange(of: document.requestedTranscriptParagraphID, initial: true) { _, id in
+                        guard let id else { return }
+                        document.followLiveTranscript = false
+                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.22)) {
+                            proxy.scrollTo(id, anchor: .center)
+                        }
+                        document.requestedTranscriptParagraphID = nil
                     }
                     .onDisappear { document.transcriptScrollStart = nil }
                 }
@@ -1067,6 +1119,44 @@ final class ScreenshotThumbnailCache {
             kCGImageSourceThumbnailMaxPixelSize as String: 192,
         ]
         return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
+    }
+}
+
+private struct ParticipantFlowLayout: Layout {
+    private let spacing: CGFloat = 5
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        arrange(subviews, width: proposal.width ?? .infinity)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        _ = arrange(subviews, width: bounds.width, origin: bounds.origin)
+    }
+
+    private func arrange(_ subviews: Subviews, width: CGFloat, origin: CGPoint? = nil) -> CGSize {
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var contentWidth: CGFloat = 0
+        for subview in subviews {
+            let ideal = subview.sizeThatFits(.unspecified)
+            let size = ideal.width <= width ? ideal
+                : subview.sizeThatFits(ProposedViewSize(width: width, height: nil))
+            if x > 0, x + spacing + size.width > width {
+                x = 0
+                y += rowHeight + spacing
+                rowHeight = 0
+            }
+            if x > 0 { x += spacing }
+            if let origin {
+                subview.place(at: CGPoint(x: origin.x + x, y: origin.y + y), anchor: .topLeading,
+                              proposal: ProposedViewSize(size))
+            }
+            x += size.width
+            rowHeight = max(rowHeight, size.height)
+            contentWidth = max(contentWidth, x)
+        }
+        return CGSize(width: contentWidth, height: y + rowHeight)
     }
 }
 

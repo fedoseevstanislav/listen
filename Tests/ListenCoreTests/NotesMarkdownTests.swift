@@ -142,4 +142,65 @@ struct NotesMarkdownTests {
                 == "Plain [ ] text\r\n- [ ]\n1. [ ] Numbered\n```\n- [ ] Sample\n```\n- [x] Real")
         #expect(NotesMarkdown.togglingTask(atLine: 0, in: "") == "")
     }
+
+    @Test
+    func numbersTranscriptParagraphsAndKeepsPositionsAfterSpeakerRenames() {
+        let turn = TranscriptTurn(turnID: "legacy", startSec: 3.9, endSec: 8, track: .system,
+                                  speaker: "Speaker A", speakerSource: .trackDefault, text: "First segment")
+        let later = TranscriptTurn(startSec: 125, endSec: 130, track: .mic,
+                                   speaker: "Me", speakerSource: .trackDefault, text: "Второй фрагмент")
+        let paragraphs = TranscriptParagraph.coalescing([later, turn])
+        #expect(TranscriptParagraph.numberedTranscript(from: paragraphs)
+                == "[1] Speaker A (00:03): First segment\n[2] Me (02:05): Второй фрагмент")
+        #expect(TranscriptParagraph.numberedTranscript(from: []).isEmpty)
+
+        let renamed = turn.assigningSpeaker("Speaker B", source: .manual, cluster: turn.speakerGroup)
+        let relabeled = TranscriptParagraph.coalescing([later, renamed])
+        #expect(relabeled.map(\.id) == paragraphs.map(\.id))
+        #expect(TranscriptParagraph.numberedTranscript(from: relabeled)
+                == "[1] Speaker B (00:03): First segment\n[2] Me (02:05): Второй фрагмент")
+    }
+
+    @Test
+    func extractsValidCitationGroupsInFirstSeenOrder() {
+        let examples: [(String, String, [Int])] = [
+            ("Done [1]", "Done", [1]),
+            ("Done [1, 2]", "Done", [1, 2]),
+            ("Done [1][3]", "Done", [1, 3]),
+            ("Done [1; 2]", "Done", [1, 2]),
+            ("Done [2, 1, 2]", "Done", [2, 1]),
+            ("Done [3]  [2, 1]  next [2]", "Done next", [3, 2, 1]),
+            ("Done [1].", "Done.", [1]),
+            ("**Готово** [2]; дальше [1].", "**Готово**; дальше.", [2, 1]),
+            ("First [2]\r\nSecond [1, 2]\n", "First\r\nSecond\n", [2, 1]),
+        ]
+        for (input, display, ids) in examples {
+            #expect(NotesMarkdown.extractCitations(from: input, maxIndex: 3)
+                    == ExtractedCitations(displayText: display, citationIDs: ids))
+        }
+    }
+
+    @Test
+    func leavesLinksEscapesAndInvalidGroupsUntouched() {
+        let input = #"Keep [99], [1, 99], [1](https://example.com), [TBD], [v2], \[2], [0] and [-1]  "#
+        #expect(NotesMarkdown.extractCitations(from: input, maxIndex: 3)
+                == ExtractedCitations(displayText: input, citationIDs: []))
+        #expect(NotesMarkdown.extractCitations(from: "One [1]. Later [1, 99] and [2].", maxIndex: 3)
+                == ExtractedCitations(displayText: "One. Later [1, 99] and.", citationIDs: [1, 2]))
+        #expect(NotesMarkdown.extractCitations(from: "Done [1]", maxIndex: 0)
+                == ExtractedCitations(displayText: "Done [1]", citationIDs: []))
+    }
+
+    @Test
+    func stripsCitationsFromMarkdownAndKeepsFencesLinksAndLineEndings() {
+        let markdown = "Summary [1]\r\n\r\n  - **Item** [1, 2].\n- [ ] Task [2]  \r\n"
+            + "1. [1](https://example.com) [2]\n> Quote [2]\n````swift\r\n[1]\n```\n[2]\n````\n"
+            + "After [1].\n~~~text\nLiteral [2]\n~~~\n```\nUnclosed [1]"
+        let expected = "Summary\r\n\r\n  - **Item**.\n- [ ] Task  \r\n"
+            + "1. [1](https://example.com)\n> Quote\n````swift\r\n[1]\n```\n[2]\n````\n"
+            + "After.\n~~~text\nLiteral [2]\n~~~\n```\nUnclosed [1]"
+
+        #expect(Array(NotesMarkdown.strippingCitations(from: markdown, maxIndex: 2).utf8) == Array(expected.utf8))
+        #expect(NotesMarkdown.strippingCitations(from: markdown, maxIndex: 0) == markdown)
+    }
 }
