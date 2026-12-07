@@ -37,7 +37,6 @@ struct WorkspaceView: View {
                     promptBar(prompt)
                 }
                 if let document = model.currentDocument {
-                    Divider()
                     HSplitView {
                         editor(document).frame(minWidth: 300)
                         if model.showTranscript { transcript(document).frame(minWidth: 230, idealWidth: 300) }
@@ -167,6 +166,27 @@ struct WorkspaceView: View {
         let request = model.meetingSearchRequest
         let meetings = model.visibleMeetings
         return List(selection: $model.selectedID) {
+                if request == nil {
+                    Button {
+                        model.currentDocument?.dismissCitationPopover()
+                        model.selectedID = nil
+                    } label: {
+                        Label("Home", systemImage: "house")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 5)
+                            .background(
+                                model.selectedID == nil
+                                    ? Color.accentColor.opacity(0.16)
+                                    : Color.clear,
+                                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            )
+                            .foregroundStyle(model.selectedID == nil ? Color.accentColor : Color.primary)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Return to the Welcome screen and setup checklist")
+                }
                 let events = model.calendar.events.filter { !$0.isAllDay && $0.endsAt > Date() }
                 if request == nil && !events.isEmpty {
                     Section("Upcoming") {

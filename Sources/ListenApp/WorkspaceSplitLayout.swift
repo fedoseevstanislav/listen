@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 struct WorkspaceSplitLayout<Sidebar: View, Detail: View>: View {
@@ -17,24 +18,38 @@ extension View {
             .safeAreaInset(edge: .top, spacing: 0) {
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass")
+                        .font(.callout)
                         .foregroundStyle(.secondary)
                         .accessibilityHidden(true)
                     TextField("Search meetings", text: search)
-                        .textFieldStyle(.roundedBorder)
+                        .textFieldStyle(.plain)
+                        .font(.callout)
                     if !search.wrappedValue.isEmpty {
                         Button {
                             search.wrappedValue = ""
                         } label: {
-                            Label("Clear search", systemImage: "xmark.circle.fill")
-                                .labelStyle(.iconOnly)
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("Clear search")
                         .help("Clear the meeting search filter")
                     }
                 }
-                .controlSize(.small)
-                .padding(8)
-                .background(.regularMaterial)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(Color(nsColor: .controlBackgroundColor).opacity(0.65))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .strokeBorder(Color(nsColor: .separatorColor).opacity(0.45), lineWidth: 0.5)
+                        .allowsHitTesting(false)
+                )
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
             }
             .navigationSplitViewColumnWidth(min: 200, ideal: 240, max: 320)
     }
