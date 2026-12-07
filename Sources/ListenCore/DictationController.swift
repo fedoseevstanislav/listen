@@ -47,7 +47,7 @@ public actor AudioEngineDictationCapturer: DictationAudioCapturer {
     private var drain: AudioArchiveDrain?
     private var wavURL: URL?
     private var starting = false
-    private var meter = AudioMeterLevel()
+    private var meter = AudioMeterLevel(decay: 0.50)
 
     public init(paths: StoragePaths) { self.paths = paths }
 
@@ -88,6 +88,7 @@ public actor AudioEngineDictationCapturer: DictationAudioCapturer {
             try DictationRecording.remove(url)
             throw error
         }
+        meter = AudioMeterLevel(decay: 0.50)
         microphone = source
         wavURL = url
         drain = AudioArchiveDrain(micWriter: writer, micFeed: source.feed, detectSpeech: temporaryWAV == nil)
@@ -104,7 +105,6 @@ public actor AudioEngineDictationCapturer: DictationAudioCapturer {
         microphone = nil
         self.drain = nil
         self.wavURL = nil
-        meter = AudioMeterLevel()
         do {
             let hasSpeech = try drain.stop()
             return DictationRecording(wavURL: wavURL, hasSpeech: hasSpeech)

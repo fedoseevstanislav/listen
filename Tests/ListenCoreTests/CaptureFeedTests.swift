@@ -39,9 +39,25 @@ struct CaptureFeedTests {
         #expect(onset > 0 && onset <= 1)
         _ = silence.withUnsafeBufferPointer { feed.write(from: $0.baseAddress!, count: $0.count) }
         let release = meter.update(from: feed)
+        #expect(release == onset * 0.65)
         #expect(release > 0 && release < onset)
         for _ in 0..<15 { _ = meter.update(from: feed) }
         #expect(meter.update(from: feed) == 0)
+    }
+
+    @Test
+    func dictationMeterReachesNoiseFloorOnExpectedSilentPoll() {
+        let feed = CaptureFeed(rate: 16_000)
+        for (onset, silentPolls) in [(0.38, 4), (1.0, 5)] {
+            var meter = AudioMeterLevel(decay: 0.50)
+            let samples = [Float(onset * onset)]
+            _ = samples.withUnsafeBufferPointer { feed.write(from: $0.baseAddress!, count: $0.count) }
+            #expect(abs(meter.update(from: feed) - onset) < 0.000_001)
+            for _ in 1..<silentPolls {
+                #expect(meter.update(from: feed) > 0.04)
+            }
+            #expect(meter.update(from: feed) <= 0.04)
+        }
     }
 
     @Test

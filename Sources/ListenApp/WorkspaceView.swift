@@ -18,7 +18,7 @@ struct WorkspaceView: View {
         let chatBlocked = model.currentDocument.map { model.aiBlocked(for: $0) } ?? false
         let chatOff = model.currentDocument.map { model.aiDisabledLocalOnly(for: $0) } ?? false
         let chatUnavailable = chatBlocked || chatOff
-        WorkspaceSplitLayout {
+        WorkspaceSplitLayout(columnVisibility: $model.columnVisibility) {
             sidebar
         } detail: {
             VStack(spacing: 0) {
@@ -37,6 +37,7 @@ struct WorkspaceView: View {
                     promptBar(prompt)
                 }
                 if let document = model.currentDocument {
+                    Color.clear.frame(height: 1)
                     HSplitView {
                         editor(document).frame(minWidth: 300)
                         if model.showTranscript { transcript(document).frame(minWidth: 230, idealWidth: 300) }
@@ -53,84 +54,52 @@ struct WorkspaceView: View {
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if model.isRecording { recordingTransportDock }
+            }
             .background(.background)
             .toolbar {
-                if model.currentDocument != nil {
+                if model.columnVisibility == .detailOnly && !model.isRecording {
+                    ToolbarItem(placement: .navigation) {
+                        Button {
+                            Task { await model.toggleRecording() }
+                        } label: {
+                            Label(model.privacyMode ? "New Private Meeting" : "New Meeting",
+                                  systemImage: model.privacyMode ? "lock.fill" : "record.circle")
+                                .labelStyle(.iconOnly)
+                        }
+                        .disabled(!model.canStartRecording)
+                        .help(model.startRecordingHelp)
+                    }
+                }
+                if let document = model.currentDocument {
+                    ToolbarItemGroup(placement: .primaryAction) {
+                        enhanceMenu(for: document)
+                        if document.manifest.endedAt != nil && document.hasAudioArchive {
+                            Button { model.openAudioSamples(in: document) } label: {
+                                Label("Audio & Samples", systemImage: "waveform").labelStyle(.iconOnly)
+                            }
+                            .disabled(!model.canUseMeetingAudio(in: document))
+                            .help("Play saved meeting audio and select any clip as a voice sample")
+                        }
+                        meetingActionsMenu(for: document)
+                    }
                     ToolbarItemGroup {
                         Toggle(isOn: $model.showTranscript) {
                             Label("Transcript", systemImage: "text.alignleft")
                         }
                         .toggleStyle(.button)
-                        .labelStyle(.titleAndIcon)
+                        .labelStyle(.iconOnly)
                         .help(model.showTranscript ? "Hide the transcript" : "Show the transcript")
                         Toggle(isOn: $model.showChat) {
                             Label("Chat", systemImage: "bubble.left")
                         }
                         .toggleStyle(.button)
-                        .labelStyle(.titleAndIcon)
+                        .labelStyle(.iconOnly)
                         .disabled(chatUnavailable)
-                        .keyboardShortcut("j")
                         .help(chatBlocked ? "Cloud AI is blocked for this private meeting"
                               : chatOff ? "Choose an AI engine in Settings to use chat" : "Ask questions about this meeting")
                     }
-                }
-                ToolbarItem {
-                    Toggle(isOn: $model.privacyMode) {
-                        HStack(spacing: 6) {
-                            Image(systemName: model.privacyMode ? "lock.fill" : "lock.open")
-                                .frame(width: 16, alignment: .center)
-                                .accessibilityHidden(true)
-                            Text("Privacy Mode")
-                                .lineLimit(1)
-                        }
-                        .fixedSize()
-                        .padding(.horizontal, 4)
-                    }
-                    .toggleStyle(.button)
-                    .disabled(model.isRecording || model.changingRecording)
-                    .help(model.privacyModeHelp)
-                }
-                if model.isRecording {
-                    ToolbarItem(placement: .primaryAction) {
-                        HStack(spacing: 8) {
-                            RecordingHUD(model: model)
-                            if let warning = recordingWarning {
-                                Label(warning.title, systemImage: "exclamationmark.triangle.fill")
-                                    .font(.caption.weight(.medium))
-                                    .foregroundStyle(.orange)
-                                    .fixedSize()
-                                    .help(warning.help)
-                            }
-                        }
-                    }
-                }
-                ToolbarItemGroup(placement: .primaryAction) {
-                    if model.recordingMeetingID != nil {
-                        Button {
-                            Task { await model.toggleRecordingPause() }
-                        } label: {
-                            Label(model.isPaused ? "Resume" : "Pause",
-                                  systemImage: model.isPaused ? "play.fill" : "pause.fill")
-                                .font(.callout.weight(.semibold))
-                                .frame(width: 84, height: 26)
-                        }
-                        .labelStyle(.titleAndIcon)
-                        .disabled(!model.canToggleRecordingPause)
-                        .help(model.changingRecording ? "Wait for the recording change to finish"
-                              : model.isPaused ? "Resume recording in this meeting" : "Pause capture without ending the meeting")
-                    }
-                    Button {
-                        Task { await model.toggleRecording() }
-                    } label: {
-                        Label(model.isRecording ? "Stop" : "Start",
-                              systemImage: model.isRecording ? "stop.fill" : "record.circle")
-                            .frame(width: 96, height: 26)
-                    }
-                    .buttonStyle(RecordingButtonStyle(
-                        tint: model.isRecording ? Color(red: 0.78, green: 0.10, blue: 0.14) : .accentColor
-                    ))
-                    .disabled(!model.canToggleRecording)
-                    .help(model.isRecording ? model.stopRecordingHelp : model.startRecordingHelp)
                 }
             }
         }
@@ -267,12 +236,48 @@ struct WorkspaceView: View {
                 }
             }
             .workspaceSidebar(search: $model.meetingSearchQuery)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if !model.isRecording { captureFooter }
+            }
             .task(id: request) { await model.searchMeetingContent(request) }
             .onDeleteCommand {
                 guard let meeting = meetings.first(where: { $0.meetingID == model.selectedID }),
                       model.canDeleteMeeting(meeting) else { return }
                 model.pendingDeleteMeeting = meeting
             }
+    }
+
+    private var captureFooter: some View {
+        VStack(spacing: 0) {
+            Divider()
+            HStack(spacing: 8) {
+                Button {
+                    Task { await model.toggleRecording() }
+                } label: {
+                    Label(model.privacyMode ? "New Private Meeting" : "New Meeting",
+                          systemImage: model.privacyMode ? "lock.fill" : "record.circle")
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                        .frame(maxWidth: .infinity, minHeight: 30)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(RecordingButtonStyle(tint: .accentColor))
+                .disabled(!model.canStartRecording)
+                .help(model.startRecordingHelp)
+
+                Toggle(isOn: $model.privacyMode) {
+                    Label("Privacy Mode", systemImage: model.privacyMode ? "lock.fill" : "lock.open")
+                        .labelStyle(.iconOnly)
+                        .frame(width: 32, height: 30)
+                }
+                .toggleStyle(.button)
+                .disabled(model.changingRecording)
+                .help(model.privacyModeHelp)
+                .accessibilityLabel("Privacy Mode")
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+        }
     }
 
     private var welcome: some View {
@@ -448,11 +453,86 @@ struct WorkspaceView: View {
         return URL(string: securityPane)
     }
 
+    private var recordingTransportDock: some View {
+        VStack(spacing: 8) {
+            if let warning = recordingWarning {
+                Label(warning.title, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.orange)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Color.orange.opacity(0.10), in: Capsule())
+                    .background(.regularMaterial, in: Capsule())
+                    .help(warning.help)
+            }
+            Group {
+                if model.captureState == .finalizing {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text("Finishing recording…").font(.callout.weight(.medium))
+                    }
+                } else {
+                    HStack(spacing: 8) {
+                        RecordingHUD(model: model)
+                        if let recording = model.recordingMeeting {
+                            if recording.privacyMode {
+                                Image(systemName: "lock.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .accessibilityLabel("Private recording")
+                                    .help("Private recording")
+                            }
+                            let recID = recording.meetingID
+                            if model.selectedID != recID {
+                                Button { model.selectedID = recID } label: {
+                                    Label(recording.title, systemImage: "arrow.up.right.circle")
+                                        .lineLimit(1)
+                                        .frame(maxWidth: 160)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .help("Go to recording: \(recording.title)")
+                            }
+                        }
+                        Divider().frame(height: 20)
+                        Button {
+                            Task { await model.toggleRecordingPause() }
+                        } label: {
+                            Label(model.isPaused ? "Resume" : "Pause",
+                                  systemImage: model.isPaused ? "play.fill" : "pause.fill")
+                                .fixedSize()
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(!model.canToggleRecordingPause)
+                        .help(model.changingRecording ? "Wait for the recording change to finish"
+                              : model.isPaused ? "Resume recording in this meeting" : "Pause capture without ending the meeting")
+
+                        Button {
+                            Task { await model.toggleRecording() }
+                        } label: {
+                            Label("Stop", systemImage: "stop.fill")
+                                .frame(minWidth: 64, minHeight: 26)
+                        }
+                        .buttonStyle(RecordingButtonStyle(tint: Color(red: 0.78, green: 0.10, blue: 0.14)))
+                        .disabled(!model.canToggleRecording)
+                        .help(model.stopRecordingHelp)
+                    }
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .background(.regularMaterial, in: Capsule())
+            .overlay { Capsule().strokeBorder(Color.primary.opacity(0.10), lineWidth: 1).allowsHitTesting(false) }
+            .shadow(color: .black.opacity(0.12), radius: 6, y: 3)
+        }
+        .padding(.horizontal, 16)
+        .padding(.bottom, 14)
+    }
+
     private var recordingWarning: (title: String, help: String)? {
         switch model.captureState {
         case .reconnectingTap: return ("Reconnecting audio", "Listen is trying to restore system audio")
         case .degradedMicOnly: return ("Microphone only", "System audio is unavailable. Listen is recording the microphone")
-        case .finalizing: return ("Finishing", "Listen is saving the recording and finishing the transcript")
         default: return nil
         }
     }
@@ -533,7 +613,6 @@ struct WorkspaceView: View {
                     }
                 }
             }
-            editorActions(document)
             SpeakerStatusBanner(model: model, document: document)
             if !document.screenshotURLs.isEmpty || (model.canControlScreenCapture(for: document)
                 && (model.screenShareDetected || model.manualShareOverride)) {
@@ -574,6 +653,17 @@ struct WorkspaceView: View {
             }
             if let brief = document.previousBrief {
                 previousMeetingBrief(brief, document: document)
+            }
+            if document.previousNotesBeforeEnhance != nil {
+                HStack {
+                    Text("Enhanced from transcript").font(.callout).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Restore Original") { model.restoreOriginalNotes(in: document) }
+                        .buttonStyle(.borderless)
+                        .controlSize(.small)
+                        .disabled(document.enhancing)
+                        .help("Restore your notes from before AI enhancement")
+                }
             }
             Group {
                 if document.editingNotes {
@@ -690,88 +780,63 @@ struct WorkspaceView: View {
         .controlSize(.small)
     }
 
-    private func editorActions(_ document: MeetingDocument) -> some View {
-        HStack(spacing: 8) {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) { primaryEditorActions(document) }
-                    .labelStyle(.titleAndIcon)
-                HStack(spacing: 8) { primaryEditorActions(document) }
-                    .labelStyle(.iconOnly)
-            }
+    private func meetingActionsMenu(for document: MeetingDocument) -> some View {
+        Menu {
             if document.manifest.endedAt != nil {
-                Menu {
-                    if model.canStartRecording {
-                        Button("Continue Recording", systemImage: "record.circle") {
-                            Task { await model.continueMeeting(document) }
-                        }
-                        .disabled(document.reanalyzing || document.editingSpeaker || document.savingVoiceSample)
-                        .help("Append a new recording to this meeting")
+                if model.canStartRecording {
+                    Button("Continue Recording This Meeting", systemImage: "record.circle") {
+                        Task { await model.continueMeeting(document) }
                     }
-                    ReidentifySpeakersButton(model: model, document: document)
-                } label: {
-                    Label("More", systemImage: "ellipsis.circle").labelStyle(.iconOnly)
+                    .disabled(document.reanalyzing || document.editingSpeaker || document.savingVoiceSample)
+                    .help("Append a new recording to this meeting")
                 }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .fixedSize()
-                .help("More meeting actions")
-            } else if model.canControlScreenCapture(for: document) {
-                screenCaptureMenu
+                ReidentifySpeakersButton(model: model, document: document)
             }
+            if model.canControlScreenCapture(for: document) {
+                screenCaptureOption("Auto (when sharing screen)", forced: false)
+                screenCaptureOption("Always capture screen changes", forced: true)
+                if !model.screenshotAccess {
+                    Divider()
+                    Button("Allow Screen Recording…", action: model.requestScreenshotAccess)
+                        .help("Request macOS permission to capture screenshots")
+                }
+            }
+            Divider()
+            Button("Copy Notes", systemImage: "doc.on.doc") { model.copyNotes(in: document) }
+                .disabled(document.notes.isEmpty)
+            Button("Copy Transcript", systemImage: "text.quote") { model.copyTranscript(in: document) }
+                .disabled(document.paragraphs.isEmpty)
+            Button("Reveal in Finder", systemImage: "folder") {
+                guard let url = model.directory(for: document.manifest) else { return }
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+            }
+            .help("Show this meeting’s folder in Finder")
+            Divider()
+            Button("Delete Meeting…", systemImage: "trash", role: .destructive) {
+                model.pendingDeleteMeeting = document.manifest
+            }
+            .disabled(!model.canDeleteMeeting(document.manifest))
+        } label: {
+            Label("More", systemImage: "ellipsis.circle").labelStyle(.iconOnly)
         }
-        .controlSize(.small)
+        .menuIndicator(.hidden)
+        .help("More meeting actions")
     }
 
-    @ViewBuilder
-    private func primaryEditorActions(_ document: MeetingDocument) -> some View {
-        Button("Enhance Notes", systemImage: "sparkles") {
-            Task { await model.enhance(document) }
-        }
-        .disabled(!model.canEnhance(document))
-        .keyboardShortcut("e")
-        .help(enhanceHelp(for: document))
-        enhanceTemplateMenu
-        if document.previousNotesBeforeEnhance != nil {
-            Button("Restore Original", systemImage: "arrow.uturn.backward") {
-                model.restoreOriginalNotes(in: document)
-            }
-            .disabled(document.enhancing)
-            .help("Restore your notes from before AI enhancement")
-        }
-        if document.manifest.endedAt != nil && document.hasAudioArchive {
-            Button("Audio & Samples", systemImage: "waveform") { model.openAudioSamples(in: document) }
-                .disabled(!model.canUseMeetingAudio(in: document))
-                .help("Play saved meeting audio and select any clip as a voice sample")
-        }
-        if model.aiDisabledLocalOnly(for: document) {
-            Label(NotesEngine.local.displayName, systemImage: "note.text")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .help(NotesEngine.local.displayName)
-        }
-    }
-
-    private var enhanceTemplateMenu: some View {
+    private func enhanceMenu(for document: MeetingDocument) -> some View {
         @Bindable var settings = model.settings
         return Menu {
             Picker("Enhance Template", selection: $settings.defaultEnhanceTemplate) {
                 ForEach(EnhanceTemplate.allCases) { Text($0.displayName).tag($0) }
             }
         } label: {
-            HStack(spacing: 4) {
-                if settings.defaultEnhanceTemplate != .auto {
-                    Text(settings.defaultEnhanceTemplate.displayName)
-                        .lineLimit(1)
-                }
-                Image(systemName: "chevron.down")
-            }
+            Label("Enhance", systemImage: "sparkles")
+        } primaryAction: {
+            Task { await model.enhance(document) }
         }
-        .fixedSize()
-        .menuStyle(.borderlessButton)
-        .menuIndicator(.hidden)
-        .accessibilityLabel("Enhance template")
+        .disabled(!model.canEnhance(document))
         .accessibilityValue(settings.defaultEnhanceTemplate.displayName)
-        .help("Choose a template for enhancing notes")
+        .help(enhanceHelp(for: document))
     }
 
     private var transcriptionIncompleteBadge: some View {
@@ -786,24 +851,6 @@ struct WorkspaceView: View {
         if model.aiDisabledLocalOnly(for: document) { return "Choose an AI engine in Settings to enhance notes" }
         if !model.canEnhance(document) { return "Add notes or a transcript before enhancing" }
         return "Use AI to enhance your notes with context from the transcript"
-    }
-
-    private var screenCaptureMenu: some View {
-        Menu {
-            screenCaptureOption("Auto (when sharing screen)", forced: false)
-            screenCaptureOption("Always capture screen changes", forced: true)
-            if !model.screenshotAccess {
-                Divider()
-                Button("Allow Screen Recording…", action: model.requestScreenshotAccess)
-                    .help("Request macOS permission to capture screenshots")
-            }
-        } label: {
-            Label("Screen Capture", systemImage: "display")
-        }
-        .menuStyle(.borderlessButton)
-        .controlSize(.small)
-        .fixedSize()
-        .help("Captures slides automatically when screen sharing is detected.")
     }
 
     private func screenCaptureOption(_ title: LocalizedStringKey, forced: Bool) -> some View {
@@ -1216,42 +1263,35 @@ private struct RecordingHUD: View {
     var body: some View {
         let elapsed = model.recordingElapsedSec
         let timer = elapsedTimestamp(elapsed)
-        let level = max(model.micLevel, model.systemLevel)
+        let raw = max(model.micLevel, model.systemLevel)
+        let boosted = raw <= 0.04 ? 0.0 : min(1.0, pow((raw - 0.04) / 0.34, 0.62))
         let paused = model.isPaused
-        let finishing = model.captureState == .finalizing
         HStack(spacing: 8) {
-            if !finishing {
-                Circle().fill(paused ? Color.secondary : .red)
-                    .frame(width: 8, height: 8)
-                    .opacity(paused || reduceMotion ? 1 : 0.74 + 0.26 * cos(elapsed * .pi * 1.6))
-            }
+            Circle().fill(paused ? Color.secondary : .red)
+                .frame(width: 8, height: 8)
+                .opacity(paused || reduceMotion ? 1 : 0.80 + 0.20 * cos(elapsed * .pi))
+                .animation(paused || reduceMotion ? nil : .easeInOut(duration: 0.45), value: elapsed)
             Text(timer).font(.system(.callout, design: .monospaced).weight(.semibold))
                 .frame(minWidth: 42)
                 .fixedSize()
-            if !finishing {
-                Group {
-                    if paused {
-                        Text("Paused").font(.caption.weight(.medium)).foregroundStyle(.secondary)
-                    } else {
-                        HStack(spacing: 2) {
-                            ForEach(Self.barWeights.indices, id: \.self) { index in
-                                let motion = reduceMotion ? 1 : 0.76 + 0.24 * sin(elapsed * 17 + Double(index) * 1.7)
-                                Capsule().fill(.red)
-                                    .frame(width: 3, height: 3 + 13 * Self.barWeights[index] * level * motion)
-                            }
+            Group {
+                if paused {
+                    Text("Paused").font(.caption.weight(.medium)).foregroundStyle(.secondary)
+                } else {
+                    HStack(spacing: 2) {
+                        ForEach(Self.barWeights.indices, id: \.self) { index in
+                            Capsule().fill(.red)
+                                .frame(width: 3, height: 3 + 13 * Self.barWeights[index] * boosted)
                         }
-                        .animation(reduceMotion ? nil : .linear(duration: 0.07), value: elapsed)
                     }
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.05), value: boosted)
                 }
-                .frame(width: 42, height: 16)
             }
+            .frame(width: 42, height: 16)
         }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 5)
-        .background((paused || finishing ? Color.secondary : .red).opacity(0.09), in: Capsule())
         .fixedSize()
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(finishing ? "Recording duration" : paused ? "Paused" : "Recording")
+        .accessibilityLabel(paused ? "Paused" : "Recording")
         .accessibilityValue(Text(timer))
     }
 }

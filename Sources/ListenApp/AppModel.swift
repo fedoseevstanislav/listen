@@ -4,6 +4,7 @@ import Foundation
 import ListenCore
 import ListenLocalANE
 import Observation
+import SwiftUI
 
 enum SettingsTab: Hashable {
     case general, engines, dictation, calendars, people, dictionary
@@ -190,6 +191,7 @@ final class AppModel {
     let calendar: CalendarController
     let audioPlayer = MeetingAudioPlayer()
     let screenshotThumbnails = ScreenshotThumbnailCache()
+    var columnVisibility: NavigationSplitViewVisibility = .all
     var showTranscript = false
     var showChat = false
     private(set) var meetings: [MeetingManifest] = []
@@ -219,7 +221,7 @@ final class AppModel {
                 if dictationState == .listening {
                     dictationParakeet.warm(cachedModelsOnly: true)
                     dictationHUDPrivacy = true
-                    dictationHUD.update(state: .listening, level: dictationLevel, privacyMode: true)
+                    dictationHUD.setPrivacyMode(true)
                 }
             }
         }
@@ -258,7 +260,6 @@ final class AppModel {
     @ObservationIgnored private var dictation: DictationController?
     @ObservationIgnored private var dictationUpdates: Task<Void, Never>?
     @ObservationIgnored private var dictationLevels: Task<Void, Never>?
-    @ObservationIgnored private var dictationLevel = 0.0
     @ObservationIgnored private var dictationHUDPrivacy = false
     private let dictationHUD = DictationHUDController()
     @ObservationIgnored private var dictationCommand: Task<Void, Never>?
@@ -326,6 +327,7 @@ final class AppModel {
     var currentDocument: MeetingDocument? { selectedID.flatMap { documents[$0] } }
     var isRecording: Bool { activeID != nil }
     var recordingMeetingID: MeetingID? { captureState == .finalizing ? nil : activeID }
+    var recordingMeeting: MeetingManifest? { recordingMeetingID.flatMap { documents[$0]?.manifest } }
     var canToggleRecording: Bool { isRecording ? !changingRecording : canStartRecording }
     var canToggleRecordingPause: Bool { recordingMeetingID != nil && !changingRecording }
     var canShowChat: Bool {
@@ -513,7 +515,6 @@ final class AppModel {
         dictationState = state
         dictationLevels?.cancel()
         dictationLevels = nil
-        dictationLevel = 0
         if case .error(let message) = state { dictationError = message }
         if state == .listening {
             dictationError = nil
@@ -527,9 +528,8 @@ final class AppModel {
             while !Task.isCancelled {
                 let level = await audio.takeLevel()
                 guard !Task.isCancelled, let self, dictationState == .listening else { return }
-                dictationLevel = level
                 dictationHUD.update(state: .listening, level: level, privacyMode: dictationHUDPrivacy)
-                do { try await Task.sleep(for: .milliseconds(80)) } catch { return }
+                do { try await Task.sleep(for: .milliseconds(55)) } catch { return }
             }
         }
     }

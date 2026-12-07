@@ -2,17 +2,18 @@ import AppKit
 import SwiftUI
 
 struct WorkspaceSplitLayout<Sidebar: View, Detail: View>: View {
+    @Binding var columnVisibility: NavigationSplitViewVisibility
     @ViewBuilder let sidebar: () -> Sidebar
     @ViewBuilder let detail: () -> Detail
 
     var body: some View {
-        NavigationSplitView(sidebar: sidebar) {
+        NavigationSplitView(columnVisibility: $columnVisibility, sidebar: sidebar) {
             detail()
                 .background {
                     TitlebarSeparatorHider().frame(width: 0, height: 0)
                 }
         }
-        .navigationTitle("Listen")
+        .navigationTitle("")
         .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
         .frame(minWidth: 770, minHeight: 488)
     }
