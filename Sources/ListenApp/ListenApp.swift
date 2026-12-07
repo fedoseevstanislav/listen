@@ -185,6 +185,11 @@ private struct ListenMenu: View {
         }
         .disabled(!model.canToggleDictationFromMenu)
         .help(dictationHelp)
+        if !model.dictionarySuggestions.isEmpty {
+            let count = model.dictionarySuggestions.count
+            Text("Dictionary: \(count) suggested edit\(count == 1 ? "" : "s") in Settings")
+                .foregroundStyle(.secondary)
+        }
         if model.isRecording {
             Button("Open Current Meeting") {
                 model.selectRecordingMeeting()

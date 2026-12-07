@@ -4,6 +4,13 @@ import Foundation
 
 public protocol TextInserting: Sendable {
     func insert(_ text: String) async throws
+    func insert(_ text: String, allowsLearning: Bool) async throws
+}
+
+public extension TextInserting {
+    func insert(_ text: String, allowsLearning: Bool) async throws {
+        try await insert(text)
+    }
 }
 
 public enum TextInsertionError: Error, Equatable, Sendable {
@@ -22,11 +29,24 @@ public enum DictationSpacing {
 }
 
 @MainActor
+public struct DictationInsertionAnchor {
+    public let element: AXUIElement
+    public let startLocation: Int
+    public let insertedUTF16Length: Int
+    public let insertedText: String
+    public let frontmostBundleID: String?
+    let processID: pid_t
+    let trailingUTF16Length: Int
+}
+
+@MainActor
 public final class PasteboardTextInserter: TextInserting {
     private let pasteboard: NSPasteboard
     private let preparePaste: @MainActor () throws -> (@MainActor () -> Void)
     private let precedingCharacter: @MainActor () -> Character?
     private let waitForPaste: @MainActor () async -> Void
+    public var shouldCaptureInsertionAnchor: (@MainActor () -> Bool)?
+    public var onInserted: (@MainActor (DictationInsertionAnchor) -> Void)?
 
     public convenience init() {
         self.init(pasteboard: .general, preparePaste: Self.pasteAction,
@@ -47,6 +67,10 @@ public final class PasteboardTextInserter: TextInserting {
     public static var hasAccessibilityAccess: Bool { AXIsProcessTrusted() }
 
     public func insert(_ text: String) async throws {
+        try await insert(text, allowsLearning: true)
+    }
+
+    public func insert(_ text: String, allowsLearning: Bool) async throws {
         guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
         let paste = try preparePaste()
         let formatted = DictationSpacing.formattedForInsertion(text, precedingCharacter: precedingCharacter())
@@ -79,39 +103,44 @@ public final class PasteboardTextInserter: TextInserting {
         guard pasteboard.writeObjects([item]), pasteboard.changeCount == change else {
             throw TextInsertionError.clipboardUnavailable
         }
+        let anchor: DictationInsertionAnchor? = if allowsLearning, onInserted != nil, shouldCaptureInsertionAnchor?() != false {
+            Self.insertionAnchor(for: formatted)
+        } else {
+            nil
+        }
         paste()
         await waitForPaste()
+        if let anchor, !Task.isCancelled, shouldCaptureInsertionAnchor?() != false { onInserted?(anchor) }
+    }
+
+    private static func insertionAnchor(for text: String) -> DictationInsertionAnchor? {
+        guard let app = NSWorkspace.shared.frontmostApplication,
+              let element = DictationTextField.focusedElement() else { return nil }
+        var pid: pid_t = 0
+        guard AXUIElementGetPid(element, &pid) == .success, pid == app.processIdentifier else { return nil }
+        let subrole = DictationTextField.attribute(element, kAXSubroleAttribute as CFString) as? String
+        guard subrole != kAXSecureTextFieldSubrole as String,
+              let range = DictationTextField.selectedRange(element),
+              let length = DictationTextField.characterCount(element) ?? DictationTextField.boundedValue(element)?.length,
+              range.location <= length, range.length <= length - range.location else { return nil }
+        return DictationInsertionAnchor(element: element, startLocation: range.location,
+                                        insertedUTF16Length: text.utf16.count, insertedText: text,
+                                        frontmostBundleID: app.bundleIdentifier, processID: pid,
+                                        trailingUTF16Length: length - range.location - range.length)
     }
 
     private static func focusedPrecedingCharacter() -> Character? {
-        guard hasAccessibilityAccess else { return nil }
-        var focused: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(AXUIElementCreateSystemWide(), kAXFocusedUIElementAttribute as CFString,
-                                            &focused) == .success,
-              let focused, CFGetTypeID(focused) == AXUIElementGetTypeID() else { return nil }
-        let element = focused as! AXUIElement
-
-        var selection: CFTypeRef?
-        var range = CFRange(location: 0, length: 0)
-        guard AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &selection) == .success,
-              let selection, CFGetTypeID(selection) == AXValueGetTypeID(),
-              AXValueGetValue(selection as! AXValue, .cfRange, &range), range.location > 0 else { return nil }
-
-        var previousRange = CFRange(location: range.location - 1, length: 1)
-        var previous: CFTypeRef?
-        if let parameter = AXValueCreate(.cfRange, &previousRange),
-           AXUIElementCopyParameterizedAttributeValue(element, kAXStringForRangeParameterizedAttribute as CFString,
-                                                      parameter, &previous) == .success,
-           let character = (previous as? String)?.last {
+        guard let element = DictationTextField.focusedElement(),
+              let range = DictationTextField.selectedRange(element), range.location > 0 else { return nil }
+        let previousRange = CFRange(location: range.location - 1, length: 1)
+        if let character = DictationTextField.string(element, in: previousRange)?.last {
             return character
         }
 
-        var rawValue: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &rawValue) == .success,
-              let value = rawValue as? String else { return nil }
+        guard let boundedValue = DictationTextField.boundedValue(element) else { return nil }
+        let value = boundedValue as String
         let utf16 = value.utf16
-        guard utf16.index(utf16.startIndex, offsetBy: 200_001, limitedBy: utf16.endIndex) == nil,
-              var index = utf16.index(utf16.startIndex, offsetBy: previousRange.location, limitedBy: utf16.endIndex),
+        guard var index = utf16.index(utf16.startIndex, offsetBy: previousRange.location, limitedBy: utf16.endIndex),
               index != utf16.endIndex else { return nil }
         while true {
             if let boundary = String.Index(index, within: value) { return value[boundary] }
@@ -132,5 +161,51 @@ public final class PasteboardTextInserter: TextInserting {
             down.post(tap: .cghidEventTap)
             up.post(tap: .cghidEventTap)
         }
+    }
+}
+
+@MainActor
+enum DictationTextField {
+    static func attribute(_ element: AXUIElement, _ name: CFString) -> CFTypeRef? {
+        var value: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, name, &value) == .success else { return nil }
+        return value
+    }
+
+    static func focusedElement() -> AXUIElement? {
+        guard PasteboardTextInserter.hasAccessibilityAccess,
+              let focused = attribute(AXUIElementCreateSystemWide(), kAXFocusedUIElementAttribute as CFString),
+              CFGetTypeID(focused) == AXUIElementGetTypeID() else { return nil }
+        return (focused as! AXUIElement)
+    }
+
+    static func selectedRange(_ element: AXUIElement) -> CFRange? {
+        guard let selection = attribute(element, kAXSelectedTextRangeAttribute as CFString),
+              CFGetTypeID(selection) == AXValueGetTypeID() else { return nil }
+        var range = CFRange(location: 0, length: 0)
+        guard AXValueGetValue(selection as! AXValue, .cfRange, &range),
+              range.location >= 0, range.length >= 0 else { return nil }
+        return range
+    }
+
+    static func characterCount(_ element: AXUIElement) -> Int? {
+        guard let length = attribute(element, kAXNumberOfCharactersAttribute as CFString) as? Int,
+              length >= 0 else { return nil }
+        return length
+    }
+
+    static func boundedValue(_ element: AXUIElement) -> NSString? {
+        guard let value = attribute(element, kAXValueAttribute as CFString) as? NSString,
+              value.length <= 200_000 else { return nil }
+        return value
+    }
+
+    static func string(_ element: AXUIElement, in range: CFRange) -> String? {
+        var range = range
+        var value: CFTypeRef?
+        guard let parameter = AXValueCreate(.cfRange, &range),
+              AXUIElementCopyParameterizedAttributeValue(element, kAXStringForRangeParameterizedAttribute as CFString,
+                                                         parameter, &value) == .success else { return nil }
+        return value as? String
     }
 }

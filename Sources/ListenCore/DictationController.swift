@@ -145,6 +145,8 @@ public actor DictationController {
     private let smartTapThresholdSec: TimeInterval
     private let monotonicClock: @Sendable () -> TimeInterval
     private let dictionary: @Sendable () async -> PersonalDictionary
+    private let cleanFillers: @Sendable () async -> Bool
+    private let polishText: (@Sendable (String, [String], Bool) async -> String)?
     private let onListening: @Sendable (Bool) async -> Void
     private var mode: DictationMode = .toggle
     private var smartPressedAt: TimeInterval?
@@ -160,6 +162,8 @@ public actor DictationController {
                 smartTapThresholdSec: TimeInterval = 0.35,
                 monotonicClock: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
                 dictionary: @escaping @Sendable () async -> PersonalDictionary = { PersonalDictionary() },
+                cleanFillers: @escaping @Sendable () async -> Bool = { false },
+                polishText: (@Sendable (_ text: String, _ vocabulary: [String], _ privacyMode: Bool) async -> String)? = nil,
                 onListening: @escaping @Sendable (Bool) async -> Void = { _ in },
                 dispatcher: @escaping @Sendable (Bool) async throws -> STTDispatcher) {
         self.audio = audio
@@ -169,6 +173,8 @@ public actor DictationController {
         self.smartTapThresholdSec = smartTapThresholdSec
         self.monotonicClock = monotonicClock
         self.dictionary = dictionary
+        self.cleanFillers = cleanFillers
+        self.polishText = polishText
         self.onListening = onListening
         let stream = AsyncStream<State>.makeStream(bufferingPolicy: .bufferingNewest(1))
         states = stream.stream
@@ -284,7 +290,7 @@ public actor DictationController {
                 let recording = try await audio.stop()
                 let text = try await transcribe(recording)
                 try Task.checkCancellation()
-                if !text.isEmpty { try await textInserter.insert(text) }
+                if !text.isEmpty { try await textInserter.insert(text, allowsLearning: !privacyLatched) }
                 state = .idle
             } catch {
                 if cancellingHotkey, error is CancellationError || (error as? URLError)?.code == .cancelled {
@@ -329,8 +335,7 @@ public actor DictationController {
                 let text = response.turns.filter(\.isFinal).sorted { $0.startSec < $1.startSec }
                     .map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
                     .filter { !$0.isEmpty }.joined(separator: " ")
-                let dictionary = await self.dictionary()
-                result = .success(dictionary.applyingReplacements(to: text))
+                result = .success(text)
             } else {
                 result = .success("")
             }
@@ -338,7 +343,17 @@ public actor DictationController {
             result = .failure(error)
         }
         try DictationRecording.remove(recording.wavURL)
-        return try result.get()
+        let rawText = try result.get()
+        guard !rawText.isEmpty else { return "" }
+        let dictionary = await self.dictionary()
+        var text = dictionary.applyingReplacements(to: rawText)
+        if await cleanFillers() { text = DictationCleanup.cleanFillersAndStutters(text) }
+        if let polishText, !text.isEmpty, !Task.isCancelled {
+            let currentlyPrivate = await isPrivacyEnabled()
+            privacyLatched = privacyLatched || currentlyPrivate
+            if !Task.isCancelled { text = await polishText(text, dictionary.terms, privacyLatched) }
+        }
+        return text
     }
 
     private static func message(for error: any Error) -> String {

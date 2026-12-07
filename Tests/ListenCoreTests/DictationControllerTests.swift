@@ -179,6 +179,7 @@ struct DictationControllerTests {
 
     private actor Inserter: TextInserting {
         private(set) var texts: [String] = []
+        private(set) var learningPermissions: [Bool] = []
         private(set) var recordingPresentDuringPaste = false
         let wavURL: URL
 
@@ -188,6 +189,100 @@ struct DictationControllerTests {
             texts.append(text)
             recordingPresentDuringPaste = FileManager.default.fileExists(atPath: wavURL.path)
         }
+
+        func insert(_ text: String, allowsLearning: Bool) async {
+            learningPermissions.append(allowsLearning)
+            insert(text)
+        }
+    }
+
+    private actor PolishProvider: LLMProvider {
+        nonisolated let id = "polish-fixture"
+        nonisolated let isCloud = true
+        let outcome: String
+        private(set) var inputs: [String] = []
+        private(set) var vocabularies: [[String]] = []
+
+        init(outcome: String) { self.outcome = outcome }
+
+        func polishDictation(text: String, vocabulary: [String], privacyMode: Bool) async throws -> String {
+            inputs.append(text)
+            vocabularies.append(vocabulary)
+            if outcome == "error" { throw FixtureError.transcription }
+            if outcome == "timeout" { try await Task.sleep(for: .seconds(30)) }
+            return "\"Use tokens in the reply.\""
+        }
+
+        func enhanceNotes(rawNotes: String, transcript: String, title: String, privacyMode: Bool) async throws -> String {
+            throw FixtureError.transcription
+        }
+
+        func chat(question: String, history: [ChatMessage], transcript: String, notes: String,
+                  privacyMode: Bool) async throws -> String {
+            throw FixtureError.transcription
+        }
+    }
+
+    @Test(arguments: ["success", "error", "timeout", "private"])
+    func cleansBeforePolishingAndFallsBackWhenPolishCannotRun(outcome: String) async throws {
+        let fixture = TestPaths()
+        defer { fixture.remove() }
+        let audio = Audio(paths: try fixture.make())
+        let speech = Provider(text: "Uh, use use topics in the response")
+        let inserter = Inserter(wavURL: audio.url)
+        let llm = PolishProvider(outcome: outcome)
+        let dispatcher = LLMDispatcher(provider: llm)
+        let dictionary = PersonalDictionary(terms: ["tokens"], replacements: [
+            ReplacementRule(spoken: "response", written: "reply"),
+        ])
+        let isPrivate = outcome == "private"
+        let controller = DictationController(
+            audio: audio, textInserter: inserter, dictionary: { dictionary }, cleanFillers: { true },
+            polishText: { text, vocabulary, privacy in
+                #expect(privacy == isPrivate)
+                let timeout: Duration = outcome == "timeout" ? .milliseconds(100) : .seconds(5)
+                return await DictationCleanup.polish(text, timeout: timeout) {
+                    try await dispatcher.polishDictation(text: text, vocabulary: vocabulary, privacyMode: privacy)
+                }
+            }
+        ) { _ in STTDispatcher(provider: speech) }
+
+        await controller.handle(.menuToggle, privacyMode: isPrivate)
+        await controller.handle(.menuToggle, privacyMode: false)
+        await controller.waitForCompletion()
+
+        let layerOne = "Use topics in the reply"
+        let expectedText = outcome == "success" ? "Use tokens in the reply." : layerOne
+        #expect(await controller.state == .idle)
+        #expect(await inserter.texts == [expectedText])
+        #expect(await inserter.learningPermissions == [!isPrivate])
+        if isPrivate {
+            #expect(await llm.inputs.isEmpty)
+        } else if outcome != "timeout" {
+            #expect(await llm.inputs == [layerOne])
+            #expect(await llm.vocabularies == [dictionary.terms])
+        }
+    }
+
+    @Test
+    func fillerOnlyDictationSkipsPolishAndPaste() async throws {
+        let fixture = TestPaths()
+        defer { fixture.remove() }
+        let audio = Audio(paths: try fixture.make())
+        let provider = Provider(text: "Um, hmm…")
+        let inserter = Inserter(wavURL: audio.url)
+        let controller = DictationController(audio: audio, textInserter: inserter, cleanFillers: { true },
+                                             polishText: { text, _, _ in
+            Issue.record("Polish was invoked for empty dictation")
+            return text
+        }) { _ in STTDispatcher(provider: provider) }
+
+        await controller.handle(.menuToggle, privacyMode: false)
+        await controller.handle(.menuToggle, privacyMode: false)
+        await controller.waitForCompletion()
+
+        #expect(await controller.state == .idle)
+        #expect(await inserter.texts.isEmpty)
     }
 
     @Test

@@ -147,6 +147,14 @@ struct SettingsView: View {
                     }
                 }
                 .disabled(!settings.dictationHotkeyEnabled)
+                Section("Cleanup & Learning") {
+                    Toggle("Remove Filler Words", isOn: $settings.dictationCleanFillers)
+                        .help("Instantly remove hesitation fillers like uh, um, ээ, and repeated words with zero delay")
+                    Toggle("AI Polish (Punctuation & Context)", isOn: $settings.dictationLLMPolish)
+                        .help("Use your configured AI engine to refine punctuation, fillers, and dictionary terms in context (~0.5–2s extra; falls back cleanly on timeout)")
+                    Toggle("Learn from Dictation Edits", isOn: $settings.dictationLearnFromEdits)
+                        .help("Briefly watch the text Listen inserted to suggest dictionary entries when you correct a word; paused in Privacy Mode")
+                }
                 Section("3. Allow Accessibility Access") {
                     LabeledContent("Accessibility") {
                         Text(model.dictationAccessibility ? "Allowed" : "Permission needed")
@@ -705,6 +713,32 @@ private struct DictionarySettings: View {
 
     var body: some View {
         Form {
+            if !model.dictionarySuggestions.isEmpty {
+                Section("Suggested from Edits") {
+                    ForEach(model.dictionarySuggestions) { suggestion in
+                        HStack {
+                            Text("\(suggestion.spoken) → \(suggestion.written)")
+                            if suggestion.count > 1 {
+                                Text(suggestion.count.formatted())
+                                    .font(.caption2)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(.quaternary, in: Capsule())
+                                    .accessibilityLabel("\(suggestion.count) observed edits")
+                            }
+                            Spacer()
+                            Button("Replace") { model.approveSuggestionAsReplacement(suggestion) }
+                                .help("Always substitute the written form and add it to vocabulary")
+                            Button("Word Only") { model.approveSuggestionAsWord(suggestion) }
+                                .help("Add the written form to vocabulary")
+                            Button("Dismiss") { model.dismissSuggestion(suggestion) }
+                                .help("Remove this suggestion")
+                        }
+                        .controlSize(.small)
+                        .buttonStyle(.borderless)
+                    }
+                }
+            }
             Section("Vocabulary Terms") {
                 Text("Boosts spelling of names and acronyms in transcription and AI notes.")
                     .font(.caption)

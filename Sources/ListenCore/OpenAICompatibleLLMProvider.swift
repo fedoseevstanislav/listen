@@ -43,6 +43,10 @@ public struct OpenAICompatibleLLMProvider: LLMProvider {
         return try MeetingTitleGenerator.cleanCloudTitle(response)
     }
 
+    public func polishDictation(text: String, vocabulary: [String], privacyMode: Bool) async throws -> String {
+        try await complete(MeetingPromptText.polishDictation(text: text, vocabulary: vocabulary), privacyMode: privacyMode)
+    }
+
     private func complete(_ prompt: String, privacyMode: Bool) async throws -> String {
         try PrivacyGuard.assertCloudAllowed(privacyMode: privacyMode, operation: "LLM:\(id)")
         try Task.checkCancellation()
@@ -55,6 +59,7 @@ public struct OpenAICompatibleLLMProvider: LLMProvider {
         request.httpBody = try JSONEncoder().encode(
             ChatRequest(model: model, messages: [ChatMessage(role: .user, content: prompt)])
         )
+        try Task.checkCancellation()
         let (data, response) = try await transport.send(request, uploadingFile: nil)
         guard (200..<300).contains(response.statusCode) else { throw LLMError.httpStatus(response.statusCode) }
         let result = try JSONDecoder().decode(ChatResponse.self, from: data)

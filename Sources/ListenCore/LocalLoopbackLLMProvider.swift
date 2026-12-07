@@ -114,6 +114,10 @@ public struct LocalLoopbackLLMProvider: LLMProvider {
         return try MeetingTitleGenerator.cleanCloudTitle(response)
     }
 
+    public func polishDictation(text: String, vocabulary: [String], privacyMode: Bool) async throws -> String {
+        try await complete(MeetingPromptText.polishDictation(text: text, vocabulary: vocabulary), privacyMode: privacyMode)
+    }
+
     public static func recommendedContextLength(forPrompt prompt: String, maxContext: Int = 65_536) -> Int {
         let blockSize = 4_096
         let minimumContext = 8_192
@@ -173,7 +177,7 @@ public struct LocalLoopbackLLMProvider: LLMProvider {
         return Set(ids).sorted()
     }
 
-    private func complete(_ prompt: String) async throws -> String {
+    private func complete(_ prompt: String, privacyMode: Bool = false) async throws -> String {
         try Task.checkCancellation()
         let endpoint = try LoopbackEndpointValidator.validated(endpoint)
         let model = self.model.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -182,12 +186,16 @@ public struct LocalLoopbackLLMProvider: LLMProvider {
         let path = endpoint.path.lowercased()
         let generate = path.hasSuffix("/api/generate")
         let ollama = generate || path.hasSuffix("/api/chat")
-        if let localWeights {
+        if privacyMode || localWeights != nil {
             let name = model.lowercased()
             guard !name.hasSuffix(":cloud"), !name.hasSuffix("-cloud") else {
                 throw LocalLoopbackLLMError.remoteModelBlocked
             }
-            try await localWeights.verify(endpoint: endpoint, model: model, ollama: ollama, transport: transport)
+            if privacyMode {
+                try await LocalWeightsCheck.probe(endpoint: endpoint, model: model, ollama: ollama, transport: transport)
+            } else if let localWeights {
+                try await localWeights.verify(endpoint: endpoint, model: model, ollama: ollama, transport: transport)
+            }
             try Task.checkCancellation()
         }
         var body = ChatRequest(model: model, messages: generate ? nil : [ChatMessage(role: .user, content: prompt)],
@@ -208,6 +216,7 @@ public struct LocalLoopbackLLMProvider: LLMProvider {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let encoder = JSONEncoder()
         request.httpBody = try encoder.encode(body)
+        try Task.checkCancellation()
         var (data, response) = try await transport.send(request, uploadingFile: nil)
         if ollama, response.statusCode == 400, String(decoding: data, as: UTF8.self).lowercased().contains("think") {
             try Task.checkCancellation()
@@ -293,8 +302,8 @@ public struct LocalLoopbackLLMProvider: LLMProvider {
             }
         }
 
-        private static func probe(endpoint: URL, model: String, ollama: Bool,
-                                  transport: any HTTPTransport) async throws {
+        static func probe(endpoint: URL, model: String, ollama: Bool,
+                          transport: any HTTPTransport) async throws {
             guard var origin = URLComponents(url: endpoint, resolvingAgainstBaseURL: false) else {
                 throw LLMError.insecureEndpoint
             }
@@ -306,6 +315,7 @@ public struct LocalLoopbackLLMProvider: LLMProvider {
             show.httpMethod = "POST"
             show.setValue("application/json", forHTTPHeaderField: "Content-Type")
             show.httpBody = try JSONEncoder().encode(["name": model])
+            try Task.checkCancellation()
             let (showData, showResponse) = try await transport.send(show, uploadingFile: nil)
             let showFound = (200..<300).contains(showResponse.statusCode)
             if showFound {
@@ -319,6 +329,7 @@ public struct LocalLoopbackLLMProvider: LLMProvider {
 
             origin.path = "/api/tags"
             guard let tagsURL = origin.url else { throw LLMError.insecureEndpoint }
+            try Task.checkCancellation()
             let (tagsData, tagsResponse) = try await transport.send(URLRequest(url: tagsURL, timeoutInterval: 5),
                                                                   uploadingFile: nil)
             if tagsResponse.statusCode == 404 {

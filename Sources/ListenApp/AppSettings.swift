@@ -66,6 +66,19 @@ final class AppSettings {
     var dictationMode: DictationMode {
         didSet { defaults.set(dictationMode.rawValue, forKey: "dictationMode") }
     }
+    var dictationCleanFillers: Bool {
+        didSet { defaults.set(dictationCleanFillers, forKey: "dictationCleanFillers") }
+    }
+    var dictationLLMPolish: Bool {
+        didSet { defaults.set(dictationLLMPolish, forKey: "dictationLLMPolish") }
+    }
+    var dictationLearnFromEdits: Bool {
+        didSet {
+            defaults.set(dictationLearnFromEdits, forKey: "dictationLearnFromEdits")
+            if !dictationLearnFromEdits { onDictationLearningDisabled?() }
+        }
+    }
+    @ObservationIgnored var onDictationLearningDisabled: (@MainActor () -> Void)?
     var googleAccounts: [CalendarAccount] {
         didSet { defaults.set(try? JSONEncoder().encode(googleAccounts), forKey: "googleAccounts") }
     }
@@ -107,6 +120,9 @@ final class AppSettings {
             try? JSONDecoder().decode(DictationShortcut.self, from: $0)
         } ?? .optionSpace
         dictationMode = defaults.string(forKey: "dictationMode").flatMap(DictationMode.init(rawValue:)) ?? .toggle
+        dictationCleanFillers = defaults.object(forKey: "dictationCleanFillers") as? Bool ?? true
+        dictationLLMPolish = defaults.bool(forKey: "dictationLLMPolish")
+        dictationLearnFromEdits = defaults.object(forKey: "dictationLearnFromEdits") as? Bool ?? true
         googleAccounts = defaults.data(forKey: "googleAccounts").flatMap {
             try? JSONDecoder().decode([CalendarAccount].self, from: $0)
         } ?? []
