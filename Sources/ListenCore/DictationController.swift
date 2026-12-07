@@ -126,6 +126,7 @@ public actor DictationController {
 
     public enum ConfigurationError: Error, Sendable {
         case missingSpeechCredential
+        case privateModelsUnavailable
     }
 
     public nonisolated let states: AsyncStream<State>
@@ -144,6 +145,7 @@ public actor DictationController {
     private let smartTapThresholdSec: TimeInterval
     private let monotonicClock: @Sendable () -> TimeInterval
     private let dictionary: @Sendable () async -> PersonalDictionary
+    private let onListening: @Sendable (Bool) async -> Void
     private var mode: DictationMode = .toggle
     private var smartPressedAt: TimeInterval?
     private var privacyLatched = false
@@ -158,6 +160,7 @@ public actor DictationController {
                 smartTapThresholdSec: TimeInterval = 0.35,
                 monotonicClock: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
                 dictionary: @escaping @Sendable () async -> PersonalDictionary = { PersonalDictionary() },
+                onListening: @escaping @Sendable (Bool) async -> Void = { _ in },
                 dispatcher: @escaping @Sendable (Bool) async throws -> STTDispatcher) {
         self.audio = audio
         self.textInserter = textInserter
@@ -166,6 +169,7 @@ public actor DictationController {
         self.smartTapThresholdSec = smartTapThresholdSec
         self.monotonicClock = monotonicClock
         self.dictionary = dictionary
+        self.onListening = onListening
         let stream = AsyncStream<State>.makeStream(bufferingPolicy: .bufferingNewest(1))
         states = stream.stream
         updates = stream.continuation
@@ -182,6 +186,7 @@ public actor DictationController {
             startedFromHotkey = action == .hotkeyPressed
             smartPressedAt = startedFromHotkey && mode == .smart ? timestamp ?? monotonicClock() : nil
             begin(mode: startedFromHotkey ? mode : .toggle, privacyMode: privacyMode)
+            await onListening(privacyLatched)
         case (.listening, .hotkeyReleased):
             if let pressedAt = smartPressedAt {
                 smartPressedAt = nil
@@ -304,11 +309,16 @@ public actor DictationController {
                 let currentlyPrivate = await isPrivacyEnabled()
                 privacyLatched = privacyLatched || currentlyPrivate
                 let requestedPrivacy = privacyLatched
-                var selected = try await dispatcher(requestedPrivacy)
-                if !requestedPrivacy {
+                let selected: STTDispatcher
+                if requestedPrivacy {
+                    selected = try await dispatcher(true)
+                } else {
+                    let candidate: Result<STTDispatcher, any Error>
+                    do { candidate = .success(try await dispatcher(false)) }
+                    catch { candidate = .failure(error) }
                     let currentlyPrivate = await isPrivacyEnabled()
                     privacyLatched = privacyLatched || currentlyPrivate
-                    if privacyLatched { selected = try await dispatcher(true) }
+                    selected = if privacyLatched { try await dispatcher(true) } else { try candidate.get() }
                 }
                 try Task.checkCancellation()
                 transcribingCloud = selected.isCloud && !privacyLatched
@@ -337,7 +347,14 @@ public actor DictationController {
         if error as? TextInsertionError == .accessibilityRequired {
             return "Allow Accessibility access in System Settings to paste dictation."
         }
-        if error is ConfigurationError { return "Add an AssemblyAI key or select Parakeet Ultra in Settings." }
+        if let error = error as? ConfigurationError {
+            return switch error {
+            case .missingSpeechCredential:
+                "Add an AssemblyAI key in Settings or choose Parakeet Ultra under Dictation."
+            case .privateModelsUnavailable:
+                "Privacy Mode could not load the cached Parakeet models. Prepare them by using Parakeet dictation with Privacy Mode off."
+            }
+        }
         if error is TextInsertionError { return "Listen could not paste the dictated text." }
         return "Dictation could not finish. Check the microphone and speech engine."
     }

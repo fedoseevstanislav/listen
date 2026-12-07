@@ -15,7 +15,7 @@ Every meeting carries an immutable-by-default boolean `privacy_mode` chosen at c
 | **Storage root** | User-configured Export Folder (`<export_root>/meetings/<meeting_id>/`) | Mac-only Private Store (`Application Support/Listen/private-meetings/<meeting_id>/`) — **never** written inside `<export_root>` |
 | **STT engine** | Pluggable cloud default (`assemblyai-stt-3-7`) or selected cloud/local adapter | **Local on-device ANE only** (`FluidAudio Parakeet Ultra` default; `WhisperKit` optional). Cloud STT requests MUST fail closed (`PrivacyModeBlockedError`) before opening any socket. |
 | **LLM enhance / chat** | Local `codex` CLI (cloud model) or configured LLM API / local MLX | **Cloud LLM/CLI strictly blocked** (`PrivacyModeBlockedError`); manual notes and optional local-only MLX/Ollama only. |
-| **System dictation** | Uses active STT engine | When global Privacy Mode is toggled on, dictation routes strictly to local ANE (`Parakeet Ultra`). |
+| **System dictation** | Uses the Dictation speech engine, with on-device Parakeet Ultra by default | Uses Parakeet Ultra with cached models and no cloud transcription. |
 | **External sync visibility** | Readable by external tools via `<export_root>` | Physically absent from `<export_root>`. To export a Privacy Mode meeting later, the user must explicitly confirm **"Move out of Privacy Mode & Export"** in the UI, which copies sanitized artifacts into `<export_root>` and updates `privacy_mode: false`. |
 
 **Path overlap invariant:** On startup and whenever the user changes `<export_root>`, Listen resolves symlinks (`realpath`) on both `<export_root>` and `Application Support/Listen/` and **rejects** any configuration where either resolved path equals or contains the other.

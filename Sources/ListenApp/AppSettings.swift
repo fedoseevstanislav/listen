@@ -2,13 +2,6 @@ import Foundation
 import ListenCore
 import Observation
 
-enum SpeechEngine: String, CaseIterable, Identifiable {
-    case assemblyAI = "AssemblyAI"
-    case parakeet = "Parakeet Ultra"
-    var id: Self { self }
-    var displayName: String { self == .parakeet ? "Parakeet Ultra (On-Device)" : rawValue }
-}
-
 enum NotesEngine: String, CaseIterable, Identifiable {
     case codex = "Codex CLI"
     case compatible = "OpenAI-compatible API"
@@ -32,6 +25,9 @@ final class AppSettings {
     @ObservationIgnored private var changedCredentials: Set<String> = []
 
     var speechEngine: SpeechEngine { didSet { defaults.set(speechEngine.rawValue, forKey: "speechEngine") } }
+    var dictationSpeechEngine: SpeechEngine {
+        didSet { defaults.set(dictationSpeechEngine.rawValue, forKey: "dictationSpeechEngine") }
+    }
     private(set) var hasSavedAssemblyAIKey = false
     private(set) var hasOpenAIKey = false
     var hasAssemblyAIKey: Bool { environmentAssemblyAIKey != nil || hasSavedAssemblyAIKey }
@@ -79,6 +75,8 @@ final class AppSettings {
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         speechEngine = defaults.string(forKey: "speechEngine").flatMap(SpeechEngine.init(rawValue:)) ?? .assemblyAI
+        dictationSpeechEngine = defaults.string(forKey: "dictationSpeechEngine")
+            .flatMap(SpeechEngine.init(rawValue:)) ?? .parakeet
         notesEngine = defaults.string(forKey: "notesEngine").flatMap(NotesEngine.init(rawValue:)) ?? .codex
         autoEnhanceNotes = defaults.object(forKey: "autoEnhanceNotes") as? Bool ?? true
         defaultEnhanceTemplate = defaults.string(forKey: "defaultEnhanceTemplate").flatMap(EnhanceTemplate.init(rawValue:))

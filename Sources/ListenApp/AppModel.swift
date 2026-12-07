@@ -133,9 +133,11 @@ final class AppModel {
     let captureMode = CaptureMode.onlineSharedMic
     var privacyMode: Bool {
         didSet {
-            if privacyMode, !oldValue, let dictation {
-                Task { await dictation.privacyModeEnabled() }
+            if privacyMode, !oldValue {
+                dictationParakeet.requireCachedModels()
+                Task { await dictation?.privacyModeEnabled() }
                 if dictationState == .listening {
+                    dictationParakeet.warm(cachedModelsOnly: true)
                     dictationHUDPrivacy = true
                     dictationHUD.update(state: .listening, level: dictationLevel, privacyMode: true)
                 }
@@ -179,7 +181,9 @@ final class AppModel {
     @ObservationIgnored private var dictationHUDPrivacy = false
     private let dictationHUD = DictationHUDController()
     @ObservationIgnored private var dictationCommand: Task<Void, Never>?
-    @ObservationIgnored private var dictationParakeet: Task<FluidAudioParakeetProvider, any Error>?
+    private let dictationParakeet = DictationParakeetCache { cachedModelsOnly in
+        try await FluidAudioParakeetProvider(diarizeChunks: false, cachedModelsOnly: cachedModelsOnly)
+    }
 
     private(set) var people: [SpeakerProfile] = []
     private(set) var voiceSamples: [String: [VoiceEmbeddingSample]] = [:]
@@ -358,7 +362,7 @@ final class AppModel {
         let timestamp = ProcessInfo.processInfo.systemUptime
         dictationCommand = Task {
             await previous?.value
-            await dictation.handle(action, mode: mode, privacyMode: privacy, timestamp: timestamp)
+            await dictation.handle(action, mode: mode, privacyMode: privacy || privacyMode, timestamp: timestamp)
         }
     }
 
@@ -382,6 +386,8 @@ final class AppModel {
             await self?.privacyMode ?? true
         }, dictionary: { [weak self] in
             await self?.dictionary ?? PersonalDictionary()
+        }, onListening: { [weak self] privateSession in
+            await self?.warmDictationSpeech(privateSession: privateSession)
         }) { [weak self] privacy in
             guard let self else { throw CancellationError() }
             return try await self.dictationDispatcher(privateSession: privacy)
@@ -432,22 +438,31 @@ final class AppModel {
         }
     }
 
-    private func dictationDispatcher(privateSession: Bool) async throws -> STTDispatcher {
-        if privateSession || privacyMode || settings.speechEngine == .parakeet {
-            if dictationParakeet == nil {
-                dictationParakeet = Task { try await FluidAudioParakeetProvider(diarizeChunks: false) }
-            }
-            do {
-                guard let provider = try await dictationParakeet?.value else { throw CancellationError() }
-                return STTDispatcher(provider: provider)
-            } catch {
-                dictationParakeet = nil
-                throw error
-            }
+    private func dictationSpeechRoute(privateSession: Bool) -> DictationSpeechRoute {
+        DictationSpeechRoute(engine: settings.dictationSpeechEngine, privateSession: privateSession, privacyMode: privacyMode)
+    }
+
+    private func warmDictationSpeech(privateSession: Bool) {
+        if case .parakeet(let cachedModelsOnly) = dictationSpeechRoute(privateSession: privateSession) {
+            dictationParakeet.warm(cachedModelsOnly: cachedModelsOnly)
         }
-        guard let key = try settings.assemblyAIKey(),
-              !key.isEmpty else { throw DictationController.ConfigurationError.missingSpeechCredential }
-        return STTDispatcher(provider: AssemblyAIProvider(apiKey: key, keytermsPrompt: dictionary.assemblyAIKeyterms()))
+    }
+
+    private func dictationDispatcher(privateSession: Bool) async throws -> STTDispatcher {
+        switch dictationSpeechRoute(privateSession: privateSession) {
+        case .parakeet(let cachedModelsOnly):
+            do {
+                let provider = try await dictationParakeet.provider(cachedModelsOnly: cachedModelsOnly)
+                return STTDispatcher(provider: provider)
+            } catch where cachedModelsOnly && !(error is CancellationError) {
+                throw DictationController.ConfigurationError.privateModelsUnavailable
+            }
+        case .assemblyAI:
+            guard let key = try settings.assemblyAIKey(), !key.isEmpty else {
+                throw DictationController.ConfigurationError.missingSpeechCredential
+            }
+            return STTDispatcher(provider: AssemblyAIProvider(apiKey: key, keytermsPrompt: dictionary.assemblyAIKeyterms()))
+        }
     }
 
     func startup() async {

@@ -18,7 +18,7 @@ struct WorkspaceView: View {
         let chatBlocked = model.currentDocument.map { model.aiBlocked(for: $0) } ?? false
         let chatOff = model.currentDocument.map { model.aiDisabledLocalOnly(for: $0) } ?? false
         let chatUnavailable = chatBlocked || chatOff
-        NavigationSplitView {
+        WorkspaceSplitLayout {
             sidebar
         } detail: {
             VStack(spacing: 0) {
@@ -135,13 +135,6 @@ struct WorkspaceView: View {
                 }
             }
         }
-        .navigationTitle("Listen")
-        .searchable(text: $model.meetingSearchQuery, placement: .sidebar, prompt: "Search meetings")
-        .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
-        .frame(minWidth: 770, minHeight: 540)
-        .background {
-            TitlebarSeparatorHider().frame(width: 0, height: 0)
-        }
         .task(id: model.selectedID) { await model.select(model.selectedID) }
         .onAppear { model.refreshDictationAccessibility() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
@@ -253,8 +246,7 @@ struct WorkspaceView: View {
                     }
                 }
             }
-            .listStyle(.sidebar)
-            .navigationSplitViewColumnWidth(min: 200, ideal: 240, max: 320)
+            .workspaceSidebar(search: $model.meetingSearchQuery)
             .task(id: request) { await model.searchMeetingContent(request) }
             .onDeleteCommand {
                 guard let meeting = meetings.first(where: { $0.meetingID == model.selectedID }),
@@ -264,6 +256,16 @@ struct WorkspaceView: View {
     }
 
     private var welcome: some View {
+        GeometryReader { viewport in
+            ScrollView {
+                welcomeContent
+                    .padding(24)
+                    .frame(maxWidth: .infinity, minHeight: viewport.size.height)
+            }
+        }
+    }
+
+    private var welcomeContent: some View {
         VStack(spacing: 24) {
             VStack(spacing: 8) {
                 Text("Welcome to Listen").font(.largeTitle.weight(.semibold))
@@ -282,8 +284,6 @@ struct WorkspaceView: View {
             .help(model.startRecordingHelp)
             setupChecklist
         }
-        .padding(24)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private var setupChecklist: some View {
@@ -298,7 +298,7 @@ struct WorkspaceView: View {
             Text(transcriptionReady ? "Ready to Record" : "Setup")
                 .font(.headline)
                 .padding(.bottom, 4)
-            setupRow("Transcription", configured: transcriptionReady, required: true) {
+            setupRow("Meeting Transcription", configured: transcriptionReady, required: true) {
                 Text(transcriptionReady ? transcriptionStatus : "Add an AssemblyAI key or use on-device mode")
             } actions: {
                 if !transcriptionReady {
@@ -1043,23 +1043,6 @@ final class ScreenshotThumbnailCache {
             kCGImageSourceThumbnailMaxPixelSize as String: 192,
         ]
         return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
-    }
-}
-
-private struct TitlebarSeparatorHider: NSViewRepresentable {
-    func makeNSView(context: Context) -> NSView { ProbeView() }
-
-    func updateNSView(_ nsView: NSView, context: Context) {
-        if let window = nsView.window, window.titlebarSeparatorStyle != .none {
-            window.titlebarSeparatorStyle = .none
-        }
-    }
-
-    private final class ProbeView: NSView {
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            window?.titlebarSeparatorStyle = .none
-        }
     }
 }
 
