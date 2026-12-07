@@ -1378,13 +1378,12 @@ private struct RecordingHUD: View {
     let model: AppModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private static let barWeights = [0.46, 0.73, 1.0, 0.79, 0.48]
+    private static let edgeTaper = [0.70, 0.90, 1.0, 1.0, 1.0, 0.90, 0.70]
+    private static let staticWeights = [0.45, 0.70, 0.90, 1.0, 0.90, 0.70, 0.45]
 
     var body: some View {
         let elapsed = model.recordingElapsedSec
         let timer = elapsedTimestamp(elapsed)
-        let raw = max(model.micLevel, model.systemLevel)
-        let boosted = raw <= 0.04 ? 0.0 : min(1.0, pow((raw - 0.04) / 0.34, 0.62))
         let paused = model.isPaused
         HStack(spacing: 8) {
             Circle().fill(paused ? Color.secondary : .red)
@@ -1399,12 +1398,16 @@ private struct RecordingHUD: View {
                     Text("Paused").font(.caption.weight(.medium)).foregroundStyle(.secondary)
                 } else {
                     HStack(spacing: 2) {
-                        ForEach(Self.barWeights.indices, id: \.self) { index in
-                            Capsule().fill(.red)
-                                .frame(width: 3, height: 3 + 13 * Self.barWeights[index] * boosted)
+                        ForEach(model.recordingWaveformLevels.indices, id: \.self) { index in
+                            let sample = reduceMotion ? model.recordingWaveLevel * Self.staticWeights[index]
+                                : model.recordingWaveformLevels[index] * Self.edgeTaper[index]
+                            let active = sample >= 0.02
+                            Capsule()
+                                .fill(.red.opacity(active ? 0.92 : 0.35))
+                                .frame(width: 3, height: active ? 3 + 13 * sample : 3)
                         }
                     }
-                    .animation(reduceMotion ? nil : .easeOut(duration: 0.05), value: boosted)
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.09), value: model.recordingWaveformLevels)
                 }
             }
             .frame(width: 42, height: 16)

@@ -61,6 +61,118 @@ struct CaptureFeedTests {
     }
 
     @Test
+    func captureMetersUseConfiguredPeakWeight() {
+        let feed = CaptureFeed(rate: 16_000)
+        var samples = [Float](repeating: 0, count: 100)
+        samples[0] = 1
+
+        var defaultMeter = AudioMeterLevel()
+        _ = samples.withUnsafeBufferPointer { feed.write(from: $0.baseAddress!, count: $0.count) }
+        #expect(defaultMeter.update(from: feed) == Double(Float(0.6)).squareRoot())
+
+        var dictationMeter = AudioMeterLevel(decay: 0.0, peakWeight: 0.15)
+        _ = samples.withUnsafeBufferPointer { feed.write(from: $0.baseAddress!, count: $0.count) }
+        #expect(dictationMeter.update(from: feed) == Double(Float(0.15)).squareRoot())
+        #expect(dictationMeter.update(from: feed) == 0)
+    }
+
+    @Test
+    func quietRoomRemainsAtZero() {
+        var meter = VoiceWaveMeter()
+        let quiet = meterLevel(db: -45)
+        let zeros = [Double](repeating: 0, count: 9)
+        for _ in 0..<30 {
+            let bars = meter.push(meterLevel: quiet)
+            #expect(bars == zeros)
+            #expect(meter.currentLevel == 0)
+        }
+    }
+
+    @Test
+    func steadyAmbientNoiseSettlesWithinTenTicks() {
+        var meter = VoiceWaveMeter(barCount: 7)
+        let ambient = meterLevel(db: -31)
+        meter.push(meterLevel: ambient)
+        #expect(meter.currentLevel > 0)
+
+        for _ in 1..<10 {
+            meter.push(meterLevel: ambient)
+        }
+        #expect(meter.currentLevel == 0)
+        #expect(meter.bars == Array(repeating: 0, count: 7))
+    }
+
+    @Test
+    func speechBreaksThroughWithoutRaisingTheFloor() {
+        var meter = VoiceWaveMeter()
+        let speech = meterLevel(db: -18)
+        meter.push(meterLevel: speech)
+        let onset = meter.currentLevel
+        #expect(onset > 0.4)
+        #expect(abs(onset - 0.625) < 0.000_001)
+
+        for _ in 0..<30 {
+            meter.push(meterLevel: speech)
+            #expect(meter.currentLevel == onset)
+        }
+    }
+
+    @Test
+    func speechPulseRollsFromNewestToOldestThenExits() {
+        var meter = VoiceWaveMeter()
+        meter.push(meterLevel: meterLevel(db: -18))
+        let pulse = meter.currentLevel
+        let quiet = meterLevel(db: -45)
+        let zeros = [Double](repeating: 0, count: 9)
+        #expect(pulse > 0)
+        for index in zeros.indices.reversed() {
+            var expected = zeros
+            expected[index] = pulse
+            #expect(meter.bars == expected)
+            meter.push(meterLevel: quiet)
+            #expect(meter.currentLevel == 0)
+        }
+        #expect(meter.bars == zeros)
+    }
+
+    @Test
+    func invalidInputsBecomeZeroAndFiniteInputsClampInASingleSlot() {
+        var meter = VoiceWaveMeter(barCount: 0)
+        #expect(meter.bars == [0])
+        for invalid in [Double.nan, .infinity, -.infinity, -1] {
+            let loud = meter.push(meterLevel: 2)
+            #expect(loud == [1])
+            let quiet = meter.push(meterLevel: invalid)
+            #expect(quiet == [0])
+            #expect(meter.currentLevel == 0)
+        }
+    }
+
+    @Test
+    func resetClearsHistoryAndRestoresTheDefaultFloor() {
+        var meter = VoiceWaveMeter(barCount: 7)
+        let ambient = meterLevel(db: -31)
+        let speech = meterLevel(db: -18)
+        meter.push(meterLevel: speech)
+        let initialSpeechLevel = meter.currentLevel
+        for _ in 0..<10 {
+            meter.push(meterLevel: ambient)
+        }
+        meter.push(meterLevel: speech)
+        #expect(meter.currentLevel > 0 && meter.currentLevel < initialSpeechLevel)
+
+        meter.reset()
+        #expect(meter.bars == Array(repeating: 0, count: 7))
+        #expect(meter.currentLevel == 0)
+        meter.push(meterLevel: speech)
+        #expect(meter.currentLevel == initialSpeechLevel)
+    }
+
+    private func meterLevel(db: Double) -> Double {
+        pow(10, db / 20).squareRoot()
+    }
+
+    @Test
     func inactiveEngineHasNoMeterTick() async throws {
         let fixture = TestPaths()
         defer { fixture.remove() }

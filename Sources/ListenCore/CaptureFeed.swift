@@ -1,3 +1,4 @@
+import Foundation
 import Synchronization
 
 final class CapturePause: Sendable {
@@ -60,15 +61,64 @@ final class CaptureFeed: Sendable {
 
 struct AudioMeterLevel {
     private let decay: Double
+    private let peakWeight: Float
     private var value: Double = 0
 
-    init(decay: Double = 0.65) { self.decay = decay }
+    init(decay: Double = 0.65, peakWeight: Double = 0.6) {
+        self.decay = decay
+        self.peakWeight = Float(peakWeight)
+    }
 
     mutating func update(from feed: CaptureFeed?) -> Double {
         let (rms, peak) = feed?.takeLevels() ?? (0, 0)
-        let level = Double(max(rms, peak * 0.6)).squareRoot()
+        let level = Double(max(rms, peak * peakWeight)).squareRoot()
         let next = max(level, value * decay)
         value = next < 0.01 ? 0 : next
         return value
+    }
+}
+
+public struct VoiceWaveMeter: Sendable {
+    private static let defaultFloorDB: Double = -38
+    private static let minFloorDB: Double = -42
+    private static let maxFloorDB: Double = -24
+    private static let gateMarginDB: Double = 5.0
+    private static let dynamicRangeDB: Double = 24.0
+
+    /// History ordered from oldest to newest.
+    public private(set) var bars: [Double]
+    public private(set) var currentLevel: Double = 0
+    private var noiseFloorDB = VoiceWaveMeter.defaultFloorDB
+
+    public init(barCount: Int = 9) {
+        bars = Array(repeating: 0, count: max(1, barCount))
+    }
+
+    public mutating func reset() {
+        bars = Array(repeating: 0, count: bars.count)
+        currentLevel = 0
+        noiseFloorDB = Self.defaultFloorDB
+    }
+
+    @discardableResult
+    public mutating func push(meterLevel: Double) -> [Double] {
+        let clamped = meterLevel.isFinite ? min(max(meterLevel, 0), 1) : 0
+        let linear = clamped * clamped // Undo AudioMeterLevel's square root before converting to dB.
+        let db = linear > 1e-6 ? 20 * log10(linear) : -120.0
+        if db > -90 && db <= noiseFloorDB + 8.0 {
+            let alpha = db > noiseFloorDB ? 0.12 : 0.20
+            noiseFloorDB = min(Self.maxFloorDB, max(Self.minFloorDB, noiseFloorDB + alpha * (db - noiseFloorDB)))
+        }
+
+        let gateDB = noiseFloorDB + Self.gateMarginDB
+        let normalized = db <= gateDB ? 0 : min(1, (db - gateDB) / Self.dynamicRangeDB)
+        currentLevel = normalized
+        if bars.count > 1 {
+            bars.removeFirst()
+            bars.append(normalized)
+        } else {
+            bars[0] = normalized
+        }
+        return bars
     }
 }

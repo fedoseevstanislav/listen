@@ -255,8 +255,8 @@ final class AppModel {
     var canStartRecording: Bool { storageReady && !isQuitting && !isRecording && !changingRecording }
     private(set) var changingRecording = false
     private(set) var isPaused = false
-    private(set) var micLevel: Double = 0
-    private(set) var systemLevel: Double = 0
+    private(set) var recordingWaveformLevels: [Double] = Array(repeating: 0, count: 7)
+    private(set) var recordingWaveLevel: Double = 0
     private(set) var recordingElapsedSec: Double = 0
 
     private(set) var manualShareOverride = false
@@ -311,6 +311,7 @@ final class AppModel {
     @ObservationIgnored private var pipeline: Task<Void, Never>?
     @ObservationIgnored private var liveSpeakers: Task<Void, Never>?
     @ObservationIgnored private var recordingLevels: Task<Void, Never>?
+    @ObservationIgnored private var recordingWaveMeter = VoiceWaveMeter(barCount: 7)
     @ObservationIgnored private var accumulatedElapsedSec: Double = 0
     @ObservationIgnored private var activeSegmentStart: ContinuousClock.Instant?
     @ObservationIgnored private var continuationStartSec: Double?
@@ -561,7 +562,7 @@ final class AppModel {
                 let level = await audio.takeLevel()
                 guard !Task.isCancelled, let self, dictationState == .listening else { return }
                 dictationHUD.update(state: .listening, level: level, privacyMode: dictationHUDPrivacy)
-                do { try await Task.sleep(for: .milliseconds(55)) } catch { return }
+                do { try await Task.sleep(for: .milliseconds(90)) } catch { return }
             }
         }
     }
@@ -1148,26 +1149,32 @@ final class AppModel {
     }
 
     private func startRecordingLevels(for id: MeetingID, engine: AudioCaptureEngine) {
+        resetRecordingWaveform()
         recordingLevels = Task { [weak self] in
             while !Task.isCancelled {
                 let levels = await engine.takeRecordingLevels(for: id)
                 let state = await engine.machine.state
                 guard !Task.isCancelled, let self, self.recordingMeetingID == id else { return }
                 guard let levels else {
-                    self.micLevel = 0
-                    self.systemLevel = 0
+                    self.resetRecordingWaveform()
                     return
                 }
                 if self.captureState != state { self.captureState = state }
                 if !self.isPaused {
-                    self.micLevel = levels.mic
-                    self.systemLevel = levels.system
+                    self.recordingWaveformLevels = self.recordingWaveMeter.push(meterLevel: max(levels.mic, levels.system))
+                    self.recordingWaveLevel = self.recordingWaveMeter.currentLevel
                     let elapsed = self.elapsedRecordingTime().rounded(.down)
                     if self.recordingElapsedSec != elapsed { self.recordingElapsedSec = elapsed }
                 }
-                do { try await Task.sleep(for: .milliseconds(67)) } catch { return }
+                do { try await Task.sleep(for: .milliseconds(95)) } catch { return }
             }
         }
+    }
+
+    private func resetRecordingWaveform() {
+        recordingWaveMeter.reset()
+        recordingWaveformLevels = recordingWaveMeter.bars
+        recordingWaveLevel = 0
     }
 
     func pauseRecording() async {
@@ -1179,8 +1186,7 @@ final class AppModel {
         activeSegmentStart = nil
         recordingElapsedSec = accumulatedElapsedSec
         isPaused = true
-        micLevel = 0
-        systemLevel = 0
+        resetRecordingWaveform()
         liveSpeakers?.cancel()
         let monitor = screenshotMonitor
         screenshotMonitor = nil
@@ -1255,8 +1261,7 @@ final class AppModel {
         audioPlayer.stop()
         recordingLevels?.cancel()
         recordingLevels = nil
-        micLevel = 0
-        systemLevel = 0
+        resetRecordingWaveform()
         accumulatedElapsedSec = 0
         activeSegmentStart = nil
         isPaused = false
