@@ -11,16 +11,14 @@ private final class NonActivatingHUDPanel: NSPanel {
 @MainActor
 private final class DictationHUDState: ObservableObject {
     @Published var state: DictationController.State = .idle
-    @Published var level = 0.0
-    @Published var waveformLevels: [Double] = Array(repeating: 0, count: 5)
+    @Published var waveformLevels: [Double] = Array(repeating: 0, count: 7)
     @Published var privacyMode = false
 }
 
 @MainActor
 final class DictationHUDController {
     private let model = DictationHUDState()
-    private var smoothedLevel = 0.0
-    private var recentLevels = [0.0, 0.0, 0.0]
+    private var previousLevel = 0.0
     private var panel: NonActivatingHUDPanel?
     private var dismissTask: Task<Void, Never>?
     private let size = NSSize(width: 400, height: 70)
@@ -36,27 +34,19 @@ final class DictationHUDController {
             hide()
             return
         }
-        let sample = level.isNaN ? 0 : min(max(level, 0), 1)
         if state == .listening {
-            let alpha = sample > smoothedLevel ? 0.55 : 0.25
-            smoothedLevel = smoothedLevel * (1 - alpha) + sample * alpha
-            if smoothedLevel < 0.015 { smoothedLevel = 0 }
-            recentLevels = [smoothedLevel, recentLevels[0], recentLevels[1]]
-            model.level = smoothedLevel
+            let raw = level.isNaN ? 0 : min(max(level, 0), 1)
+            let boosted = raw <= 0.04 ? 0.0 : min(1.0, pow((raw - 0.04) / 0.34, 0.62))
             model.waveformLevels = [
-                recentLevels[2] * 0.50,
-                recentLevels[1] * 0.82,
-                recentLevels[0],
-                recentLevels[1] * 0.82,
-                recentLevels[2] * 0.50,
+                previousLevel * 0.48, previousLevel * 0.72,
+                boosted * 0.88, boosted, boosted * 0.88,
+                previousLevel * 0.72, previousLevel * 0.48,
             ]
+            previousLevel = boosted
         } else {
-            smoothedLevel = 0
-            recentLevels = [0, 0, 0]
-            model.level = 0
-            model.waveformLevels = Array(repeating: 0, count: 5)
+            resetWaveform()
         }
-        if model.privacyMode != privacyMode { model.privacyMode = privacyMode }
+        setPrivacyMode(privacyMode)
         guard model.state != state else { return }
 
         dismissTask?.cancel()
@@ -73,15 +63,21 @@ final class DictationHUDController {
         }
     }
 
+    func setPrivacyMode(_ enabled: Bool) {
+        if model.privacyMode != enabled { model.privacyMode = enabled }
+    }
+
     func hide() {
         dismissTask?.cancel()
         dismissTask = nil
         panel?.orderOut(nil)
-        smoothedLevel = 0
-        recentLevels = [0, 0, 0]
         model.state = .idle
-        model.level = 0
-        model.waveformLevels = Array(repeating: 0, count: 5)
+        resetWaveform()
+    }
+
+    private func resetWaveform() {
+        previousLevel = 0
+        model.waveformLevels = Array(repeating: 0, count: 7)
     }
 
     private func show() {
@@ -165,13 +161,12 @@ private struct DictationHUDView: View {
                 .frame(width: 6, height: 6)
             HStack(spacing: 2.5) {
                 ForEach(model.waveformLevels.indices, id: \.self) { index in
-                    let sample = reduceMotion ? model.level * [0.50, 0.82, 1.0, 0.82, 0.50][index] : model.waveformLevels[index]
                     Capsule()
                         .fill(.white.opacity(0.88))
-                        .frame(width: 2.5, height: sample < 0.02 ? 3 : 3 + pow(sample, 0.72) * 14)
+                        .frame(width: 2.5, height: 3 + 14 * model.waveformLevels[index])
                 }
             }
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.10), value: model.waveformLevels)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.05), value: model.waveformLevels)
             .frame(height: 17)
         }
     }

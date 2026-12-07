@@ -59,12 +59,15 @@ final class CaptureFeed: Sendable {
 }
 
 struct AudioMeterLevel {
+    private let decay: Double
     private var value: Double = 0
+
+    init(decay: Double = 0.65) { self.decay = decay }
 
     mutating func update(from feed: CaptureFeed?) -> Double {
         let (rms, peak) = feed?.takeLevels() ?? (0, 0)
         let level = Double(max(rms, peak * 0.6)).squareRoot()
-        let next = max(level, value * 0.65)
+        let next = max(level, value * decay)
         value = next < 0.01 ? 0 : next
         return value
     }

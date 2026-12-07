@@ -199,6 +199,8 @@ struct SettingsView: View {
                 .tag(SettingsTab.dictionary)
         }
         .formStyle(.grouped)
+        .toggleStyle(.switch)
+        .tint(.accentColor)
         .padding(12)
         .frame(minWidth: 520, idealWidth: 540, minHeight: 540, idealHeight: 580, maxHeight: 680)
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
