@@ -36,7 +36,7 @@ struct WorkspaceView: View {
                 if let document = model.currentDocument {
                     editor(document)
                 } else {
-                    welcome
+                    home
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -157,117 +157,86 @@ struct WorkspaceView: View {
     private var sidebar: some View {
         let request = model.meetingSearchRequest
         let meetings = model.visibleMeetings
-        return List(selection: $model.selectedID) {
-                if request == nil {
-                    Button {
-                        model.currentDocument?.dismissCitationPopover()
-                        model.selectedID = nil
-                    } label: {
-                        Label("Home", systemImage: "house")
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 5)
-                            .background(
-                                model.selectedID == nil
-                                    ? Color.accentColor.opacity(0.16)
-                                    : Color.clear,
-                                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            )
-                            .foregroundStyle(model.selectedID == nil ? Color.accentColor : Color.primary)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .help("Return to the Welcome screen and setup checklist")
-                }
-                let events = model.calendar.events.filter { !$0.isAllDay && $0.endsAt > Date() }
-                if request == nil && !events.isEmpty {
-                    Section("Upcoming") {
-                        ForEach(events.prefix(8)) { event in
-                            Button {
-                                Task { await model.startRecording(calendarEvent: event) }
-                            } label: {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(event.title).lineLimit(1)
-                                    Text(event.startsAt.formatted(date: .abbreviated, time: .shortened))
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.vertical, 3)
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .disabled(!model.canStartRecording)
-                            .help(!model.canStartRecording ? model.startRecordingHelp
-                                  : "Start recording this calendar meeting")
-                        }
+        return List(selection: $model.sidebarSelection) {
+            Section {
+                HStack {
+                    Label("Home", systemImage: "house")
+                    Spacer()
+                    if model.setupNeedsAttention {
+                        Circle()
+                            .fill(.orange)
+                            .frame(width: 7, height: 7)
+                            .accessibilityLabel("Setup needs attention")
                     }
                 }
-                Section("Recent Meetings") {
-                    if meetings.isEmpty {
-                        if let request {
-                            if model.searchingMeetingContent {
-                                ProgressView("Searching meetings…").controlSize(.small)
-                            } else if model.storageReady {
-                                ContentUnavailableView.search(text: request.query)
-                            }
+                .tag(SidebarSelection.home)
+                .help("Open the Home launchpad and upcoming meetings")
+            }
+            Section("Recent Meetings") {
+                if meetings.isEmpty {
+                    if let request {
+                        if model.searchingMeetingContent {
+                            ProgressView("Searching meetings…").controlSize(.small)
                         } else if model.storageReady {
-                            Text("No meetings yet").font(.caption).foregroundStyle(.secondary)
+                            ContentUnavailableView.search(text: request.query)
+                        }
+                    } else if model.storageReady {
+                        Text("No meetings yet").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                ForEach(meetings, id: \.meetingID) { meeting in
+                    let date = meeting.startedAt.formatted(date: .abbreviated, time: .shortened)
+                    HStack {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(meeting.title).lineLimit(1)
+                            if meeting.title != date {
+                                Text(date).font(.caption).foregroundStyle(.secondary)
+                            }
+                            if meeting.status == .failed {
+                                transcriptionIncompleteBadge
+                            }
+                        }
+                        Spacer()
+                        if meeting.meetingID == model.recordingMeetingID {
+                            Circle().fill(model.isPaused ? Color.secondary : .red).frame(width: 7, height: 7)
+                                .accessibilityLabel(model.isPaused ? "Paused" : "Recording")
+                        }
+                        if meeting.privacyMode {
+                            Image(systemName: "lock.fill")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .accessibilityLabel("Privacy Mode")
                         }
                     }
-                    ForEach(meetings, id: \.meetingID) { meeting in
-                        let date = meeting.startedAt.formatted(date: .abbreviated, time: .shortened)
-                        HStack {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(meeting.title).lineLimit(1)
-                                if meeting.title != date {
-                                    Text(date).font(.caption).foregroundStyle(.secondary)
-                                }
-                                if meeting.status == .failed {
-                                    transcriptionIncompleteBadge
-                                }
-                            }
-                            Spacer()
-                            if meeting.meetingID == model.recordingMeetingID {
-                                Circle().fill(model.isPaused ? Color.secondary : .red).frame(width: 7, height: 7)
-                                    .accessibilityLabel(model.isPaused ? "Paused" : "Recording")
-                            }
-                            if meeting.privacyMode {
-                                Image(systemName: "lock.fill")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                    .accessibilityLabel("Privacy Mode")
-                            }
+                    .padding(.vertical, 3)
+                    .tag(SidebarSelection.meeting(meeting.meetingID))
+                    .help("Open this meeting")
+                    .contextMenu {
+                        Button("Reveal in Finder") {
+                            guard let url = model.directory(for: meeting) else { return }
+                            NSWorkspace.shared.activateFileViewerSelecting([url])
                         }
-                        .padding(.vertical, 3)
-                        .tag(meeting.meetingID)
-                        .help("Open this meeting")
-                        .contextMenu {
-                            Button("Reveal in Finder") {
-                                guard let url = model.directory(for: meeting) else { return }
-                                NSWorkspace.shared.activateFileViewerSelecting([url])
-                            }
-                            .help("Show this meeting’s folder in Finder")
-                            Button("Delete Meeting…", role: .destructive) {
-                                model.pendingDeleteMeeting = meeting
-                            }
-                            .disabled(!model.canDeleteMeeting(meeting))
-                            .help(model.canDeleteMeeting(meeting) ? "Review and confirm deletion of this meeting"
-                                  : "Wait for the recording or deletion to finish")
+                        .help("Show this meeting’s folder in Finder")
+                        Button("Delete Meeting…", role: .destructive) {
+                            model.pendingDeleteMeeting = meeting
                         }
+                        .disabled(!model.canDeleteMeeting(meeting))
+                        .help(model.canDeleteMeeting(meeting) ? "Review and confirm deletion of this meeting"
+                              : "Wait for the recording or deletion to finish")
                     }
                 }
             }
-            .workspaceSidebar(search: $model.meetingSearchQuery)
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                if !model.isRecording { captureFooter }
-            }
-            .task(id: request) { await model.searchMeetingContent(request) }
-            .onDeleteCommand {
-                guard let meeting = meetings.first(where: { $0.meetingID == model.selectedID }),
-                      model.canDeleteMeeting(meeting) else { return }
-                model.pendingDeleteMeeting = meeting
-            }
+        }
+        .workspaceSidebar(search: $model.meetingSearchQuery)
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            if !model.isRecording { captureFooter }
+        }
+        .task(id: request) { await model.searchMeetingContent(request) }
+        .onDeleteCommand {
+            guard let meeting = meetings.first(where: { $0.meetingID == model.selectedID }),
+                  model.canDeleteMeeting(meeting) else { return }
+            model.pendingDeleteMeeting = meeting
+        }
     }
 
     private var captureFooter: some View {
@@ -303,105 +272,233 @@ struct WorkspaceView: View {
         }
     }
 
-    private var welcome: some View {
-        GeometryReader { viewport in
-            ScrollView {
-                welcomeContent
-                    .padding(24)
-                    .frame(maxWidth: .infinity, minHeight: viewport.size.height)
+    private var home: some View {
+        let today = Date()
+        let upcoming = model.calendar.events.filter { !$0.isAllDay && $0.endsAt > today }
+        let calendarCount = model.settings.googleAccounts.count + (model.settings.appleCalendar ? 1 : 0)
+
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 24) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Home").font(.largeTitle.weight(.semibold))
+                    Text(today.formatted(date: .complete, time: .omitted))
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                if model.setupNeedsAttention {
+                    setupChecklist(calendarCount: calendarCount)
+                }
+                homeUpcoming(upcoming, calendarCount: calendarCount)
+                homeRecentMeetings
+                if !model.setupNeedsAttention {
+                    homeReadyStatus(calendarCount: calendarCount)
+                }
+            }
+            .frame(maxWidth: 640, alignment: .leading)
+            .padding(.horizontal, 36)
+            .padding(.vertical, 24)
+            .frame(maxWidth: .infinity)
+        }
+    }
+
+    private func homeUpcoming(_ upcoming: [CalendarEvent], calendarCount: Int) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Upcoming").font(.headline)
+            homeCard {
+                if upcoming.isEmpty {
+                    HStack {
+                        if calendarCount > 0 {
+                            Text("No upcoming meetings on your connected calendars.")
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Text("Connect a calendar to see upcoming meetings here.")
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("Connect…", action: openCalendarSettings)
+                                .controlSize(.small)
+                        }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                } else {
+                    ForEach(upcoming.prefix(8)) { event in
+                        if event.id != upcoming.first?.id {
+                            Divider().padding(.horizontal, 14)
+                        }
+                        let start = event.startsAt.formatted(date: .abbreviated, time: .shortened)
+                        let attendees = event.attendeeNames.prefix(3).joined(separator: ", ")
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(event.title).font(.body.weight(.medium)).lineLimit(1)
+                                Text(attendees.isEmpty ? start : "\(start) · \(attendees)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            Button("Record") {
+                                Task { await model.startRecording(calendarEvent: event) }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(!model.canStartRecording)
+                            .help(!model.canStartRecording ? model.startRecordingHelp
+                                  : "Start recording this calendar meeting")
+                        }
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                    }
+                }
             }
         }
     }
 
-    private var welcomeContent: some View {
-        VStack(spacing: 24) {
-            VStack(spacing: 8) {
-                Text("Welcome to Listen").font(.largeTitle.weight(.semibold))
-                Text("Record a meeting or choose one from the sidebar.")
+    private var homeRecentMeetings: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Recent").font(.headline)
+            if model.meetings.isEmpty {
+                Text("No meetings yet. Use New Meeting in the sidebar to start recording.")
+                    .font(.callout)
                     .foregroundStyle(.secondary)
+            } else {
+                homeCard {
+                    ForEach(model.meetings.prefix(4), id: \.meetingID) { meeting in
+                        if meeting.meetingID != model.meetings.first?.meetingID {
+                            Divider().padding(.horizontal, 14)
+                        }
+                        Button {
+                            if !model.visibleMeetings.contains(where: { $0.meetingID == meeting.meetingID }) {
+                                model.meetingSearchQuery = ""
+                            }
+                            model.selectedID = meeting.meetingID
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(meeting.title).font(.body.weight(.medium)).lineLimit(1)
+                                    Text(meeting.startedAt.formatted(date: .abbreviated, time: .shortened))
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if meeting.privacyMode {
+                                    Image(systemName: "lock.fill")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .accessibilityLabel("Privacy Mode")
+                                }
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("Open this meeting")
+                    }
+                }
             }
-            Button {
-                Task { await model.start(privacy: model.privacyMode) }
-            } label: {
-                Label("Start Recording", systemImage: model.privacyMode ? "lock.fill" : "record.circle")
-                    .padding(.horizontal, 12)
-                    .frame(height: 26)
-            }
-            .buttonStyle(RecordingButtonStyle())
-            .disabled(!model.canStartRecording)
-            .help(model.startRecordingHelp)
-            setupChecklist
         }
     }
 
-    private var setupChecklist: some View {
+    private func homeReadyStatus(calendarCount: Int) -> some View {
         let settings = model.settings
-        let transcriptionReady = settings.speechEngine == .parakeet || model.hasAssemblyAIKey
-        let transcriptionStatus = settings.speechEngine == .parakeet ? settings.speechEngine.displayName : "AssemblyAI configured"
-        let dictationWarning = model.dictationHotkeyWarning
-        let calendarCount = settings.googleAccounts.count + (settings.appleCalendar ? 1 : 0)
-        let notesEngineConfigured = model.notesEngineConfigured
+        let transcriptionStatus = settings.speechEngine == .parakeet ? settings.speechEngine.displayName : "AssemblyAI"
+        let calendarSummary = calendarCount > 0 ? "\(calendarCount) \(calendarCount == 1 ? "calendar" : "calendars")" : "No calendars"
+        let summary = "Ready · \(transcriptionStatus) · \(calendarSummary) · \(settings.notesEngine.displayName)"
 
-        return VStack(alignment: .leading, spacing: 0) {
-            Text(transcriptionReady ? "Ready to Record" : "Setup")
-                .font(.headline)
-                .padding(.bottom, 4)
-            setupRow("Meeting Transcription", configured: transcriptionReady, required: true) {
-                Text(transcriptionReady ? transcriptionStatus : "Add an AssemblyAI key or use on-device mode")
-            } actions: {
-                if !transcriptionReady {
-                    SettingsLink { Text("Add Key…") }
-                        .help("Open Listen Settings to add an AssemblyAI key")
-                    Button("Use On-Device", action: model.useLocalParakeet)
-                        .help("Use Parakeet Ultra for on-device transcription")
-                }
-            }
-            Divider()
-            setupRow("Dictation", configured: model.dictationReady, warning: dictationWarning != nil) {
-                Text(dictationWarning ?? (model.dictationReady
-                    ? settings.dictationShortcut.displayName : "Optional · Global shortcut off"))
-            } actions: {
-                if !model.dictationReady {
-                    Button("Set Up…") {
-                        model.settingsDraft.selectedTab = .dictation
-                        openSettings()
-                    }
-                    .help("Open Listen Settings to configure dictation")
-                }
-            }
-            Divider()
-            setupRow("Calendars", configured: calendarCount > 0) {
-                if calendarCount > 0 { Text("\(calendarCount) connected") }
-                else { Text("Optional · Auto-detect meetings") }
-            } actions: {
-                if calendarCount == 0 {
-                    SettingsLink { Text("Connect…") }
-                        .help("Open Listen Settings to connect a calendar")
-                }
-            }
-            Divider()
-            setupRow("AI Notes & Chat", configured: notesEngineConfigured) {
-                Text(settings.notesEngine.displayName)
-            } actions: {
-                if !notesEngineConfigured {
-                    Button("Choose Engine…") {
-                        model.settingsDraft.selectedTab = .engines
-                        openSettings()
-                    }
-                    .help("Open Engines settings to configure AI notes and chat")
-                }
-            }
+        return HStack(spacing: 8) {
+            Image(systemName: "checkmark.circle.fill")
+                .foregroundStyle(.green)
+                .accessibilityHidden(true)
+            Text(summary)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .help(summary)
+            Spacer()
+            SettingsLink { Text("Settings…") }
+                .buttonStyle(.borderless)
+                .controlSize(.small)
         }
         .font(.callout)
-        .controlSize(.small)
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .frame(maxWidth: 480)
-        .background(.quaternary.opacity(0.28), in: RoundedRectangle(cornerRadius: 12))
-        .overlay {
-            RoundedRectangle(cornerRadius: 12)
-                .strokeBorder(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 0.5)
-                .allowsHitTesting(false)
+    }
+
+    private func homeCard<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 0, content: content)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.quaternary.opacity(0.28), in: RoundedRectangle(cornerRadius: 12))
+            .overlay {
+                RoundedRectangle(cornerRadius: 12)
+                    .strokeBorder(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            }
+    }
+
+    private func openCalendarSettings() {
+        model.settingsDraft.selectedTab = .calendars
+        openSettings()
+    }
+
+    private func setupChecklist(calendarCount: Int) -> some View {
+        let settings = model.settings
+        let transcriptionReady = model.transcriptionReady
+        let transcriptionStatus = settings.speechEngine == .parakeet ? settings.speechEngine.displayName : "AssemblyAI configured"
+        let dictationWarning = model.dictationHotkeyWarning
+        let notesEngineConfigured = model.notesEngineConfigured
+
+        return homeCard {
+            VStack(alignment: .leading, spacing: 0) {
+                Text("Setup")
+                    .font(.headline)
+                    .padding(.bottom, 4)
+                setupRow("Meeting Transcription", configured: transcriptionReady, required: true) {
+                    Text(transcriptionReady ? transcriptionStatus : "Add an AssemblyAI key or use on-device mode")
+                } actions: {
+                    if !transcriptionReady {
+                        SettingsLink { Text("Add Key…") }
+                            .help("Open Listen Settings to add an AssemblyAI key")
+                        Button("Use On-Device", action: model.useLocalParakeet)
+                            .help("Use Parakeet Ultra for on-device transcription")
+                    }
+                }
+                Divider()
+                setupRow("Dictation", configured: model.dictationReady, warning: dictationWarning != nil) {
+                    Text(dictationWarning ?? (model.dictationReady
+                        ? settings.dictationShortcut.displayName : "Optional · Global shortcut off"))
+                } actions: {
+                    if !model.dictationReady {
+                        Button("Set Up…") {
+                            model.settingsDraft.selectedTab = .dictation
+                            openSettings()
+                        }
+                        .help("Open Listen Settings to configure dictation")
+                    }
+                }
+                Divider()
+                setupRow("Calendars", configured: calendarCount > 0) {
+                    if calendarCount > 0 { Text("\(calendarCount) connected") }
+                    else { Text("Optional · Auto-detect meetings") }
+                } actions: {
+                    if calendarCount == 0 {
+                        Button("Connect…", action: openCalendarSettings)
+                            .help("Open Listen Settings to connect a calendar")
+                    }
+                }
+                Divider()
+                setupRow("AI Notes & Chat", configured: notesEngineConfigured) {
+                    Text(settings.notesEngine.displayName)
+                } actions: {
+                    if !notesEngineConfigured {
+                        Button("Choose Engine…") {
+                            model.settingsDraft.selectedTab = .engines
+                            openSettings()
+                        }
+                        .help("Open Engines settings to configure AI notes and chat")
+                    }
+                }
+            }
+            .font(.callout)
+            .controlSize(.small)
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
         }
     }
 
