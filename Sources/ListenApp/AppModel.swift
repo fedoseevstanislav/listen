@@ -14,6 +14,11 @@ enum InspectorTab: Hashable {
     case transcript, chat
 }
 
+enum SidebarSelection: Hashable {
+    case home
+    case meeting(MeetingID)
+}
+
 @MainActor @Observable
 final class SettingsDraft {
     var selectedTab: SettingsTab = .general
@@ -204,14 +209,23 @@ final class AppModel {
     var pendingDeleteMeeting: MeetingManifest?
     private(set) var prompt: MeetingPrompt?
     private(set) var captureState: CaptureStateMachine.State = .idle
-    var selectedID: MeetingID? {
+    var sidebarSelection: SidebarSelection = .home {
         didSet {
-            guard oldValue != selectedID else { return }
-            if let oldValue, let document = documents[oldValue] {
+            guard oldValue != sidebarSelection else { return }
+            if case .meeting(let id) = oldValue, let document = documents[id] {
                 document.audioSampleDraft = nil
                 document.dismissCitationPopover()
             }
             audioPlayer.unload()
+        }
+    }
+    var selectedID: MeetingID? {
+        get {
+            if case .meeting(let id) = sidebarSelection { return id }
+            return nil
+        }
+        set {
+            sidebarSelection = newValue.map(SidebarSelection.meeting) ?? .home
         }
     }
     let captureMode = CaptureMode.onlineSharedMic
@@ -337,6 +351,8 @@ final class AppModel {
     var isShowingTranscript: Bool { showInspector && inspectorTab == .transcript }
     var isShowingChat: Bool { showInspector && inspectorTab == .chat }
     var hasAssemblyAIKey: Bool { settings.hasAssemblyAIKey }
+    var transcriptionReady: Bool { settings.speechEngine == .parakeet || hasAssemblyAIKey }
+    var setupNeedsAttention: Bool { !transcriptionReady || dictationHotkeyWarning != nil }
     var nextEvent: CalendarEvent? { calendar.events.first { !$0.isAllDay && $0.startsAt >= Date() } }
     var meetingsFolder: URL { paths?.exportRoot ?? URL(fileURLWithPath: settings.exportFolder, isDirectory: true) }
     var promptTitle: String? { prompt.map { $0.event?.title ?? "Call detected — microphone in use" } }
