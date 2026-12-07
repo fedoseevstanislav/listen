@@ -92,6 +92,14 @@ public struct TranscriptParagraph: Identifiable, Sendable {
         endSec = turn.endSec
     }
 
+    public static func numberedTranscript(from paragraphs: [Self]) -> String {
+        paragraphs.enumerated().map { index, paragraph in
+            let seconds = max(0, Int(exactly: paragraph.startSec.rounded(.down)) ?? 0)
+            let timestamp = String(format: "%02ld:%02ld", seconds / 60, seconds % 60)
+            return "[\(index + 1)] \(paragraph.speaker) (\(timestamp)): \(paragraph.text)"
+        }.joined(separator: "\n")
+    }
+
     public static func coalescing(_ turns: [TranscriptTurn]) -> [Self] {
         var paragraphs: [Self] = []
         for turn in turns.sorted(by: { $0.startSec < $1.startSec }) {

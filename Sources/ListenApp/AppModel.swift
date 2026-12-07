@@ -46,7 +46,9 @@ final class MeetingDocument {
     var manifest: MeetingManifest
     var titleDraft: String?
     var notes: String
-    var editingNotes: Bool
+    var editingNotes: Bool {
+        didSet { if editingNotes, !oldValue { dismissCitationPopover() } }
+    }
     var hasUnsavedNotes = false
     @ObservationIgnored var notesRevision = 0
     @ObservationIgnored var recordingGeneration = 0
@@ -55,6 +57,12 @@ final class MeetingDocument {
     }
     private(set) var paragraphs: [TranscriptParagraph]
     var followLiveTranscript = true
+    private(set) var activeCitationKey: String?
+    private var citationPopoverPinned = false
+    private var hoveringCitationTriggerKey: String?
+    private var hoveringCitationPopoverKey: String?
+    @ObservationIgnored private var citationHoverTask: Task<Void, Never>?
+    var requestedTranscriptParagraphID: TranscriptParagraph.ID?
     var screenshotURLs: [URL]
     var copiedNotes = false
     var copiedTranscript = false
@@ -103,6 +111,71 @@ final class MeetingDocument {
     var transcriptForClipboard: String {
         paragraphs.map { "\($0.speaker): \($0.text)" }.joined(separator: "\n\n")
     }
+
+    func setCitationTriggerHover(key: String, hovering: Bool) {
+        if hovering {
+            hoveringCitationTriggerKey = key
+            guard !citationPopoverPinned else { return }
+            citationHoverTask?.cancel()
+            guard activeCitationKey != key else { return }
+            citationHoverTask = Task { [weak self] in
+                try? await Task.sleep(for: .milliseconds(150))
+                guard !Task.isCancelled, let self, !citationPopoverPinned,
+                      hoveringCitationTriggerKey == key else { return }
+                hoveringCitationPopoverKey = nil
+                activeCitationKey = key
+            }
+        } else if hoveringCitationTriggerKey == key {
+            hoveringCitationTriggerKey = nil
+            if let activeCitationKey { scheduleCitationClose(key: activeCitationKey, delay: .milliseconds(250)) }
+            else { citationHoverTask?.cancel() }
+        }
+    }
+
+    func setCitationPopoverHover(key: String, hovering: Bool) {
+        if hovering, activeCitationKey == key {
+            hoveringCitationPopoverKey = key
+            if hoveringCitationTriggerKey == nil || hoveringCitationTriggerKey == key {
+                citationHoverTask?.cancel()
+            }
+        } else if !hovering, hoveringCitationPopoverKey == key {
+            hoveringCitationPopoverKey = nil
+            if hoveringCitationTriggerKey == nil, activeCitationKey == key {
+                scheduleCitationClose(key: key, delay: .milliseconds(200))
+            }
+        }
+    }
+
+    func toggleCitationPin(key: String) {
+        if activeCitationKey == key, citationPopoverPinned {
+            dismissCitationPopover()
+        } else {
+            citationHoverTask?.cancel()
+            if activeCitationKey != key { hoveringCitationPopoverKey = nil }
+            activeCitationKey = key
+            citationPopoverPinned = true
+        }
+    }
+
+    func dismissCitationPopover() {
+        citationHoverTask?.cancel()
+        citationHoverTask = nil
+        activeCitationKey = nil
+        citationPopoverPinned = false
+        hoveringCitationTriggerKey = nil
+        hoveringCitationPopoverKey = nil
+    }
+
+    private func scheduleCitationClose(key: String, delay: Duration) {
+        citationHoverTask?.cancel()
+        guard !citationPopoverPinned else { return }
+        citationHoverTask = Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled, let self, activeCitationKey == key, !citationPopoverPinned,
+                  hoveringCitationTriggerKey != key, hoveringCitationPopoverKey != key else { return }
+            dismissCitationPopover()
+        }
+    }
 }
 
 struct MeetingSearchRequest: Equatable {
@@ -128,7 +201,10 @@ final class AppModel {
     var selectedID: MeetingID? {
         didSet {
             guard oldValue != selectedID else { return }
-            if let oldValue { documents[oldValue]?.audioSampleDraft = nil }
+            if let oldValue, let document = documents[oldValue] {
+                document.audioSampleDraft = nil
+                document.dismissCitationPopover()
+            }
             audioPlayer.unload()
         }
     }
@@ -1338,7 +1414,8 @@ final class AppModel {
         let recordingGeneration = document.recordingGeneration
         let privacyMode = document.manifest.privacyMode
         let localEndpoint = usesLocalLLM(forPrivacyMode: privacyMode) ? settings.localLLMEndpoint : nil
-        let transcript = document.transcript
+        let transcript = document.paragraphs.isEmpty ? document.transcript
+            : TranscriptParagraph.numberedTranscript(from: document.paragraphs)
         let title = document.manifest.title
         let template = settings.defaultEnhanceTemplate
         let generation = Task {
@@ -1365,6 +1442,7 @@ final class AppModel {
                 return
             }
             document.previousNotesBeforeEnhance = original
+            document.dismissCitationPopover()
             setNotes(updated, in: document)
             document.editingNotes = false
             do { try await flushNotes(in: document) }
@@ -1380,7 +1458,8 @@ final class AppModel {
 
     func copyNotes(in document: MeetingDocument) {
         guard !document.notes.isEmpty else { return }
-        copyToPasteboard(document.notes, confirmed: \.copiedNotes, in: document)
+        let notes = NotesMarkdown.strippingCitations(from: document.notes, maxIndex: document.paragraphs.count)
+        copyToPasteboard(notes, confirmed: \.copiedNotes, in: document)
     }
 
     func copyTranscript(in document: MeetingDocument) {
