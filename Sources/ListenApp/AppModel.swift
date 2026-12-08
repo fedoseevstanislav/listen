@@ -53,6 +53,11 @@ enum NewMeetingPersonAction {
 
 @MainActor @Observable
 final class MeetingDocument {
+    struct ChatActionFeedback: Equatable {
+        let index: Int
+        let id = UUID()
+    }
+
     var manifest: MeetingManifest
     var titleDraft: String?
     var notes: String
@@ -79,6 +84,8 @@ final class MeetingDocument {
     var chat: [ChatMessage] = []
     var chatQuestion = ""
     var asking = false
+    var copiedChatMessage: ChatActionFeedback?
+    var addedChatMessage: ChatActionFeedback?
     var enhancementTask: Task<String, any Error>?
     var enhancing: Bool { enhancementTask != nil }
     var suggestingTitle = false
@@ -120,6 +127,22 @@ final class MeetingDocument {
 
     var transcriptForClipboard: String {
         paragraphs.map { "\($0.speaker): \($0.text)" }.joined(separator: "\n\n")
+    }
+
+    func clearChat() {
+        chat.removeAll()
+        copiedChatMessage = nil
+        addedChatMessage = nil
+    }
+
+    func showChatFeedback(at index: Int, in keyPath: ReferenceWritableKeyPath<MeetingDocument, ChatActionFeedback?>) {
+        let feedback = ChatActionFeedback(index: index)
+        self[keyPath: keyPath] = feedback
+        Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(1_500))
+            guard let self, self[keyPath: keyPath] == feedback else { return }
+            self[keyPath: keyPath] = nil
+        }
     }
 
     func setCitationTriggerHover(key: String, hovering: Bool) {
@@ -1546,6 +1569,15 @@ final class AppModel {
         scheduleNoteSave(document, debounced: true)
     }
 
+    @discardableResult
+    func appendChatAnswerToNotes(_ content: String, in document: MeetingDocument) -> Bool {
+        let answer = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !answer.isEmpty, canEditNotes(in: document), !document.enhancing else { return false }
+        let updated = document.notes.isEmpty ? answer : document.notes + "\n\n" + answer
+        editNotes(updated, in: document)
+        return true
+    }
+
     func toggleNoteTask(atLine lineIndex: Int, in document: MeetingDocument) {
         guard canEditNotes(in: document), !document.enhancing else { return }
         let updated = NotesMarkdown.togglingTask(atLine: lineIndex, in: document.notes)
@@ -1761,16 +1793,26 @@ final class AppModel {
         copyToPasteboard(document.transcriptForClipboard, confirmed: \.copiedTranscript, in: document)
     }
 
+    @discardableResult
+    func copyChatMessage(_ content: String) -> Bool {
+        let message = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !message.isEmpty && writeToPasteboard(message)
+    }
+
     private func copyToPasteboard(_ text: String, confirmed: ReferenceWritableKeyPath<MeetingDocument, Bool>,
                                   in document: MeetingDocument) {
-        guard !document[keyPath: confirmed] else { return }
-        NSPasteboard.general.clearContents()
-        guard NSPasteboard.general.setString(text, forType: .string) else { return }
+        guard !document[keyPath: confirmed], writeToPasteboard(text) else { return }
         document[keyPath: confirmed] = true
         Task {
             try? await Task.sleep(for: .milliseconds(1_500))
             document[keyPath: confirmed] = false
         }
+    }
+
+    private func writeToPasteboard(_ text: String) -> Bool {
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        return pasteboard.setString(text, forType: .string)
     }
 
     func restoreOriginalNotes(in document: MeetingDocument) {

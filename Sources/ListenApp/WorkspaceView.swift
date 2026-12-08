@@ -150,7 +150,7 @@ struct WorkspaceView: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 }
             }
-            .inspectorColumnWidth(min: 280, ideal: 340, max: 480)
+            .inspectorColumnWidth(min: 320, ideal: 400, max: 560)
         }
     }
 
@@ -232,6 +232,7 @@ struct WorkspaceView: View {
                     }
                 }
             }
+            .collapsible(false)
         }
         .workspaceSidebar(search: $model.meetingSearchQuery)
         .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -1470,7 +1471,7 @@ private struct TranscriptChat: View {
                 Text("Chat with Transcript").font(.headline)
                 Spacer()
                 if !document.chat.isEmpty {
-                    Button("Clear") { document.chat.removeAll() }
+                    Button("Clear", action: document.clearChat)
                         .buttonStyle(.borderless)
                         .controlSize(.small)
                         .help("Clear this meeting’s chat")
@@ -1485,60 +1486,210 @@ private struct TranscriptChat: View {
                     model.settingsDraft.selectedTab = .engines
                     openSettings()
                 }
+                Spacer(minLength: 0)
             } else {
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 12) {
-                            ForEach(Array(document.chat.enumerated()), id: \.offset) { index, message in
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(message.role == .user ? "You" : "Listen").font(.caption.weight(.semibold))
-                                    messageText(message.content).textSelection(.enabled)
-                                }
-                                .id(index)
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    }
-                    .onChange(of: document.chat.count, initial: true) { _, count in
-                        if count > 0 { proxy.scrollTo(count - 1, anchor: .bottom) }
-                    }
+                thread
+                if !document.asking {
+                    let recipes = matchingRecipes
+                    if !recipes.isEmpty { recipePopup(recipes) }
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                if !matchingRecipes.isEmpty && !document.asking {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 4) {
-                            ForEach(matchingRecipes) { recipe in
-                                Button { send(recipe.prompt) } label: {
-                                    HStack(spacing: 8) {
-                                        Text(recipe.slash).font(.caption.monospaced())
-                                        Text(recipe.title).foregroundStyle(.secondary)
-                                        Spacer()
-                                    }
-                                }
-                                .buttonStyle(.plain)
-                                .help(recipe.prompt)
-                            }
-                        }
-                    }
-                    .frame(height: CGFloat(min(matchingRecipes.count, 5) * 22))
-                }
-                HStack {
-                    TextField("Ask about this meeting", text: $document.chatQuestion,
-                              prompt: Text("Ask or type / for recipes"))
-                        .onSubmit(send)
-                        .help("Enter a question about this meeting")
-                    if document.asking { ProgressView().controlSize(.small) }
-                    Button("Send", action: send)
-                        .disabled(document.asking || document.chatQuestion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        .help(document.asking ? "Wait for the current answer" : "Send your question about this meeting")
-                }
+                composer
             }
         }
         .padding(16)
     }
 
+    private var thread: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    if document.chat.isEmpty && !document.asking {
+                        starters
+                    }
+                    ForEach(Array(document.chat.enumerated()), id: \.offset) { index, message in
+                        if message.role == .user {
+                            userBubble(message.content).id(index)
+                        } else {
+                            assistantCard(message.content, at: index).id(index)
+                        }
+                    }
+                    if document.asking {
+                        HStack(spacing: 8) {
+                            ProgressView().controlSize(.small)
+                            Text("Thinking…").font(.callout).foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(.quaternary.opacity(0.28), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .id("chat-thinking")
+                    }
+                }
+                .padding(.vertical, 2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .onChange(of: document.chat.count, initial: true) { scrollToLatest(using: proxy) }
+            .onChange(of: document.asking) { scrollToLatest(using: proxy) }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var starters: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Image(systemName: "sparkles")
+                .foregroundStyle(Color.accentColor)
+                .accessibilityHidden(true)
+            Text("Ask about this meeting").font(.headline)
+            Text("Get a quick summary, pull out decisions, or ask anything from the transcript.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            ForEach(model.chatRecipes.prefix(5)) { recipe in
+                Button { send(recipe.prompt) } label: {
+                    HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(recipe.title).font(.callout.weight(.medium))
+                            Text(recipe.slash).font(.caption.monospaced()).foregroundStyle(.secondary)
+                        }
+                        Spacer(minLength: 8)
+                        Image(systemName: "arrow.up.right")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background { panelBackground(cornerRadius: 10, opacity: 0.32) }
+                    .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .help(recipe.prompt)
+            }
+        }
+        .padding(.top, 6)
+    }
+
+    private func userBubble(_ content: String) -> some View {
+        HStack {
+            Spacer(minLength: 36)
+            Text(content)
+                .textSelection(.enabled)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(Color.accentColor.opacity(0.14), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        }
+    }
+
+    private func assistantCard(_ content: String, at index: Int) -> some View {
+        let copied = document.copiedChatMessage?.index == index
+        let added = document.addedChatMessage?.index == index
+        return VStack(alignment: .leading, spacing: 8) {
+            Text("Listen").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+            messageText(content).lineSpacing(3).textSelection(.enabled)
+            HStack(spacing: 12) {
+                Button(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc") {
+                    if model.copyChatMessage(content) { document.showChatFeedback(at: index, in: \.copiedChatMessage) }
+                }
+                Button(added ? "Added" : "Add to Notes", systemImage: added ? "checkmark" : "plus") {
+                    if model.appendChatAnswerToNotes(content, in: document) {
+                        document.showChatFeedback(at: index, in: \.addedChatMessage)
+                    }
+                }
+                .disabled(!model.canEditNotes(in: document) || document.enhancing)
+            }
+            .buttonStyle(.borderless)
+            .labelStyle(.titleAndIcon)
+            .controlSize(.small)
+            .foregroundStyle(.secondary)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.quaternary.opacity(0.28), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    private func scrollToLatest(using proxy: ScrollViewProxy) {
+        if document.asking {
+            proxy.scrollTo("chat-thinking", anchor: .bottom)
+        } else if !document.chat.isEmpty {
+            proxy.scrollTo(document.chat.count - 1, anchor: .bottom)
+        }
+    }
+
     private var matchingRecipes: [ChatRecipe] {
         ChatRecipeStore.matching(query: document.chatQuestion, among: model.chatRecipes)
+    }
+
+    private func recipePopup(_ recipes: [ChatRecipe]) -> some View {
+        let rowHeight: CGFloat = 30
+        return ScrollView {
+            VStack(alignment: .leading, spacing: 0) {
+                ForEach(recipes) { recipe in
+                    Button { send(recipe.prompt) } label: {
+                        HStack(spacing: 8) {
+                            Text(recipe.slash).font(.caption.monospaced())
+                            Text(recipe.title).font(.callout).foregroundStyle(.secondary)
+                        }
+                        .lineLimit(1)
+                        .padding(.horizontal, 10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .frame(height: rowHeight)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(recipe.prompt)
+                }
+            }
+        }
+        .frame(height: CGFloat(min(recipes.count, 5)) * rowHeight)
+        .padding(4)
+        .background { panelBackground(cornerRadius: 10, opacity: 0.32) }
+    }
+
+    private var composer: some View {
+        let canSend = !document.asking && !document.chatQuestion.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return VStack(alignment: .leading, spacing: 6) {
+            TextField("Ask about this meeting", text: $document.chatQuestion,
+                      prompt: Text("Ask anything or type / for recipes…"), axis: .vertical)
+                .textFieldStyle(.plain)
+                .lineLimit(1...5)
+                .onSubmit(send)
+
+            HStack {
+                Menu {
+                    ForEach(model.chatRecipes) { recipe in
+                        Button(recipe.title) { send(recipe.prompt) }
+                    }
+                } label: {
+                    Label("Recipes", systemImage: "slash.circle").labelStyle(.iconOnly)
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .disabled(document.asking || model.chatRecipes.isEmpty)
+                .help("Run a chat recipe")
+
+                Spacer()
+
+                Button(action: send) {
+                    Image(systemName: "arrow.up.circle.fill").font(.title2)
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(canSend ? Color.accentColor : Color.secondary.opacity(0.5))
+                .disabled(!canSend)
+                .accessibilityLabel("Send")
+                .help(document.asking ? "Wait for the current answer" : "Send your question about this meeting")
+            }
+        }
+        .padding(10)
+        .background { panelBackground(cornerRadius: 12, opacity: 0.28) }
+    }
+
+    private func panelBackground(cornerRadius: CGFloat, opacity: Double) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        return shape.fill(.quaternary.opacity(opacity))
+            .overlay { shape.strokeBorder(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 0.5) }
+            .allowsHitTesting(false)
     }
 
     private func messageText(_ content: String) -> Text {
