@@ -22,6 +22,9 @@ struct SettingsView: View {
                     Toggle("Multiple people share this Mac’s microphone", isOn: $settings.sharedMicrophoneRoom)
                     Text("Off (recommended): your microphone is always labeled Me. Turn on only when two or more people share the same Mac microphone in one room.")
                         .font(.caption).foregroundStyle(.secondary)
+                    Toggle("Auto-stop when conference call ends", isOn: $settings.autoStopOnCallEnd)
+                    Text("Detects when Zoom, Google Meet, Teams, FaceTime, Webex, or Slack calls end and stops recording after a short countdown.")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
                 Section("Meetings Folder") {
                     Text(model.meetingsFolder.path)
