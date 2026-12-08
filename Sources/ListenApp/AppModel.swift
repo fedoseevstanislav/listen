@@ -217,7 +217,7 @@ struct MeetingSearchRequest: Equatable {
 }
 
 @MainActor @Observable
-final class AppModel {
+final class AppModel: ObservableObject {
     let settings: AppSettings
     let settingsDraft: SettingsDraft
     let calendar: CalendarController
@@ -230,8 +230,8 @@ final class AppModel {
     var meetingSearchQuery = ""
     private var searchedMeetings: (request: MeetingSearchRequest, ids: Set<MeetingID>)?
     var pendingDeleteMeeting: MeetingManifest?
-    private(set) var prompt: MeetingPrompt?
-    private(set) var captureState: CaptureStateMachine.State = .idle
+    private(set) var prompt: MeetingPrompt? { didSet { syncMeetingOverlay() } }
+    private(set) var captureState: CaptureStateMachine.State = .idle { didSet { syncMeetingOverlay() } }
     var sidebarSelection: SidebarSelection = .home {
         didSet {
             guard oldValue != sidebarSelection else { return }
@@ -278,9 +278,11 @@ final class AppModel {
     var canStartRecording: Bool { storageReady && !isQuitting && !isRecording && !changingRecording }
     private(set) var changingRecording = false
     private(set) var finalizingMeetingIDs: Set<MeetingID> = []
-    private(set) var isPaused = false
+    private(set) var isPaused = false { didSet { syncMeetingOverlay() } }
     private(set) var activeCall: ActiveConferenceCall?
-    private(set) var callEndCountdown: (appName: String, secondsRemaining: Int)?
+    private(set) var callEndCountdown: (appName: String, secondsRemaining: Int)? {
+        didSet { syncMeetingOverlay() }
+    }
     private(set) var recordingWaveformLevels: [Double] = Array(repeating: 0, count: 7)
     private(set) var recordingWaveLevel: Double = 0
     private(set) var recordingElapsedSec: Double = 0
@@ -306,6 +308,9 @@ final class AppModel {
     @ObservationIgnored private var dictationLevels: Task<Void, Never>?
     @ObservationIgnored private var dictationHUDPrivacy = false
     private let dictationHUD = DictationHUDController()
+    private let meetingOverlay = MeetingOverlayController()
+    @ObservationIgnored var openWorkspaceAction: (@MainActor () -> Void)?
+    @ObservationIgnored weak var workspaceWindow: NSWindow?
     @ObservationIgnored private var dictationCommand: Task<Void, Never>?
     @ObservationIgnored private var dictationPolishTask: Task<String, Never>?
     @ObservationIgnored private let dictationEditObserver = DictationEditObserver()
@@ -332,7 +337,7 @@ final class AppModel {
     private var engine: AudioCaptureEngine?
     private var documents: [MeetingID: MeetingDocument] = [:]
     private var deletingMeetingIDs: Set<MeetingID> = []
-    private var activeID: MeetingID?
+    private var activeID: MeetingID? { didSet { syncMeetingOverlay() } }
     @ObservationIgnored private var detector: CallDetector?
     @ObservationIgnored private var callEndMonitor = CallEndMonitor()
     @ObservationIgnored private var callEndTask: Task<Void, Never>?
@@ -364,6 +369,8 @@ final class AppModel {
         calendar = CalendarController(settings: settings)
         privacyMode = settings.defaultPrivacy
         settings.onAutoStopDisabled = { [weak self] in self?.clearCallEndCountdown() }
+        settings.onOverlayPreferenceChanged = { [weak self] in self?.syncMeetingOverlay() }
+        settings.onAutoStartEnabled = { [weak self] in self?.scheduleTriggers() }
         settings.onDictationLearningDisabled = { [weak self] in self?.cancelDictationLearning() }
     }
 
@@ -393,6 +400,10 @@ final class AppModel {
         if let event = prompt.event { return event.title }
         if let appName = activeCall?.appName { return "\(appName) call detected" }
         return "Call detected — microphone in use"
+    }
+
+    private func syncMeetingOverlay() {
+        meetingOverlay.sync(with: self)
     }
 
     func isFinalizing(_ id: MeetingID) -> Bool { finalizingMeetingIDs.contains(id) }
@@ -584,7 +595,11 @@ final class AppModel {
 
     private func updateDictationState(_ state: DictationController.State, controller: DictationController,
                                       audio: AudioEngineDictationCapturer) {
+        let wasDictating = isDictating
         dictationState = state
+        if wasDictating, !isDictating, settings.autoStartOnCall, detector?.isActive == true {
+            scheduleTriggers()
+        }
         dictationLevels?.cancel()
         dictationLevels = nil
         if case .error(let message) = state { dictationError = message }
@@ -730,6 +745,7 @@ final class AppModel {
             defer {
                 configuringStorage = false
                 changingRecording = false
+                scheduleTriggers()
             }
             do { try await flushDirtyNotes() }
             catch {
@@ -739,7 +755,6 @@ final class AppModel {
             await configureStorage(updated)
             settings.exportFolder = updated.exportRoot.path
             exportError = nil
-            scheduleTriggers()
             await sweepArchives()
         } catch {
             exportError = exportMessage(error)
@@ -960,6 +975,16 @@ final class AppModel {
         selectedID = activeID
     }
 
+    func openActiveRecordingInWorkspace() {
+        selectRecordingMeeting()
+        NSApp.activate(ignoringOtherApps: true)
+        openWorkspaceAction?()
+        if let window = workspaceWindow, window.isVisible || window.isMiniaturized {
+            if window.isMiniaturized { window.deminiaturize(nil) }
+            window.makeKeyAndOrderFront(nil)
+        }
+    }
+
     var meetingSearchRequest: MeetingSearchRequest? {
         let query = meetingSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else { return nil }
@@ -1058,7 +1083,7 @@ final class AppModel {
         else { await pauseRecording() }
     }
 
-    func startRecording(calendarEvent: CalendarEvent) async {
+    func startMeeting(from calendarEvent: CalendarEvent?) async {
         await beginRecording(privacy: privacyMode, calendarEvent: calendarEvent)
     }
 
@@ -1234,7 +1259,7 @@ final class AppModel {
     }
 
     private func clearCallEndCountdown() {
-        callEndMonitor.cancelPendingEnd()
+        callEndMonitor.suspendObservation()
         callEndCountdown = nil
     }
 
@@ -1489,6 +1514,7 @@ final class AppModel {
     }
 
     func dismissPrompt() async {
+        guard !isRecording, !changingRecording else { return }
         await engine?.dismissPrompt()
         prompt = nil
         captureState = .idle
@@ -1636,6 +1662,7 @@ final class AppModel {
 
     func beginQuitting() {
         isQuitting = true
+        meetingOverlay.hide()
         cancelDictationLearning()
         dictationPolishTask?.cancel()
         for document in documents.values { cancelEnhancement(in: document) }
@@ -1643,6 +1670,7 @@ final class AppModel {
     }
 
     func prepareToQuit() async throws {
+        meetingOverlay.hide()
         // A capture transition may already be in progress when Quit is requested.
         while changingRecording { try await Task.sleep(for: .milliseconds(25)) }
         if isRecording { await stop() }
@@ -1652,6 +1680,8 @@ final class AppModel {
     func cancelQuitting(message: String) {
         isQuitting = false
         error = message
+        scheduleTriggers()
+        syncMeetingOverlay()
     }
 
     func refreshLocalModels() async {
@@ -2456,7 +2486,12 @@ final class AppModel {
         }
     }
 
+    private var isDictating: Bool {
+        dictationState == .listening || dictationState == .transcribing
+    }
+
     private func scheduleTriggers() {
+        guard !isQuitting else { return }
         triggerRevision += 1
         let revision = triggerRevision
         triggerDeadline?.cancel()
@@ -2465,14 +2500,25 @@ final class AppModel {
             let now = Date()
             let newPrompt = await engine.updateTriggers(events: calendar.events, callActive: detector?.isActive ?? false,
                                                         at: now)
-            guard !Task.isCancelled, revision == triggerRevision, !isRecording else { return }
+            let handledCall = await engine.hasHandledCall
+            guard !Task.isCancelled, revision == triggerRevision, !isQuitting, !isRecording else { return }
             prompt = newPrompt
             if !changingRecording { captureState = newPrompt == nil ? .idle : .armed }
-            let lead = calendar.events.filter { !$0.isAllDay }.map { $0.startsAt.addingTimeInterval(-60) }
-            let deadlines = lead + [newPrompt?.expiresAt].compactMap { $0 }
-            guard let next = deadlines.filter({ $0 > now }).min() else { return }
-            do { try await Task.sleep(for: .seconds(max(0, next.timeIntervalSinceNow))) } catch { return }
-            scheduleTriggers()
+
+            var deadlines = calendar.events.filter { !$0.isAllDay }.map { $0.startsAt.addingTimeInterval(-60) }
+            if let newPrompt, newPrompt.event != nil { deadlines.append(newPrompt.expiresAt) }
+            triggerDeadline = nil
+            if let next = deadlines.filter({ $0 > now }).min() {
+                triggerDeadline = Task { [weak self] in
+                    do { try await Task.sleep(for: .seconds(max(0, next.timeIntervalSinceNow))) } catch { return }
+                    self?.scheduleTriggers()
+                }
+            }
+            // A different calendar occurrence can prompt during a call we've already handled.
+            if settings.autoStartOnCall, detector?.isActive == true, !handledCall, let newPrompt,
+               canStartRecording, !isDictating {
+                await beginRecording(privacy: privacyMode, calendarEvent: newPrompt.event)
+            }
         }
     }
 }

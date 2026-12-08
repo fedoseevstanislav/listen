@@ -95,23 +95,33 @@ public struct CallEndMonitor: Equatable, Sendable {
 
     public let graceDuration: TimeInterval
     public let countdownDuration: TimeInterval
+    public let genericCallArmDuration: TimeInterval
     public private(set) var observedCallApp: String?
     public private(set) var suppressed = false
     private var endedSince: Date?
+    private var genericCallSince: Date?
 
-    public init(graceDuration: TimeInterval = 10, countdownDuration: TimeInterval = 10) {
+    public init(graceDuration: TimeInterval = 10, countdownDuration: TimeInterval = 10,
+                genericCallArmDuration: TimeInterval = 15) {
         self.graceDuration = graceDuration
         self.countdownDuration = countdownDuration
+        self.genericCallArmDuration = genericCallArmDuration
     }
 
     public mutating func reset() {
         observedCallApp = nil
+        genericCallSince = nil
         cancelPendingEnd()
         suppressed = false
     }
 
     public mutating func cancelPendingEnd() {
         endedSince = nil
+    }
+
+    public mutating func suspendObservation() {
+        genericCallSince = nil
+        cancelPendingEnd()
     }
 
     public mutating func suppressForCurrentRecording() {
@@ -121,11 +131,20 @@ public struct CallEndMonitor: Equatable, Sendable {
 
     public mutating func update(activeCall: ActiveConferenceCall?, at now: Date) -> Action {
         if let call = activeCall {
-            // Browser input alone may be unrelated to a meeting, or a meeting title may have disappeared.
-            if call.isIdentified { observedCallApp = call.appName }
+            if call.isIdentified {
+                observedCallApp = call.appName
+                genericCallSince = nil
+            } else if observedCallApp == nil {
+                let since = genericCallSince ?? now
+                genericCallSince = since
+                if now.timeIntervalSince(since) >= genericCallArmDuration {
+                    observedCallApp = call.appName
+                }
+            }
             cancelPendingEnd()
             return .none
         }
+        genericCallSince = nil
         guard !suppressed, let appName = observedCallApp else { return .none }
         guard let endedSince else {
             self.endedSince = now
@@ -150,7 +169,7 @@ public struct MeetingTriggerCoordinator: Sendable {
     public let leadWindow: TimeInterval
     public private(set) var prompt: MeetingPrompt?
     private var handledEvents: [String: Date] = [:]
-    private var handledCall = false
+    private(set) var handledCall = false
 
     public init(leadWindow: TimeInterval = 60) {
         self.leadWindow = max(0, leadWindow)
@@ -170,7 +189,7 @@ public struct MeetingTriggerCoordinator: Sendable {
                     prompt = nil
                 }
             }
-            if let expiresAt = prompt?.expiresAt, date >= expiresAt { consumePrompt() }
+            if let updated = prompt, updated.event != nil, date >= updated.expiresAt { consumePrompt() }
             if prompt == nil || (armed.event == nil && !callActive) {
                 machine.handle(.promptTimeout)
                 prompt = nil
@@ -183,7 +202,7 @@ public struct MeetingTriggerCoordinator: Sendable {
         if let event {
             prompt = MeetingPrompt(event: event, expiresAt: event.endsAt)
         } else if callActive, !handledCall {
-            prompt = MeetingPrompt(event: nil, expiresAt: date.addingTimeInterval(60))
+            prompt = MeetingPrompt(event: nil, expiresAt: .distantFuture)
         }
         if prompt != nil { machine.handle(.trigger) }
         return prompt

@@ -199,6 +199,8 @@ public actor AudioCaptureEngine {
         triggers.update(events: events, callActive: callActive, machine: &machine, at: date)
     }
 
+    public var hasHandledCall: Bool { triggers.handledCall }
+
     public func dismissPrompt() {
         triggers.dismiss(machine: &machine)
     }
