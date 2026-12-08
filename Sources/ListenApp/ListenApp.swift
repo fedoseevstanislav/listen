@@ -133,20 +133,21 @@ private final class ListenAppDelegate: NSObject, NSApplicationDelegate {
         guard quitRequest == nil else { return .terminateLater }
         guard let model else { return .terminateNow }
         model.beginQuitting()
-        guard model.hasDirtyNotes else { return .terminateNow }
+        guard model.needsQuitPreparation else { return .terminateNow }
 
         let request = UUID()
         quitRequest = request
         Task {
             do {
+                try await model.prepareToQuit()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+                    self?.finishQuit(sender, request: request, error: "Listen is still saving your notes. Try quitting again.")
+                }
                 try await model.flushDirtyNotes()
                 finishQuit(sender, request: request)
             } catch {
                 finishQuit(sender, request: request, error: "Listen could not save your notes before quitting.")
             }
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
-            self?.finishQuit(sender, request: request, error: "Listen is still saving your notes. Try quitting again.")
         }
         return .terminateLater
     }

@@ -254,6 +254,7 @@ final class AppModel {
     private(set) var isQuitting = false
     var canStartRecording: Bool { storageReady && !isQuitting && !isRecording && !changingRecording }
     private(set) var changingRecording = false
+    private(set) var finalizingMeetingIDs: Set<MeetingID> = []
     private(set) var isPaused = false
     private(set) var recordingWaveformLevels: [Double] = Array(repeating: 0, count: 7)
     private(set) var recordingWaveLevel: Double = 0
@@ -318,12 +319,14 @@ final class AppModel {
     @ObservationIgnored private var recordingSpeakerResolver: HybridSpeakerResolver?
     @ObservationIgnored private var liveSpeakerSequence = 0
     @ObservationIgnored private var transcriber: Task<ArchiveTranscriber, any Error>?
+    @ObservationIgnored private var finalizingTasks: [MeetingID: Task<Void, Never>] = [:]
     @ObservationIgnored private var triggerDeadline: Task<Void, Never>?
     @ObservationIgnored private var retentionTask: Task<Void, Never>?
     @ObservationIgnored private var noteWrites: [MeetingID: Task<Void, any Error>] = [:]
     @ObservationIgnored private var titleWrites: [MeetingID: Task<Void, Never>] = [:]
     @ObservationIgnored private var started = false
     @ObservationIgnored private var triggerRevision = 0
+    @ObservationIgnored private var meetingListRevision = 0
 
     init() {
         let settings = AppSettings()
@@ -357,6 +360,8 @@ final class AppModel {
     var nextEvent: CalendarEvent? { calendar.events.first { !$0.isAllDay && $0.startsAt >= Date() } }
     var meetingsFolder: URL { paths?.exportRoot ?? URL(fileURLWithPath: settings.exportFolder, isDirectory: true) }
     var promptTitle: String? { prompt.map { $0.event?.title ?? "Call detected — microphone in use" } }
+
+    func isFinalizing(_ id: MeetingID) -> Bool { finalizingMeetingIDs.contains(id) }
 
     func toggleInspector(_ tab: InspectorTab) {
         if showInspector && inspectorTab == tab {
@@ -667,6 +672,10 @@ final class AppModel {
     }
 
     func changeExport(_ value: String) async {
+        guard finalizingMeetingIDs.isEmpty else {
+            exportError = "Wait for meetings to finish transcribing before changing the Meetings Folder."
+            return
+        }
         guard !configuringStorage, !isRecording, !changingRecording, !isQuitting else { return }
         if recordingVoiceSample {
             exportError = "Finish recording the voice sample before changing the Meetings Folder."
@@ -963,7 +972,8 @@ final class AppModel {
     }
 
     func canDeleteMeeting(_ manifest: MeetingManifest) -> Bool {
-        activeID != manifest.meetingID && !changingRecording && !deletingMeetingIDs.contains(manifest.meetingID)
+        activeID != manifest.meetingID && !changingRecording && !isFinalizing(manifest.meetingID)
+            && !deletingMeetingIDs.contains(manifest.meetingID)
     }
 
     func deleteMeeting(_ manifest: MeetingManifest) async {
@@ -1016,9 +1026,10 @@ final class AppModel {
     }
 
     func continueMeeting(_ document: MeetingDocument) async {
-        guard document.manifest.endedAt != nil, !document.reanalyzing, !document.editingSpeaker, !document.savingVoiceSample,
-              !deletingMeetingIDs.contains(document.manifest.meetingID),
-              documents[document.manifest.meetingID] === document else { return }
+        let id = document.manifest.meetingID
+        guard canStartRecording, !isFinalizing(id), document.manifest.endedAt != nil,
+              !document.reanalyzing, !document.editingSpeaker, !document.savingVoiceSample,
+              !deletingMeetingIDs.contains(id), documents[id] === document else { return }
         await beginRecording(privacy: document.manifest.privacyMode, continuing: document)
     }
 
@@ -1055,7 +1066,7 @@ final class AppModel {
                 let pendingTitle = titleWrites.removeValue(forKey: id)
                 pendingTitle?.cancel()
                 await pendingTitle?.value
-                await persistTitle(existing, submitting: true)
+                await persistTitle(existing, submitting: true, store: store)
                 try await flushNotes(in: existing)
                 manifest = try await store.reopenMeeting(id: id, privacyMode: existing.manifest.privacyMode)
                 event = nil
@@ -1117,7 +1128,7 @@ final class AppModel {
             startRecordingLevels(for: id, engine: engine)
             await startScreenshots(for: document, store: store)
             let dictionary = self.dictionary
-            transcriber = Task {
+            let transcriber = Task<ArchiveTranscriber, any Error> {
                 let provider: any STTProvider
                 if let key { provider = AssemblyAIProvider(apiKey: key, keytermsPrompt: dictionary.assemblyAIKeyterms()) }
                 else {
@@ -1128,8 +1139,9 @@ final class AppModel {
                     dispatcher: STTDispatcher(provider: provider), store: store, initialOffsets: initialOffsets,
                     dictionary: dictionary)
             }
+            self.transcriber = transcriber
             pipeline = Task { [weak self] in
-                await self?.transcribeWhileRecording(document, engine: engine)
+                await self?.transcribeWhileRecording(document, engine: engine, transcriber: transcriber, store: store)
             }
             startLiveSpeakers(for: document, paths: paths)
             await refreshMeetings()
@@ -1235,7 +1247,7 @@ final class AppModel {
         guard let details = try? await store.details(for: manifest.meetingID, privacyMode: manifest.privacyMode)
         else { return }
         document.screenshotURLs = details.screenshotURLs
-        if activeID == manifest.meetingID {
+        if recordingMeetingID == manifest.meetingID {
             screenshotAccess = true
             screenshotError = nil
         }
@@ -1255,96 +1267,117 @@ final class AppModel {
     }
 
     func stop() async {
-        guard !changingRecording, let id = activeID, let document = documents[id], let engine, let store else { return }
+        guard !changingRecording, let id = activeID, let document = documents[id],
+              let engine, let store, let paths else { return }
         changingRecording = true
         captureState = .finalizing
-        audioPlayer.stop()
+
+        let stoppedPipeline = pipeline
+        pipeline = nil
+        let stoppedLiveSpeakers = liveSpeakers
+        liveSpeakers = nil
+        let stoppedTranscriber = transcriber
+        transcriber = nil
+        let stoppedResolver = recordingSpeakerResolver
+        recordingSpeakerResolver = nil
+        let stoppedContinuationStartSec = continuationStartSec
+        continuationStartSec = nil
+        let monitor = screenshotMonitor
+        screenshotMonitor = nil
         recordingLevels?.cancel()
         recordingLevels = nil
         resetRecordingWaveform()
         accumulatedElapsedSec = 0
         activeSegmentStart = nil
         isPaused = false
-        var didFinalize = false
-        defer {
-            continuationStartSec = nil
-            recordingSpeakerResolver = nil
-            pipeline = nil
-            transcriber = nil
-            activeID = nil
-            captureState = .idle
-            recordingElapsedSec = 0
-            changingRecording = false
-            scheduleTriggers()
-            if didFinalize, settings.autoEnhanceNotes, !document.transcript.isEmpty, canEnhance(document) {
-                Task {
-                    guard documents[id] === document, document.manifest.endedAt != nil,
-                          activeID != id, !deletingMeetingIDs.contains(id) else { return }
-                    await enhance(document)
-                }
-            }
-        }
-        pipeline?.cancel()
-        liveSpeakers?.cancel()
-        let monitor = screenshotMonitor
-        screenshotMonitor = nil
         manualShareOverride = false
         screenShareDetected = false
         screenshotError = nil
-        async let stoppedScreenshots: Void = monitor?.stop() ?? ()
+        audioPlayer.stop()
+
+        stoppedPipeline?.cancel()
+        stoppedLiveSpeakers?.cancel()
         let stoppedAt = Date()
         let captureMode = document.manifest.captureMode
         let zoom = self.zoom
-        async let zoomHints: [String] = captureMode == .offlineRoom ? [] : zoom.hints()
+        // Start the lookup at Stop and carry its task into the meeting's finalizer.
+        let zoomHints = Task<[String], Never> { captureMode == .offlineRoom ? [] : await zoom.hints() }
+        async let stoppedScreenshots: Void = monitor?.stop() ?? ()
         async let flushedNotes: Void = flushNotes(in: document)
-        var status: MeetingStatus = .final
-        do { status = try await engine.stop() }
+        let initialStatus: MeetingStatus
+        do { initialStatus = try await engine.stop() }
         catch {
-            status = .failed
+            initialStatus = .failed
             self.error = "Audio capture stopped unexpectedly. Listen saved the available audio."
         }
         do { try await flushedNotes }
         catch { self.error = "The notes could not be saved before finalizing the meeting." }
+        await stoppedScreenshots
         if let sweeper {
             do {
                 try await sweeper.registerExistingArchive(meetingID: id, retention: settings.retention, createdAt: stoppedAt,
-                                                         replace: continuationStartSec != nil)
+                                                         replace: stoppedContinuationStartSec != nil)
             } catch {
                 self.error = "Listen could not register the raw audio archive."
             }
         }
-        await stoppedScreenshots
-        await pipeline?.value
-        await liveSpeakers?.value
-        liveSpeakers = nil
-        do {
-            if let transcriber {
-                let worker = try await transcriber.value
-                _ = try await worker.transcribeAvailable(final: true)
+        let stoppedNotes = document.notes
+        let privacyMode = document.manifest.privacyMode
+        let speakerThreshold = settings.voiceprintMatchThreshold
+        finalizingMeetingIDs.insert(id)
+        activeID = nil
+        captureState = .idle
+        recordingElapsedSec = 0
+        changingRecording = false
+        scheduleTriggers()
+
+        finalizingTasks[id] = Task { @MainActor [weak self] in
+            guard let self else { return }
+            var didFinalize = false
+            defer {
+                finalizingTasks.removeValue(forKey: id)
+                finalizingMeetingIDs.remove(id)
+                if didFinalize, settings.autoEnhanceNotes, !document.transcript.isEmpty, canEnhance(document) {
+                    Task { [weak self] in
+                        guard let self, documents[id] === document, document.manifest.endedAt != nil,
+                              activeID != id, !isFinalizing(id), !deletingMeetingIDs.contains(id) else { return }
+                        await enhance(document)
+                    }
+                }
             }
-        } catch {
-            status = .failed
-            self.error = document.manifest.privacyMode
-                ? "On-device transcription could not finish. Listen kept the private audio and notes."
-                : "Transcription could not finish. The available audio and notes were kept."
+            await stoppedPipeline?.value
+            await stoppedLiveSpeakers?.value
+            var status = initialStatus
+            do {
+                if let stoppedTranscriber {
+                    let worker = try await stoppedTranscriber.value
+                    _ = try await worker.transcribeAvailable(final: true)
+                }
+            } catch {
+                status = .failed
+                self.error = privacyMode
+                    ? "On-device transcription could not finish. Listen kept the private audio and notes."
+                    : "Transcription could not finish. The available audio and notes were kept."
+            }
+            let hints = await zoomHints.value
+            await resolveSpeakers(in: document, zoomHints: hints, paths: paths, threshold: speakerThreshold,
+                                  resolver: stoppedResolver, startingAt: stoppedContinuationStartSec)
+            let pendingTitle = titleWrites.removeValue(forKey: id)
+            pendingTitle?.cancel()
+            await pendingTitle?.value
+            await persistTitle(document, submitting: true, store: store)
+            do {
+                updateManifest(try await store.finalizeMeeting(id, notes: stoppedNotes, status: status), in: document)
+                document.hasUnsavedNotes = false
+                didFinalize = true
+                await refreshTranscript(document, store: store)
+                refreshAudioArchive(for: document)
+                if stoppedContinuationStartSec == nil { await applyAutomaticTitle(to: document, store: store) }
+            } catch {
+                self.error = "The meeting could not be finalized."
+            }
+            await refreshMeetings()
         }
-        let hints = await zoomHints
-        await resolveSpeakers(in: document, zoomHints: hints)
-        let pendingTitle = titleWrites.removeValue(forKey: id)
-        pendingTitle?.cancel()
-        await pendingTitle?.value
-        await persistTitle(document, submitting: true)
-        do {
-            updateManifest(try await store.finalizeMeeting(id, notes: document.notes, status: status), in: document)
-            document.hasUnsavedNotes = false
-            didFinalize = true
-            await refreshTranscript(document, store: store)
-            refreshAudioArchive(for: document)
-            if continuationStartSec == nil { await applyAutomaticTitle(to: document, store: store) }
-        } catch {
-            self.error = "The meeting could not be finalized."
-        }
-        await refreshMeetings()
     }
 
     func dismissPrompt() async {
@@ -1355,7 +1388,8 @@ final class AppModel {
     }
 
     func canEditTitle(for document: MeetingDocument) -> Bool {
-        captureState != .finalizing || activeID != document.manifest.meetingID
+        let id = document.manifest.meetingID
+        return !isFinalizing(id) && !(captureState == .finalizing && activeID == id)
     }
 
     func editTitle(_ title: String, in document: MeetingDocument) {
@@ -1370,6 +1404,7 @@ final class AppModel {
     }
 
     private func scheduleTitleSave(_ document: MeetingDocument, submitting: Bool) {
+        guard let store else { return }
         let id = document.manifest.meetingID
         let previous = titleWrites[id]
         previous?.cancel()
@@ -1379,14 +1414,14 @@ final class AppModel {
                 do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
             }
             guard !Task.isCancelled, let self else { return }
-            await self.persistTitle(document, submitting: submitting)
+            await self.persistTitle(document, submitting: submitting, store: store)
             if !Task.isCancelled { self.titleWrites.removeValue(forKey: id) }
         }
     }
 
-    private func persistTitle(_ document: MeetingDocument, submitting: Bool) async {
+    private func persistTitle(_ document: MeetingDocument, submitting: Bool, store: MeetingStore) async {
         let manifest = document.manifest
-        guard let title = document.titleDraft, documents[manifest.meetingID] === document, let store else { return }
+        guard let title = document.titleDraft, documents[manifest.meetingID] === document, self.store === store else { return }
         do {
             let updated = try await store.renameMeeting(id: manifest.meetingID, privacyMode: manifest.privacyMode,
                                                         title: title)
@@ -1433,9 +1468,9 @@ final class AppModel {
     }
 
     func canEditNotes(in document: MeetingDocument) -> Bool {
-        storageReady && !isQuitting && captureState != .finalizing
-            && documents[document.manifest.meetingID] === document
-            && !deletingMeetingIDs.contains(document.manifest.meetingID)
+        let id = document.manifest.meetingID
+        return storageReady && !isQuitting && !isFinalizing(id) && !(captureState == .finalizing && activeID == id)
+            && documents[id] === document && !deletingMeetingIDs.contains(id)
     }
 
     private func setNotes(_ notes: String, in document: MeetingDocument) {
@@ -1477,7 +1512,10 @@ final class AppModel {
         }
     }
 
-    var hasDirtyNotes: Bool { documents.values.contains(where: \.hasUnsavedNotes) }
+    var needsQuitPreparation: Bool {
+        changingRecording || isRecording || !finalizingMeetingIDs.isEmpty
+            || documents.values.contains(where: \.hasUnsavedNotes)
+    }
 
     func beginQuitting() {
         isQuitting = true
@@ -1485,6 +1523,13 @@ final class AppModel {
         dictationPolishTask?.cancel()
         for document in documents.values { cancelEnhancement(in: document) }
         audioPlayer.stop()
+    }
+
+    func prepareToQuit() async throws {
+        // A capture transition may already be in progress when Quit is requested.
+        while changingRecording { try await Task.sleep(for: .milliseconds(25)) }
+        if isRecording { await stop() }
+        for task in Array(finalizingTasks.values) { await task.value }
     }
 
     func cancelQuitting(message: String) {
@@ -1564,7 +1609,7 @@ final class AppModel {
     }
 
     func canEnhance(_ document: MeetingDocument) -> Bool {
-        canEditNotes(in: document) && !changingRecording && !document.enhancing
+        canEditNotes(in: document) && !document.enhancing
             && !aiBlocked(for: document) && !aiDisabledLocalOnly(for: document)
             && (!document.notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !document.turns.isEmpty)
     }
@@ -1598,7 +1643,7 @@ final class AppModel {
         guard !generation.isCancelled else { return }
         do {
             let updated = try result.get()
-            guard canEditNotes(in: document), !changingRecording, document.recordingGeneration == recordingGeneration,
+            guard canEditNotes(in: document), document.recordingGeneration == recordingGeneration,
                   document.transcriptRevision == transcriptRevision,
                   document.liveTranscriptSequence == liveTranscriptSequence else { return }
             guard document.notesRevision == notesRevision, document.notes == original else {
@@ -1712,6 +1757,7 @@ final class AppModel {
     func canUseMeetingAudio(in document: MeetingDocument) -> Bool {
         currentDocument === document && document.manifest.endedAt != nil && document.hasAudioArchive
             && !isRecording && !changingRecording && !document.reanalyzing
+            && !isFinalizing(document.manifest.meetingID)
             && !deletingMeetingIDs.contains(document.manifest.meetingID)
     }
 
@@ -1773,6 +1819,7 @@ final class AppModel {
     }
 
     func reidentifyHelp(for document: MeetingDocument) -> String {
+        if isFinalizing(document.manifest.meetingID) { return "Wait for this meeting to finish transcribing" }
         if isRecording || changingRecording { return "Finish the current recording to re-identify speakers" }
         if !document.hasAudioArchive { return "Re-identification requires saved meeting audio" }
         if document.reanalyzing { return "Listen is re-identifying speakers" }
@@ -1782,7 +1829,7 @@ final class AppModel {
     }
 
     func reanalyzeSpeakers(for document: MeetingDocument) async {
-        guard canReanalyzeSpeakers(for: document) else { return }
+        guard canReanalyzeSpeakers(for: document), let paths else { return }
         audioPlayer.stop()
         document.speakerStatusOffersReidentify = false
         document.reanalyzing = true
@@ -1790,20 +1837,21 @@ final class AppModel {
             document.reanalyzing = false
             refreshAudioArchive(for: document)
         }
-        await resolveSpeakers(in: document, zoomHints: [], requiresArchive: true)
+        await resolveSpeakers(in: document, zoomHints: [], paths: paths, threshold: settings.voiceprintMatchThreshold,
+                              resolver: speakerResolverForMeeting(document), requiresArchive: true)
     }
 
-    private func resolveSpeakers(in document: MeetingDocument, zoomHints: [String],
-                                 requiresArchive: Bool = false) async {
-        guard let speakerResolver = requiresArchive ? speakerResolverForMeeting(document) : recordingSpeakerResolver,
-              let paths else { return }
+    private func resolveSpeakers(in document: MeetingDocument, zoomHints: [String], paths: StoragePaths,
+                                 threshold: Double, resolver: HybridSpeakerResolver? = nil,
+                                 startingAt: Double? = nil, requiresArchive: Bool = false) async {
+        guard let resolver else { return }
         let manifest = document.manifest
         do {
             let tracks = try paths.archiveTracks(for: manifest.meetingID)
             if requiresArchive, tracks.isEmpty { return }
-            guard let result = try await speakerResolver.resolveAndApply(to: manifest.meetingID,
+            guard let result = try await resolver.resolveAndApply(to: manifest.meetingID,
                 privacyMode: manifest.privacyMode, tracks: tracks, attendeeHints: document.attendeeNames, zoomHints: zoomHints,
-                threshold: settings.voiceprintMatchThreshold, startingAt: requiresArchive ? nil : continuationStartSec
+                threshold: threshold, startingAt: startingAt
             ), documents[manifest.meetingID] === document else { return }
             updateTranscript(result.meeting, in: document)
             document.clusterEmbeddings = result.resolution.clusterEmbeddings
@@ -1826,6 +1874,7 @@ final class AppModel {
         guard let speakerResolver = recordingSpeakerResolver else { return }
         let manifest = document.manifest
         let zoomHints: [String]? = manifest.captureMode == .offlineRoom ? [] : nil
+        let startingAt = continuationStartSec
         let previous = liveSpeakers
         liveSpeakers = Task { [weak self, weak document] in
             await previous?.value
@@ -1838,7 +1887,7 @@ final class AppModel {
                 guard let result = try? await speakerResolver.resolveLiveAndApply(to: manifest.meetingID,
                     privacyMode: manifest.privacyMode, paths: paths, attendeeHints: document.attendeeNames,
                     zoomHints: zoomHints, threshold: self.settings.voiceprintMatchThreshold,
-                    startingAt: self.continuationStartSec),
+                    startingAt: startingAt),
                     !Task.isCancelled, self.recordingMeetingID == manifest.meetingID,
                     self.documents[manifest.meetingID] === document else { continue }
                 let isCurrent = result.analyzedSequence == result.meeting.liveTranscriptSequence
@@ -1858,6 +1907,7 @@ final class AppModel {
     func labelSpeaker(_ cluster: String, in document: MeetingDocument, person: SpeakerProfile? = nil,
                       newName: String? = nil) async {
         guard !document.editingSpeaker, !document.reanalyzing, !document.savingVoiceSample,
+              !isFinalizing(document.manifest.meetingID),
               !(changingRecording && activeID == document.manifest.meetingID),
               let voiceprints, let speakerResolver, let store else { return }
         document.editingSpeaker = true
@@ -2197,19 +2247,25 @@ final class AppModel {
         return "The AI request could not finish. Check the engine configuration and sign-in."
     }
 
-    private func transcribeWhileRecording(_ document: MeetingDocument, engine: AudioCaptureEngine) async {
+    private func transcribeWhileRecording(_ document: MeetingDocument, engine: AudioCaptureEngine,
+                                         transcriber: Task<ArchiveTranscriber, any Error>, store: MeetingStore) async {
+        let id = document.manifest.meetingID
         while !Task.isCancelled {
             do { try await Task.sleep(for: .seconds(8)) } catch { break }
             let machine = await engine.machine
-            guard !Task.isCancelled else { break }
+            guard !Task.isCancelled, activeID == id else { break }
             if machine.completion == .failed {
                 if changingRecording { continue }
-                Task { [weak self] in await self?.stop() }
+                Task { [weak self] in
+                    guard let self, activeID == id else { return }
+                    await stop()
+                }
                 break
             }
             guard !isPaused else { continue }
             do {
-                if let worker = try await transcriber?.value, !Task.isCancelled {
+                let worker = try await transcriber.value
+                if !Task.isCancelled {
                     _ = try await worker.transcribeAvailable()
                 }
             } catch {
@@ -2219,7 +2275,7 @@ final class AppModel {
                         : "Live transcription paused. Listen will retry from the audio archive."
                 }
             }
-            if !Task.isCancelled, let store { await refreshTranscript(document, store: store) }
+            if !Task.isCancelled { await refreshTranscript(document, store: store) }
         }
     }
 
@@ -2243,9 +2299,11 @@ final class AppModel {
 
     private func refreshMeetings() async {
         guard let store else { return }
+        meetingListRevision += 1
+        let revision = meetingListRevision
         do {
             let listed = try await store.listMeetings()
-            guard self.store === store else { return }
+            guard self.store === store, meetingListRevision == revision else { return }
             meetings = listed.map { manifest in
                 if let current = documents[manifest.meetingID]?.manifest, current.revision > manifest.revision {
                     return current
@@ -2253,7 +2311,10 @@ final class AppModel {
                 return manifest
             }
         }
-        catch { self.error = "The meeting list could not be read." }
+        catch {
+            guard self.store === store, meetingListRevision == revision else { return }
+            self.error = "The meeting list could not be read."
+        }
     }
 
     private func updateManifest(_ manifest: MeetingManifest, in document: MeetingDocument) {

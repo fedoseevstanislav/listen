@@ -201,6 +201,12 @@ struct WorkspaceView: View {
                             Circle().fill(model.isPaused ? Color.secondary : .red).frame(width: 7, height: 7)
                                 .accessibilityLabel(model.isPaused ? "Paused" : "Recording")
                         }
+                        if model.isFinalizing(meeting.meetingID) {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .accessibilityLabel("Finishing transcript")
+                                .help("Finishing transcript in the background")
+                        }
                         if meeting.privacyMode {
                             Image(systemName: "lock.fill")
                                 .font(.caption2)
@@ -716,6 +722,17 @@ struct WorkspaceView: View {
                             .help("This meeting uses on-device transcription and local-only storage")
                     }
                 }
+                if model.isFinalizing(document.manifest.meetingID) {
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small).accessibilityHidden(true)
+                        Text("Finishing transcript in the background… You can start a new meeting right away.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(.quaternary, in: Capsule())
+                }
                 if document.manifest.status == .failed {
                     transcriptionIncompleteBadge
                 }
@@ -907,7 +924,8 @@ struct WorkspaceView: View {
                     Button("Continue Recording This Meeting", systemImage: "record.circle") {
                         Task { await model.continueMeeting(document) }
                     }
-                    .disabled(document.reanalyzing || document.editingSpeaker || document.savingVoiceSample)
+                    .disabled(model.isFinalizing(document.manifest.meetingID) || document.reanalyzing
+                              || document.editingSpeaker || document.savingVoiceSample)
                     .help("Append a new recording to this meeting")
                 }
                 ReidentifySpeakersButton(model: model, document: document)
@@ -1201,7 +1219,8 @@ struct WorkspaceView: View {
         let selfName = model.people.first(where: \.isSelf)?.displayName
         let hasAudio = document.manifest.endedAt != nil && document.availableAudioTracks.contains(paragraph.track)
         let canAssign = model.canLabelSpeakers && !document.editingSpeaker && !document.reanalyzing
-            && !document.savingVoiceSample && !(document.manifest.endedAt == nil && model.changingRecording)
+            && !document.savingVoiceSample && !model.isFinalizing(document.manifest.meetingID)
+            && !(document.manifest.endedAt == nil && model.changingRecording)
         return Menu {
             Group {
                 if paragraph.speaker != "Me" && paragraph.speaker != selfName {

@@ -206,6 +206,69 @@ struct MeetingStoreTests {
         #expect(try await store.listMeetings().map(\.meetingID) == [sibling.meetingID])
     }
 
+    @Test
+    func finalizesOneMeetingWhileAnotherKeepsRecording() async throws {
+        let temp = TestPaths()
+        defer { temp.remove() }
+        let paths = try temp.make()
+        let store = MeetingStore(paths: paths)
+        let first = try await store.startMeeting(title: "Planning", captureMode: .offlineRoom,
+                                                 sttEngine: "local", at: epoch)
+        let firstTurn = TranscriptTurn(turnID: "turn-1", startSec: 0, endSec: 2, track: .mic,
+                                       speaker: "Me", speakerSource: .trackDefault, text: "Review the launch plan")
+        try await store.appendTurn(firstTurn, to: first.meetingID, at: epoch)
+
+        // Capture for the first meeting has stopped. Its store entry stays open for final STT.
+        let second = try await store.startMeeting(title: "Design", captureMode: .offlineRoom,
+                                                  sttEngine: "local", at: epoch.addingTimeInterval(10))
+        let secondLiveTurn = TranscriptTurn(turnID: "turn-1", isFinal: false, startSec: 0, endSec: 1, track: .mic,
+                                            speaker: "Me", speakerSource: .trackDefault, text: "Inspect the prototype")
+        try await store.appendTurn(secondLiveTurn, to: second.meetingID, at: epoch.addingTimeInterval(11))
+        let firstTail = TranscriptTurn(turnID: "turn-2", startSec: 2, endSec: 4, track: .mic,
+                                       speaker: "Me", speakerSource: .trackDefault, text: "Confirm the milestones")
+        try await store.appendTurn(firstTail, to: first.meetingID, at: epoch.addingTimeInterval(12))
+
+        let firstEnd = epoch.addingTimeInterval(13)
+        let firstNotes = "Check the budget."
+        try await store.finalizeMeeting(first.meetingID, notes: firstNotes, status: .failed, at: firstEnd)
+        let secondDirectory = paths.meetingDirectory(id: second.meetingID, privacyMode: false)
+        let stillRecording = try readManifest(secondDirectory)
+        #expect(stillRecording.status == .recording)
+        #expect(stillRecording.endedAt == nil)
+        #expect(try await store.details(for: second.meetingID, privacyMode: false)?.turns == [secondLiveTurn])
+        #expect(!FileManager.default.fileExists(atPath: secondDirectory.appendingPathComponent("meeting.md").path))
+
+        let secondFinalTurn = TranscriptTurn(turnID: "turn-1", startSec: 0, endSec: 3, track: .mic,
+                                             speaker: "Me", speakerSource: .trackDefault, text: "Inspect the new prototype")
+        try await store.appendTurn(secondFinalTurn, to: second.meetingID, at: epoch.addingTimeInterval(14))
+        let secondEnd = epoch.addingTimeInterval(15)
+        let secondNotes = "Update the mockups."
+        try await store.finalizeMeeting(second.meetingID, notes: secondNotes, status: .final, at: secondEnd)
+
+        let reopened = MeetingStore(paths: paths)
+        let expected: [(meeting: MeetingManifest, status: MeetingStatus, endedAt: Date, notes: String,
+                        turns: [TranscriptTurn])] = [
+            (first, .failed, firstEnd, firstNotes, [firstTurn, firstTail]),
+            (second, .final, secondEnd, secondNotes, [secondFinalTurn]),
+        ]
+        for fixture in expected {
+            let id = fixture.meeting.meetingID
+            let directory = paths.meetingDirectory(id: id, privacyMode: false)
+            let manifest = try readManifest(directory)
+            #expect(manifest.meetingID == id)
+            #expect(manifest.title == fixture.meeting.title)
+            #expect(manifest.status == fixture.status)
+            #expect(manifest.endedAt == fixture.endedAt)
+            let persisted = try await reopened.details(for: id, privacyMode: false)
+            let details = try #require(persisted)
+            #expect(details.notes == fixture.notes)
+            #expect(details.turns == fixture.turns)
+            let markdown = try String(contentsOf: directory.appendingPathComponent("meeting.md"), encoding: .utf8)
+            let transcript = fixture.turns.map { "\($0.speaker): \($0.text)" }.joined(separator: "\n")
+            #expect(markdown.hasSuffix("## Notes\n\n\(fixture.notes)\n\n## Transcript\n\n\(transcript)\n"))
+        }
+    }
+
     @Test(arguments: [false, true])
     func listMeetingsSkipsMalformedSiblingManifest(privacyMode: Bool) async throws {
         let fixture = TestPaths()
