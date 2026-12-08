@@ -11,14 +11,15 @@ private final class NonActivatingHUDPanel: NSPanel {
 @MainActor
 private final class DictationHUDState: ObservableObject {
     @Published var state: DictationController.State = .idle
-    @Published var waveformLevels: [Double] = Array(repeating: 0, count: 7)
+    @Published var currentLevel = 0.0
+    @Published var waveformLevels: [Double] = Array(repeating: 0, count: 9)
     @Published var privacyMode = false
 }
 
 @MainActor
 final class DictationHUDController {
     private let model = DictationHUDState()
-    private var previousLevel = 0.0
+    private var waveMeter = VoiceWaveMeter(barCount: 9)
     private var panel: NonActivatingHUDPanel?
     private var dismissTask: Task<Void, Never>?
     private let size = NSSize(width: 400, height: 70)
@@ -35,14 +36,8 @@ final class DictationHUDController {
             return
         }
         if state == .listening {
-            let raw = level.isNaN ? 0 : min(max(level, 0), 1)
-            let boosted = raw <= 0.04 ? 0.0 : min(1.0, pow((raw - 0.04) / 0.34, 0.62))
-            model.waveformLevels = [
-                previousLevel * 0.48, previousLevel * 0.72,
-                boosted * 0.88, boosted, boosted * 0.88,
-                previousLevel * 0.72, previousLevel * 0.48,
-            ]
-            previousLevel = boosted
+            model.waveformLevels = waveMeter.push(meterLevel: level)
+            model.currentLevel = waveMeter.currentLevel
         } else {
             resetWaveform()
         }
@@ -76,8 +71,9 @@ final class DictationHUDController {
     }
 
     private func resetWaveform() {
-        previousLevel = 0
-        model.waveformLevels = Array(repeating: 0, count: 7)
+        waveMeter.reset()
+        model.currentLevel = 0
+        model.waveformLevels = waveMeter.bars
     }
 
     private func show() {
@@ -114,6 +110,9 @@ final class DictationHUDController {
 private struct DictationHUDView: View {
     @ObservedObject var model: DictationHUDState
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private static let edgeTaper = [0.65, 0.88, 1.0, 1.0, 1.0, 1.0, 1.0, 0.88, 0.65]
+    private static let staticWeights = [0.35, 0.55, 0.78, 0.92, 1.0, 0.92, 0.78, 0.55, 0.35]
 
     var body: some View {
         if model.state != .idle {
@@ -161,12 +160,15 @@ private struct DictationHUDView: View {
                 .frame(width: 6, height: 6)
             HStack(spacing: 2.5) {
                 ForEach(model.waveformLevels.indices, id: \.self) { index in
+                    let rawSample = reduceMotion ? model.currentLevel * Self.staticWeights[index]
+                        : model.waveformLevels[index] * Self.edgeTaper[index]
+                    let active = rawSample >= 0.02
                     Capsule()
-                        .fill(.white.opacity(0.88))
-                        .frame(width: 2.5, height: 3 + 14 * model.waveformLevels[index])
+                        .fill(.white.opacity(active ? 0.92 : 0.40))
+                        .frame(width: 2.5, height: active ? 3 + 14 * rawSample : 3)
                 }
             }
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.05), value: model.waveformLevels)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.085), value: model.waveformLevels)
             .frame(height: 17)
         }
     }

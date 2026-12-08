@@ -140,8 +140,8 @@ public actor AudioCaptureEngine {
     private var paths: StoragePaths
     private var session: MeetingID?
     private let pause = CapturePause()
-    private var micMeter = AudioMeterLevel()
-    private var systemMeter = AudioMeterLevel()
+    private var micMeter = AudioMeterLevel(decay: 0.20, peakWeight: 0.15)
+    private var systemMeter = AudioMeterLevel(decay: 0.20, peakWeight: 0.15)
     private var mic: MicrophoneSource?
     private var tap: ProcessTap?
     private var screen: ScreenAudioSource?
@@ -184,8 +184,8 @@ public actor AudioCaptureEngine {
         let transition = ContinuousClock.now
         _ = mic?.feed.takeLevels()
         _ = (tap?.feed ?? screen?.feed)?.takeLevels()
-        micMeter = AudioMeterLevel()
-        systemMeter = AudioMeterLevel()
+        micMeter = AudioMeterLevel(decay: 0.20, peakWeight: 0.15)
+        systemMeter = AudioMeterLevel(decay: 0.20, peakWeight: 0.15)
         if paused {
             _ = tap?.silenceWatchdogFired(expectsSystemAudio: false, now: transition)
             return transition
@@ -386,8 +386,8 @@ public actor AudioCaptureEngine {
 
     private func finishCapture(error: (any Error)?) async throws -> MeetingStatus {
         session = nil
-        micMeter = AudioMeterLevel()
-        systemMeter = AudioMeterLevel()
+        micMeter = AudioMeterLevel(decay: 0.20, peakWeight: 0.15)
+        systemMeter = AudioMeterLevel(decay: 0.20, peakWeight: 0.15)
         polling?.cancel()
         polling = nil
         outputMonitor = nil
