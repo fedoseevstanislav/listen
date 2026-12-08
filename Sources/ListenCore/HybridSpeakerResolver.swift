@@ -165,6 +165,7 @@ public struct HybridSpeakerResolver: Sendable {
                 while end < segments.count && segments[end].startSec < turn.endSec { end += 1 }
                 let overlapping = segments[cursor..<end]
                 guard let label = Self.majorityLabel(from: turn.startSec, to: turn.endSec, in: overlapping)
+                    ?? Self.nearestLabel(from: turn.startSec, to: turn.endSec, in: segments, cursor: cursor)
                 else { continue }
                 let wordLabels = turn.words?.map { Self.majorityLabel(from: $0.startSec, to: $0.endSec, in: overlapping) }
                 let split = turn.speakerSource == .manual ? [] : turn.splitByWordLabels(wordLabels ?? [])
@@ -230,6 +231,17 @@ public struct HybridSpeakerResolver: Sendable {
             if overlap > 0 { totals[segment.clusterLabel, default: 0] += overlap }
         }
         return totals.keys.sorted().max { totals[$0, default: 0] < totals[$1, default: 0] }
+    }
+
+    private static func nearestLabel(from start: Double, to end: Double, in segments: [DiarizedSegment],
+                                     cursor: Int) -> String? {
+        guard cursor < segments.count else { return segments.last?.clusterLabel }
+        let next = segments[cursor]
+        guard cursor > 0 else { return next.clusterLabel }
+        let previous = segments[cursor - 1]
+        let previousGap = max(0, start - previous.endSec)
+        let nextGap = max(0, next.startSec - end)
+        return previousGap <= nextGap ? previous.clusterLabel : next.clusterLabel
     }
 
     public func relabelSpeaker(meetingID: MeetingID, clusterLabel: String, targetProfile: SpeakerProfile,

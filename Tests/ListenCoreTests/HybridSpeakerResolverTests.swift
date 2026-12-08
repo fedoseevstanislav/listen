@@ -87,6 +87,40 @@ struct HybridSpeakerResolverTests {
     }
 
     @Test
+    func gapTurnsUseNearestClusterAndKeepManualLabels() async throws {
+        let fixture = TestPaths()
+        defer { fixture.remove() }
+        let paths = try fixture.make()
+        let diarizer = ScriptedDiarizer { _ in
+            .init(segments: [.init(startSec: 1, endSec: 3, clusterLabel: "S1"),
+                             .init(startSec: 7, endSec: 9, clusterLabel: "S2")])
+        }
+        let resolver = HybridSpeakerResolver(diarizer: diarizer, voiceprints: try VoiceprintStore(paths: paths),
+                                             meetings: MeetingStore(paths: paths))
+        let turns: [TranscriptTurn] = [
+            .init(startSec: 0, endSec: 0.25, track: .mic, speaker: "Speaker A", speakerSource: .diarizer, text: "Hi."),
+            .init(startSec: 3.25, endSec: 3.5, track: .mic, speaker: "Speaker B", speakerSource: .diarizer,
+                  text: "Mm-hmm."),
+            .init(startSec: 4.75, endSec: 5.25, track: .mic, speaker: "Speaker A", speakerSource: .diarizer,
+                  text: "All right.", words: [.init(startSec: 4.75, endSec: 5, text: "All"),
+                                              .init(startSec: 5, endSec: 5.25, text: "right.")]),
+            .init(startSec: 6.5, endSec: 6.75, track: .mic, speaker: "Speaker B", speakerSource: .diarizer, text: "Okay."),
+            .init(startSec: 6.75, endSec: 7, track: .mic, speaker: "Assigned", speakerSource: .manual, text: "Yes."),
+            .init(startSec: 9.25, endSec: 9.5, track: .mic, speaker: "Speaker A", speakerSource: .diarizer, text: "Bye."),
+        ]
+
+        let resolution = try await resolver.resolve(mode: .offlineRoom, tracks: [.mic: fixture.root], turns: turns)
+        #expect(resolution.turns == [
+            turns[0].assigningSpeaker("Speaker S1", source: .diarizer, cluster: "mic:cluster:S1"),
+            turns[1].assigningSpeaker("Speaker S1", source: .diarizer, cluster: "mic:cluster:S1"),
+            turns[2].assigningSpeaker("Speaker S1", source: .diarizer, cluster: "mic:cluster:S1"),
+            turns[3].assigningSpeaker("Speaker S2", source: .diarizer, cluster: "mic:cluster:S2"),
+            turns[4].assigningSpeaker("Assigned", source: .manual, cluster: "mic:cluster:S2"),
+            turns[5].assigningSpeaker("Speaker S2", source: .diarizer, cluster: "mic:cluster:S2"),
+        ])
+    }
+
+    @Test
     func livePassReadsOnlyFlushedAudioAndKeepsConcurrentRelabelAndNotes() async throws {
         let fixture = TestPaths()
         defer { fixture.remove() }
@@ -324,6 +358,36 @@ struct HybridSpeakerResolverTests {
             #expect(output.turns[1].speakerSource == .trackDefault)
         }
         #expect(await zoom.calls == 0)
+    }
+
+    @Test
+    func onlineSoloKeepsMicTurnsAsMeAndResolvesSystemGap() async throws {
+        let fixture = TestPaths()
+        defer { fixture.remove() }
+        let paths = try fixture.make()
+        let micURL = fixture.root.appendingPathComponent("mic.wav")
+        let systemURL = fixture.root.appendingPathComponent("system.wav")
+        let diarizer = ScriptedDiarizer { url in
+            #expect(url == systemURL)
+            return .init(segments: [.init(startSec: 0, endSec: 3, clusterLabel: "S1"),
+                                    .init(startSec: 5, endSec: 8, clusterLabel: "S2")])
+        }
+        let resolver = HybridSpeakerResolver(diarizer: diarizer, voiceprints: try VoiceprintStore(paths: paths),
+                                             meetings: MeetingStore(paths: paths))
+        let turns: [TranscriptTurn] = [
+            .init(startSec: 0, endSec: 3, track: .mic, speaker: "Speaker A", speakerSource: .diarizer, text: "Local"),
+            .init(startSec: 0, endSec: 3, track: .system, speaker: "Speaker A", speakerSource: .diarizer, text: "Remote"),
+            .init(startSec: 4, endSec: 4.25, track: .mic, speaker: "Speaker B", speakerSource: .diarizer, text: "Mm-hmm."),
+            .init(startSec: 4.5, endSec: 4.75, track: .system, speaker: "Speaker A", speakerSource: .diarizer, text: "Yes."),
+            .init(startSec: 5, endSec: 8, track: .system, speaker: "Speaker B", speakerSource: .diarizer, text: "Remote"),
+        ]
+
+        let resolution = try await resolver.resolve(mode: .onlineSolo, tracks: [.mic: micURL, .system: systemURL],
+                                                     turns: turns)
+        #expect(resolution.turns.map(\.speaker) == ["Me", "Speaker S1", "Me", "Speaker S2", "Speaker S2"])
+        #expect(resolution.turns.map(\.speakerSource) == [.trackDefault, .diarizer, .trackDefault, .diarizer, .diarizer])
+        #expect(resolution.turns.map(\.speakerGroup)
+                == ["mic:me", "system:cluster:S1", "mic:me", "system:cluster:S2", "system:cluster:S2"])
     }
 
     @Test(arguments: [false, true])
