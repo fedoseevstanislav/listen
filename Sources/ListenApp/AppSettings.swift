@@ -37,6 +37,9 @@ final class AppSettings {
         didSet { defaults.set(defaultEnhanceTemplate.rawValue, forKey: "defaultEnhanceTemplate") }
     }
     var defaultPrivacy: Bool { didSet { defaults.set(defaultPrivacy, forKey: "defaultPrivacy") } }
+    var sharedMicrophoneRoom: Bool {
+        didSet { defaults.set(sharedMicrophoneRoom, forKey: "sharedMicrophoneRoom") }
+    }
     var exportFolder: String { didSet { defaults.set(exportFolder, forKey: "exportFolder") } }
     var retention: AudioTTL { didSet { defaults.set(retention.rawValue, forKey: "retention") } }
     var voiceprintMatchThreshold: Double {
@@ -95,6 +98,7 @@ final class AppSettings {
         defaultEnhanceTemplate = defaults.string(forKey: "defaultEnhanceTemplate").flatMap(EnhanceTemplate.init(rawValue:))
             ?? .auto
         defaultPrivacy = defaults.bool(forKey: "defaultPrivacy")
+        sharedMicrophoneRoom = defaults.bool(forKey: "sharedMicrophoneRoom")
         exportFolder = defaults.string(forKey: "exportFolder") ?? Self.defaultExport.path
         retention = defaults.string(forKey: "retention").flatMap(AudioTTL.init(rawValue:)) ?? .quarter
         let threshold = defaults.object(forKey: "voiceprint_match_threshold") as? Double

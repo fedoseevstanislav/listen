@@ -228,7 +228,7 @@ final class AppModel {
             sidebarSelection = newValue.map(SidebarSelection.meeting) ?? .home
         }
     }
-    let captureMode = CaptureMode.onlineSharedMic
+    var captureMode: CaptureMode { settings.sharedMicrophoneRoom ? .onlineSharedMic : .onlineSolo }
     var privacyMode: Bool {
         didSet {
             if privacyMode, !oldValue {

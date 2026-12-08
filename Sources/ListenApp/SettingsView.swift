@@ -18,6 +18,11 @@ struct SettingsView: View {
                         if !model.isRecording { model.privacyMode = value }
                     }
                     .help("Start Listen with Privacy Mode enabled for the next recording")
+                Section("Recording") {
+                    Toggle("Multiple people share this Mac’s microphone", isOn: $settings.sharedMicrophoneRoom)
+                    Text("Off (recommended): your microphone is always labeled Me. Turn on only when two or more people share the same Mac microphone in one room.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
                 Section("Meetings Folder") {
                     Text(model.meetingsFolder.path)
                         .font(.callout.monospaced())
