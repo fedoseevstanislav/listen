@@ -213,4 +213,183 @@ struct CalendarAndTriggerTests {
                                    at: now.addingTimeInterval(260))?.event == backToBack)
     }
 
+    @Test
+    func catalogMatchesNativeCallAppsCaseInsensitively() {
+        let apps = [
+            ("US.ZOOM.XOS", "Zoom"),
+            ("us.zoom.aomhost", "Zoom"),
+            ("us.zoom.cpthost", "Zoom"),
+            ("com.microsoft.teams2", "Microsoft Teams"),
+            ("com.microsoft.teams", "Microsoft Teams"),
+            ("com.apple.FaceTime", "FaceTime"),
+            ("cisco-systems.spark", "Webex"),
+            ("com.cisco.webexmeetingsapp", "Webex"),
+            ("com.cisco.webex.meetings", "Webex"),
+            ("com.tinyspeck.slackmacgap", "Slack"),
+            ("com.hnc.discord", "Discord"),
+            ("ru.keepcoder.telegram", "Telegram"),
+            ("net.whatsapp.whatsapp", "WhatsApp"),
+            ("com.loom.desktop", "Loom"),
+            ("com.skype.skype", "Skype"),
+        ]
+        for (bundleID, appName) in apps {
+            #expect(ConferenceCallCatalog.match(bundleID: bundleID)
+                    == ActiveConferenceCall(appName: appName, bundleID: bundleID))
+        }
+    }
+
+    @Test
+    func catalogMatchesBrowserTitlesCaseInsensitively() {
+        let browserWindows = [
+            ("com.google.Chrome", "Google MEET", "Google Meet"),
+            ("com.apple.safari", "meet.google.com", "Google Meet"),
+            ("company.thebrowser.browser", "Meet - abc-defg-hij", "Google Meet"),
+            ("com.brave.browser", "Meet – abc-defg-hij", "Google Meet"),
+            ("com.apple.Safari", "Zoom Meeting", "Zoom"),
+            ("org.mozilla.firefox", "Zoom Webinar", "Zoom"),
+            ("com.microsoft.edgemac", "Zoom Workplace", "Zoom"),
+            ("com.operasoftware.opera", "Weekly sync | Microsoft Teams", "Microsoft Teams"),
+            ("com.vivaldi.vivaldi", "Engineering Huddle", "Slack"),
+            ("ai.perplexity.comet", "Engineering | Slack", "Slack"),
+            ("com.openai.atlas", "Whereby", "Whereby"),
+            ("com.google.chrome", "Studio | Riverside", "Riverside"),
+        ]
+        for (bundleID, title, appName) in browserWindows {
+            #expect(ConferenceCallCatalog.match(bundleID: bundleID, windowTitles: ["Other window", title])
+                    == ActiveConferenceCall(appName: appName, bundleID: bundleID))
+        }
+    }
+
+    @Test
+    func browserInputHasAGenericFallbackAndOtherMicrophoneUsersAreExcluded() {
+        let chrome = "com.google.chrome"
+        let genericCall = ActiveConferenceCall(appName: "Browser Call", bundleID: chrome)
+        #expect(ConferenceCallCatalog.match(bundleID: chrome) == genericCall)
+        #expect(ConferenceCallCatalog.match(bundleID: chrome, windowTitles: ["Microphone test"]) == genericCall)
+        for bundleID in ["com.apple.VoiceMemos", "com.apple.QuickTimePlayerX", "com.apple.Siri", "org.example.daw"] {
+            #expect(ConferenceCallCatalog.match(bundleID: bundleID, windowTitles: ["Zoom Meeting"]) == nil)
+        }
+    }
+
+    @Test
+    func browserHelperCanBeAttributedOnlyToAnAllowlistedBrowser() {
+        #expect(ConferenceCallCatalog.browserBundleID(forHelper: "com.google.Chrome.helper") == "com.google.Chrome")
+        #expect(ConferenceCallCatalog.browserBundleID(forHelper: "com.brave.browser.HELPER.renderer")
+                == "com.brave.browser")
+        #expect(ConferenceCallCatalog.browserBundleID(forHelper: "com.google.chrome.helperish") == nil)
+        #expect(ConferenceCallCatalog.browserBundleID(forHelper: "org.example.app.helper") == nil)
+        #expect(ConferenceCallCatalog.match(bundleID: "com.google.Chrome.helper") == nil)
+    }
+
+    @Test
+    func zoomWindowFallbackRequiresAMeetingOrWebinarInTheMainApp() {
+        let zoom = ActiveConferenceCall(appName: "Zoom", bundleID: "US.ZOOM.XOS")
+        for title in ["Zoom Meeting", "Team Sync — ZOOM WEBINAR"] {
+            #expect(ConferenceCallCatalog.matchActiveMeetingWindow(bundleID: zoom.bundleID, windowTitle: title) == zoom)
+        }
+        #expect(ConferenceCallCatalog.matchActiveMeetingWindow(bundleID: zoom.bundleID, windowTitle: "Zoom Workplace")
+                == nil)
+        #expect(ConferenceCallCatalog.matchActiveMeetingWindow(bundleID: "us.zoom.cpthost", windowTitle: "Zoom Meeting")
+                == nil)
+        #expect(ConferenceCallCatalog.matchActiveMeetingWindow(bundleID: "com.apple.safari", windowTitle: "Zoom Meeting")
+                == nil)
+    }
+
+    private let zoomCall = ActiveConferenceCall(appName: "Zoom", bundleID: "us.zoom.xos")
+    private let browserCall = ActiveConferenceCall(appName: "Browser Call", bundleID: "com.google.chrome")
+
+    @Test
+    func offlineRecordingNeverArmsEvenWithGenericBrowserInput() {
+        var monitor = CallEndMonitor()
+        #expect(monitor.update(activeCall: nil, at: now) == .none)
+        #expect(monitor.update(activeCall: browserCall, at: now.addingTimeInterval(30)) == .none)
+        #expect(monitor.update(activeCall: nil, at: now.addingTimeInterval(60)) == .none)
+        #expect(monitor.update(activeCall: nil, at: now.addingTimeInterval(3_600)) == .none)
+        #expect(monitor.observedCallApp == nil)
+    }
+
+    @Test
+    func observedCallGetsTenSecondsOfGraceAndTenSecondsOfCountdown() {
+        var monitor = CallEndMonitor()
+        let firstAbsence = now.addingTimeInterval(1)
+        #expect(monitor.update(activeCall: zoomCall, at: now) == .none)
+        #expect(monitor.observedCallApp == "Zoom")
+        #expect(monitor.update(activeCall: nil, at: firstAbsence) == .none)
+        #expect(monitor.update(activeCall: nil, at: firstAbsence.addingTimeInterval(9.99)) == .none)
+        for offset in 10..<20 {
+            #expect(monitor.update(activeCall: nil, at: firstAbsence.addingTimeInterval(Double(offset)))
+                    == .countdown(appName: "Zoom", secondsRemaining: 20 - offset))
+        }
+        #expect(monitor.update(activeCall: nil, at: firstAbsence.addingTimeInterval(19.99))
+                == .countdown(appName: "Zoom", secondsRemaining: 1))
+        #expect(monitor.update(activeCall: nil, at: firstAbsence.addingTimeInterval(20))
+                == .shouldStop(appName: "Zoom"))
+    }
+
+    @Test
+    func resumedCallCancelsGraceAndCountdown() {
+        var monitor = CallEndMonitor()
+        #expect(monitor.update(activeCall: nil, at: now) == .none)
+        #expect(monitor.update(activeCall: zoomCall, at: now.addingTimeInterval(1)) == .none)
+        #expect(monitor.update(activeCall: nil, at: now.addingTimeInterval(2)) == .none)
+        #expect(monitor.update(activeCall: zoomCall, at: now.addingTimeInterval(11)) == .none)
+        #expect(monitor.update(activeCall: nil, at: now.addingTimeInterval(12)) == .none)
+        #expect(monitor.update(activeCall: nil, at: now.addingTimeInterval(13)) == .none)
+        #expect(monitor.update(activeCall: nil, at: now.addingTimeInterval(22))
+                == .countdown(appName: "Zoom", secondsRemaining: 10))
+        #expect(monitor.update(activeCall: zoomCall, at: now.addingTimeInterval(31)) == .none)
+        #expect(monitor.update(activeCall: nil, at: now.addingTimeInterval(32)) == .none)
+        #expect(monitor.update(activeCall: nil, at: now.addingTimeInterval(42))
+                == .countdown(appName: "Zoom", secondsRemaining: 10))
+    }
+
+    @Test
+    func genericBrowserInputCancelsPendingEndWithoutReplacingTheIdentifiedCall() {
+        var monitor = CallEndMonitor()
+        _ = monitor.update(activeCall: zoomCall, at: now)
+        _ = monitor.update(activeCall: nil, at: now.addingTimeInterval(1))
+        #expect(monitor.update(activeCall: nil, at: now.addingTimeInterval(11))
+                == .countdown(appName: "Zoom", secondsRemaining: 10))
+        #expect(monitor.update(activeCall: browserCall, at: now.addingTimeInterval(21)) == .none)
+        #expect(monitor.observedCallApp == "Zoom")
+        #expect(monitor.update(activeCall: nil, at: now.addingTimeInterval(22)) == .none)
+        #expect(monitor.update(activeCall: nil, at: now.addingTimeInterval(32))
+                == .countdown(appName: "Zoom", secondsRemaining: 10))
+    }
+
+    @Test
+    func clearingAPendingEndPreservesObservationAndRestartsGrace() {
+        var monitor = CallEndMonitor(graceDuration: 3, countdownDuration: 2)
+        _ = monitor.update(activeCall: zoomCall, at: now)
+        _ = monitor.update(activeCall: nil, at: now.addingTimeInterval(1))
+        #expect(monitor.update(activeCall: nil, at: now.addingTimeInterval(4))
+                == .countdown(appName: "Zoom", secondsRemaining: 2))
+        monitor.cancelPendingEnd()
+        #expect(monitor.observedCallApp == "Zoom")
+        #expect(monitor.update(activeCall: nil, at: now.addingTimeInterval(60)) == .none)
+        #expect(monitor.update(activeCall: nil, at: now.addingTimeInterval(63))
+                == .countdown(appName: "Zoom", secondsRemaining: 2))
+        #expect(monitor.update(activeCall: nil, at: now.addingTimeInterval(65)) == .shouldStop(appName: "Zoom"))
+    }
+
+    @Test
+    func keepRecordingSuppressesLaterStopsAndResetClearsTheRecordingState() {
+        var monitor = CallEndMonitor()
+        _ = monitor.update(activeCall: zoomCall, at: now)
+        _ = monitor.update(activeCall: nil, at: now.addingTimeInterval(1))
+        #expect(monitor.update(activeCall: nil, at: now.addingTimeInterval(11))
+                == .countdown(appName: "Zoom", secondsRemaining: 10))
+        monitor.suppressForCurrentRecording()
+        #expect(monitor.suppressed)
+        #expect(monitor.update(activeCall: nil, at: now.addingTimeInterval(30)) == .none)
+        let teams = ActiveConferenceCall(appName: "Microsoft Teams", bundleID: "com.microsoft.teams2")
+        #expect(monitor.update(activeCall: teams, at: now.addingTimeInterval(31)) == .none)
+        #expect(monitor.observedCallApp == "Microsoft Teams")
+        #expect(monitor.update(activeCall: nil, at: now.addingTimeInterval(32)) == .none)
+        #expect(monitor.update(activeCall: nil, at: now.addingTimeInterval(60)) == .none)
+        monitor.reset()
+        #expect(monitor == CallEndMonitor())
+        #expect(monitor.update(activeCall: nil, at: now.addingTimeInterval(90)) == .none)
+        #expect(monitor.update(activeCall: nil, at: now.addingTimeInterval(120)) == .none)
+    }
 }

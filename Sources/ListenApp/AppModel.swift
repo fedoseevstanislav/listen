@@ -256,6 +256,8 @@ final class AppModel {
     private(set) var changingRecording = false
     private(set) var finalizingMeetingIDs: Set<MeetingID> = []
     private(set) var isPaused = false
+    private(set) var activeCall: ActiveConferenceCall?
+    private(set) var callEndCountdown: (appName: String, secondsRemaining: Int)?
     private(set) var recordingWaveformLevels: [Double] = Array(repeating: 0, count: 7)
     private(set) var recordingWaveLevel: Double = 0
     private(set) var recordingElapsedSec: Double = 0
@@ -309,6 +311,8 @@ final class AppModel {
     private var deletingMeetingIDs: Set<MeetingID> = []
     private var activeID: MeetingID?
     @ObservationIgnored private var detector: CallDetector?
+    @ObservationIgnored private var callEndMonitor = CallEndMonitor()
+    @ObservationIgnored private var callEndTask: Task<Void, Never>?
     @ObservationIgnored private var pipeline: Task<Void, Never>?
     @ObservationIgnored private var liveSpeakers: Task<Void, Never>?
     @ObservationIgnored private var recordingLevels: Task<Void, Never>?
@@ -336,10 +340,12 @@ final class AppModel {
         )
         calendar = CalendarController(settings: settings)
         privacyMode = settings.defaultPrivacy
+        settings.onAutoStopDisabled = { [weak self] in self?.clearCallEndCountdown() }
         settings.onDictationLearningDisabled = { [weak self] in self?.cancelDictationLearning() }
     }
 
     deinit {
+        callEndTask?.cancel()
         dictationUpdates?.cancel()
         dictationLevels?.cancel()
         dictationPolishTask?.cancel()
@@ -359,7 +365,12 @@ final class AppModel {
     var setupNeedsAttention: Bool { !transcriptionReady || dictationHotkeyWarning != nil }
     var nextEvent: CalendarEvent? { calendar.events.first { !$0.isAllDay && $0.startsAt >= Date() } }
     var meetingsFolder: URL { paths?.exportRoot ?? URL(fileURLWithPath: settings.exportFolder, isDirectory: true) }
-    var promptTitle: String? { prompt.map { $0.event?.title ?? "Call detected — microphone in use" } }
+    var promptTitle: String? {
+        guard let prompt else { return nil }
+        if let event = prompt.event { return event.title }
+        if let appName = activeCall?.appName { return "\(appName) call detected" }
+        return "Call detected — microphone in use"
+    }
 
     func isFinalizing(_ id: MeetingID) -> Bool { finalizingMeetingIDs.contains(id) }
 
@@ -659,7 +670,10 @@ final class AppModel {
             self.error = "Listen could not open its meeting storage."
         }
         configuringStorage = false
-        let detector = CallDetector { [weak self] _ in self?.scheduleTriggers() }
+        let detector = CallDetector(
+            onCallChange: { [weak self] in self?.activeCall = $0 },
+            onChange: { [weak self] _ in self?.scheduleTriggers() }
+        )
         self.detector = detector
         do { try detector.start() } catch { self.error = "Microphone activity monitoring is unavailable." }
         calendar.start { [weak self] in self?.scheduleTriggers() }
@@ -1102,6 +1116,7 @@ final class AppModel {
             if existing == nil { document.recordingGeneration += 1 }
             if let event { document.attendeeNames = event.attendeeNames }
             activeID = id
+            startCallEndMonitoring(for: id)
             documents[id] = document
             if let previous {
                 updateTranscript(previous, in: document)
@@ -1147,10 +1162,77 @@ final class AppModel {
             await refreshMeetings()
             await refreshPreviousBrief(for: document, store: store)
         } catch AudioCaptureError.microphoneDenied {
+            stopCallEndMonitoring()
             self.error = "Allow microphone access in System Settings to record."
         } catch {
+            stopCallEndMonitoring()
             self.error = existing == nil ? "Recording could not start. Check the microphone and storage folder."
                 : "Recording could not continue. Check the microphone and audio archive."
+        }
+    }
+
+    private func startCallEndMonitoring(for id: MeetingID) {
+        stopCallEndMonitoring()
+        let call = detector?.probeActiveCall()
+        activeCall = call
+        _ = callEndMonitor.update(activeCall: call, at: Date())
+        callEndTask = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                guard !Task.isCancelled, let self else { return }
+                guard self.recordingMeetingID == id else {
+                    self.stopCallEndMonitoring()
+                    return
+                }
+                guard !self.isPaused, self.settings.autoStopOnCallEnd else {
+                    self.clearCallEndCountdown()
+                    continue
+                }
+                let call = self.detector?.probeActiveCall()
+                self.activeCall = call
+                switch self.callEndMonitor.update(activeCall: call, at: Date()) {
+                case .none:
+                    self.callEndCountdown = nil
+                case let .countdown(appName, secondsRemaining):
+                    self.callEndCountdown = (appName, secondsRemaining)
+                case .shouldStop:
+                    guard !self.changingRecording else {
+                        self.clearCallEndCountdown()
+                        continue
+                    }
+                    self.callEndCountdown = nil
+                    // Clear the handle before Stop so finalization runs in an uncancelled task.
+                    self.callEndTask = nil
+                    await self.stop()
+                    return
+                }
+            }
+        }
+    }
+
+    private func clearCallEndCountdown() {
+        callEndMonitor.cancelPendingEnd()
+        callEndCountdown = nil
+    }
+
+    private func stopCallEndMonitoring() {
+        callEndTask?.cancel()
+        callEndTask = nil
+        callEndCountdown = nil
+        callEndMonitor.reset()
+    }
+
+    func keepRecordingAfterCallEnd() {
+        callEndMonitor.suppressForCurrentRecording()
+        callEndCountdown = nil
+    }
+
+    func stopNowAfterCallEnd() {
+        guard let id = recordingMeetingID, callEndCountdown != nil, !changingRecording else { return }
+        callEndCountdown = nil
+        Task { [weak self] in
+            guard let self, self.recordingMeetingID == id else { return }
+            await self.stop()
         }
     }
 
@@ -1168,6 +1250,7 @@ final class AppModel {
                 let state = await engine.machine.state
                 guard !Task.isCancelled, let self, self.recordingMeetingID == id else { return }
                 guard let levels else {
+                    self.stopCallEndMonitoring()
                     self.resetRecordingWaveform()
                     return
                 }
@@ -1198,6 +1281,7 @@ final class AppModel {
         activeSegmentStart = nil
         recordingElapsedSec = accumulatedElapsedSec
         isPaused = true
+        clearCallEndCountdown()
         resetRecordingWaveform()
         liveSpeakers?.cancel()
         let monitor = screenshotMonitor
@@ -1271,6 +1355,7 @@ final class AppModel {
               let engine, let store, let paths else { return }
         changingRecording = true
         captureState = .finalizing
+        stopCallEndMonitoring()
 
         let stoppedPipeline = pipeline
         pipeline = nil

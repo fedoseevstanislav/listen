@@ -591,6 +591,26 @@ struct WorkspaceView: View {
                     .background(.regularMaterial, in: Capsule())
                     .help(warning.help)
             }
+            if let countdown = model.callEndCountdown {
+                HStack(spacing: 8) {
+                    Image(systemName: "phone.down.fill")
+                        .foregroundStyle(.secondary)
+                        .accessibilityHidden(true)
+                    Text("\(countdown.appName) call ended · Stopping in \(countdown.secondsRemaining)s")
+                        .font(.caption.weight(.medium))
+                    Button("Keep Recording") { model.keepRecordingAfterCallEnd() }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    Button("Stop Now") { model.stopNowAfterCallEnd() }
+                        .buttonStyle(.borderedProminent)
+                        .tint(Color(red: 0.78, green: 0.10, blue: 0.14))
+                        .controlSize(.mini)
+                        .disabled(model.changingRecording)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(.regularMaterial, in: Capsule())
+            }
             Group {
                 if model.captureState == .finalizing {
                     HStack(spacing: 8) {

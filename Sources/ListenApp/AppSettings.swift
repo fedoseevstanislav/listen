@@ -40,6 +40,13 @@ final class AppSettings {
     var sharedMicrophoneRoom: Bool {
         didSet { defaults.set(sharedMicrophoneRoom, forKey: "sharedMicrophoneRoom") }
     }
+    @ObservationIgnored var onAutoStopDisabled: (@MainActor () -> Void)?
+    var autoStopOnCallEnd: Bool {
+        didSet {
+            defaults.set(autoStopOnCallEnd, forKey: "autoStopOnCallEnd")
+            if !autoStopOnCallEnd { onAutoStopDisabled?() }
+        }
+    }
     var exportFolder: String { didSet { defaults.set(exportFolder, forKey: "exportFolder") } }
     var retention: AudioTTL { didSet { defaults.set(retention.rawValue, forKey: "retention") } }
     var voiceprintMatchThreshold: Double {
@@ -99,6 +106,7 @@ final class AppSettings {
             ?? .auto
         defaultPrivacy = defaults.bool(forKey: "defaultPrivacy")
         sharedMicrophoneRoom = defaults.bool(forKey: "sharedMicrophoneRoom")
+        autoStopOnCallEnd = defaults.object(forKey: "autoStopOnCallEnd") as? Bool ?? true
         exportFolder = defaults.string(forKey: "exportFolder") ?? Self.defaultExport.path
         retention = defaults.string(forKey: "retention").flatMap(AudioTTL.init(rawValue:)) ?? .quarter
         let threshold = defaults.object(forKey: "voiceprint_match_threshold") as? Double
