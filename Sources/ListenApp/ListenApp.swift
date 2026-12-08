@@ -137,26 +137,28 @@ private final class ListenAppDelegate: NSObject, NSApplicationDelegate {
 
         let request = UUID()
         quitRequest = request
-        Task {
+        Task { @MainActor [weak self] in
             do {
                 try await model.prepareToQuit()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
-                    self?.finishQuit(sender, request: request, error: "Listen is still saving your notes. Try quitting again.")
+                let timeout = Task { @MainActor [weak self] in
+                    do { try await Task.sleep(for: .seconds(3)) } catch { return }
+                    self?.finishQuit(request: request, error: "Listen is still saving your notes. Try quitting again.")
                 }
+                defer { timeout.cancel() }
                 try await model.flushDirtyNotes()
-                finishQuit(sender, request: request)
+                self?.finishQuit(request: request)
             } catch {
-                finishQuit(sender, request: request, error: "Listen could not save your notes before quitting.")
+                self?.finishQuit(request: request, error: "Listen could not save your notes before quitting.")
             }
         }
         return .terminateLater
     }
 
-    private func finishQuit(_ sender: NSApplication, request: UUID, error: String? = nil) {
+    private func finishQuit(request: UUID, error: String? = nil) {
         guard quitRequest == request else { return }
         quitRequest = nil
         if let error { model?.cancelQuitting(message: error) }
-        sender.reply(toApplicationShouldTerminate: error == nil)
+        NSApp.reply(toApplicationShouldTerminate: error == nil)
     }
 }
 
@@ -193,8 +195,10 @@ private struct ListenMenu: View {
         }
         if model.isRecording {
             Button("Open Current Meeting") {
-                model.selectRecordingMeeting()
-                openWorkspace()
+                if model.openWorkspaceAction == nil {
+                    model.openWorkspaceAction = { [openWindow] in openWindow(id: "workspace") }
+                }
+                model.openActiveRecordingInWorkspace()
             }
             if model.recordingMeetingID != nil {
                 Button(model.isPaused ? "Resume Recording" : "Pause Recording") {

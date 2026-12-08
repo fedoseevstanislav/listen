@@ -22,7 +22,12 @@ final class DictationHUDController {
     private var waveMeter = VoiceWaveMeter(barCount: 9)
     private var panel: NonActivatingHUDPanel?
     private var dismissTask: Task<Void, Never>?
-    private let size = NSSize(width: 400, height: 70)
+    private static let size = NSSize(width: 400, height: 70)
+
+    static func frame(in visibleFrame: NSRect) -> NSRect {
+        NSRect(x: visibleFrame.midX - size.width / 2, y: visibleFrame.minY + 48,
+               width: size.width, height: size.height)
+    }
 
     deinit {
         dismissTask?.cancel()
@@ -81,6 +86,7 @@ final class DictationHUDController {
         if let existing = self.panel {
             panel = existing
         } else {
+            let size = Self.size
             panel = NonActivatingHUDPanel(contentRect: NSRect(origin: .zero, size: size),
                                           styleMask: [.borderless, .nonactivatingPanel],
                                           backing: .buffered, defer: false)
@@ -100,8 +106,7 @@ final class DictationHUDController {
 
         if !panel.isVisible,
            let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main {
-            let frame = screen.visibleFrame
-            panel.setFrameOrigin(NSPoint(x: frame.midX - size.width / 2, y: frame.minY + 48))
+            panel.setFrameOrigin(Self.frame(in: screen.visibleFrame).origin)
         }
         panel.orderFrontRegardless()
     }

@@ -47,6 +47,26 @@ final class AppSettings {
             if !autoStopOnCallEnd { onAutoStopDisabled?() }
         }
     }
+    @ObservationIgnored var onOverlayPreferenceChanged: (@MainActor () -> Void)?
+    var showFloatingCallPrompt: Bool {
+        didSet {
+            defaults.set(showFloatingCallPrompt, forKey: "showFloatingCallPrompt")
+            onOverlayPreferenceChanged?()
+        }
+    }
+    var showFloatingRecordingWidget: Bool {
+        didSet {
+            defaults.set(showFloatingRecordingWidget, forKey: "showFloatingRecordingWidget")
+            onOverlayPreferenceChanged?()
+        }
+    }
+    @ObservationIgnored var onAutoStartEnabled: (@MainActor () -> Void)?
+    var autoStartOnCall: Bool {
+        didSet {
+            defaults.set(autoStartOnCall, forKey: "autoStartOnCall")
+            if autoStartOnCall, !oldValue { onAutoStartEnabled?() }
+        }
+    }
     var exportFolder: String { didSet { defaults.set(exportFolder, forKey: "exportFolder") } }
     var retention: AudioTTL { didSet { defaults.set(retention.rawValue, forKey: "retention") } }
     var voiceprintMatchThreshold: Double {
@@ -107,6 +127,9 @@ final class AppSettings {
         defaultPrivacy = defaults.bool(forKey: "defaultPrivacy")
         sharedMicrophoneRoom = defaults.bool(forKey: "sharedMicrophoneRoom")
         autoStopOnCallEnd = defaults.object(forKey: "autoStopOnCallEnd") as? Bool ?? true
+        showFloatingCallPrompt = defaults.object(forKey: "showFloatingCallPrompt") as? Bool ?? true
+        showFloatingRecordingWidget = defaults.object(forKey: "showFloatingRecordingWidget") as? Bool ?? true
+        autoStartOnCall = defaults.bool(forKey: "autoStartOnCall")
         exportFolder = defaults.string(forKey: "exportFolder") ?? Self.defaultExport.path
         retention = defaults.string(forKey: "retention").flatMap(AudioTTL.init(rawValue:)) ?? .quarter
         let threshold = defaults.object(forKey: "voiceprint_match_threshold") as? Double

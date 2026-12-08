@@ -9,6 +9,7 @@ struct WorkspaceView: View {
     @FocusState private var focusedTitle: MeetingID?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.openSettings) private var openSettings
+    @Environment(\.openWindow) private var openWindow
 
     init(model: AppModel) {
         self.model = model
@@ -99,8 +100,12 @@ struct WorkspaceView: View {
         )) {
             inspectorContent
         }
+        .background { WorkspaceWindowReader(model: model).allowsHitTesting(false) }
         .task(id: model.selectedID) { await model.select(model.selectedID) }
-        .onAppear { model.refreshDictationAccessibility() }
+        .onAppear {
+            model.openWorkspaceAction = { [openWindow] in openWindow(id: "workspace") }
+            model.refreshDictationAccessibility()
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             model.refreshDictationAccessibility()
         }
@@ -344,7 +349,7 @@ struct WorkspaceView: View {
                             }
                             Spacer()
                             Button("Record") {
-                                Task { await model.startRecording(calendarEvent: event) }
+                                Task { await model.startMeeting(from: event) }
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
@@ -691,7 +696,7 @@ struct WorkspaceView: View {
                     .foregroundStyle(.secondary)
                 Text(model.promptTitle ?? prompt.title).font(.callout.weight(.medium)).lineLimit(1)
                 Spacer()
-                Button("Start Recording") { Task { await model.start(privacy: model.privacyMode) } }
+                Button("Start Recording") { Task { await model.startMeeting(from: prompt.event) } }
                     .buttonStyle(.borderedProminent)
                     .help(model.startRecordingHelp)
                 Button("Dismiss") { Task { await model.dismissPrompt() } }
@@ -1310,6 +1315,27 @@ struct WorkspaceView: View {
         .font(.caption.weight(.semibold))
         .disabled(!canAssign && !hasAudio)
         .help("Click to assign a speaker name or save this turn as a voice sample")
+    }
+}
+
+private struct WorkspaceWindowReader: NSViewRepresentable {
+    let model: AppModel
+
+    func makeNSView(context: Context) -> WindowReaderView {
+        let view = WindowReaderView()
+        view.model = model
+        return view
+    }
+
+    func updateNSView(_ nsView: WindowReaderView, context: Context) {}
+
+    final class WindowReaderView: NSView {
+        weak var model: AppModel?
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let window { model?.workspaceWindow = window }
+        }
     }
 }
 

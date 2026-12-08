@@ -179,6 +179,54 @@ struct CalendarAndTriggerTests {
         #expect(coordinator.prompt == nil)
     }
 
+    @Test
+    func callOnlyPromptRemainsArmedUntilTheCallEnds() {
+        var coordinator = MeetingTriggerCoordinator()
+        var machine = CaptureStateMachine()
+        let prompt = coordinator.update(events: [], callActive: true, machine: &machine, at: now)
+        #expect(prompt != nil)
+        #expect(prompt?.event == nil)
+        #expect(coordinator.update(events: [], callActive: true, machine: &machine,
+                                   at: now.addingTimeInterval(120)) == prompt)
+        #expect(machine.state == .armed)
+        #expect(coordinator.update(events: [], callActive: false, machine: &machine,
+                                   at: now.addingTimeInterval(121)) == nil)
+        #expect(machine.state == .idle)
+        #expect(coordinator.update(events: [], callActive: true, machine: &machine,
+                                   at: now.addingTimeInterval(122)) != nil)
+    }
+
+    @Test(arguments: [false, true])
+    func stoppingAnApprovedCallDoesNotRearmTheCallOrItsCalendarEvent(withCalendarEvent: Bool) {
+        let event = CalendarEvent(id: "call-event", title: "Planning", startsAt: now,
+                                  endsAt: now.addingTimeInterval(1_800))
+        let events = withCalendarEvent ? [event] : []
+        var coordinator = MeetingTriggerCoordinator()
+        var machine = CaptureStateMachine()
+        let prompt = coordinator.update(events: events, callActive: true, machine: &machine, at: now)
+        #expect(prompt != nil)
+        #expect(prompt?.event == events.first)
+        coordinator.approve(.tap, machine: &machine)
+        #expect(machine.state == .recordingTap)
+        #expect(coordinator.prompt == nil)
+
+        let stoppedAt = now.addingTimeInterval(30)
+        let stopped = machine.handle(.stop, at: stoppedAt)
+        #expect(stopped)
+        let finished = machine.handle(.finished(.final), at: stoppedAt)
+        #expect(finished)
+        #expect(coordinator.update(events: events, callActive: true, machine: &machine, at: stoppedAt) == nil)
+        #expect(coordinator.handledCall)
+        #expect(machine.state == .idle)
+        #expect(coordinator.update(events: events, callActive: false, machine: &machine,
+                                   at: stoppedAt.addingTimeInterval(1)) == nil)
+        let nextCall = coordinator.update(events: events, callActive: true, machine: &machine,
+                                          at: stoppedAt.addingTimeInterval(2))
+        #expect(nextCall != nil)
+        #expect(nextCall?.event == nil)
+        #expect(!coordinator.handledCall)
+    }
+
     private func eventJSON(id: String, uid: String, at offset: TimeInterval, title: String) -> String {
         let formatter = ISO8601DateFormatter()
         let start = formatter.string(from: now.addingTimeInterval(offset))
@@ -211,6 +259,26 @@ struct CalendarAndTriggerTests {
                                        endsAt: now.addingTimeInterval(900))
         #expect(coordinator.update(events: events + [backToBack], callActive: true, machine: &machine,
                                    at: now.addingTimeInterval(260))?.event == backToBack)
+    }
+
+    @Test
+    func differentCalendarPromptDoesNotMakeTheHandledCallEligibleAgain() {
+        let first = CalendarEvent(id: "first-call-event", title: "Planning", startsAt: now,
+                                  endsAt: now.addingTimeInterval(900))
+        let second = CalendarEvent(id: "next-call-event", title: "Review", startsAt: now.addingTimeInterval(30),
+                                   endsAt: now.addingTimeInterval(900))
+        var coordinator = MeetingTriggerCoordinator()
+        var machine = CaptureStateMachine()
+        #expect(coordinator.update(events: [first, second], callActive: true, machine: &machine,
+                                   at: now)?.event == first)
+        coordinator.approve(.tap, machine: &machine)
+        let stopped = machine.handle(.stop)
+        #expect(stopped)
+        let finished = machine.handle(.finished(.final))
+        #expect(finished)
+        #expect(coordinator.update(events: [first, second], callActive: true, machine: &machine,
+                                   at: now.addingTimeInterval(10))?.event == second)
+        #expect(coordinator.handledCall)
     }
 
     @Test
@@ -306,6 +374,51 @@ struct CalendarAndTriggerTests {
         #expect(monitor.update(activeCall: nil, at: now.addingTimeInterval(60)) == .none)
         #expect(monitor.update(activeCall: nil, at: now.addingTimeInterval(3_600)) == .none)
         #expect(monitor.observedCallApp == nil)
+    }
+
+    @Test
+    func sustainedGenericBrowserCallArmsGraceAndCountdown() {
+        var monitor = CallEndMonitor()
+        #expect(monitor.genericCallArmDuration == 15)
+        #expect(monitor.update(activeCall: browserCall, at: now) == .none)
+        #expect(monitor.update(activeCall: browserCall, at: now.addingTimeInterval(14.99)) == .none)
+        #expect(monitor.observedCallApp == nil)
+        #expect(monitor.update(activeCall: browserCall, at: now.addingTimeInterval(15)) == .none)
+        #expect(monitor.observedCallApp == "Browser Call")
+
+        let firstAbsence = now.addingTimeInterval(16)
+        #expect(monitor.update(activeCall: nil, at: firstAbsence) == .none)
+        #expect(monitor.update(activeCall: nil, at: firstAbsence.addingTimeInterval(9.99)) == .none)
+        for offset in 10..<20 {
+            #expect(monitor.update(activeCall: nil, at: firstAbsence.addingTimeInterval(Double(offset)))
+                    == .countdown(appName: "Browser Call", secondsRemaining: 20 - offset))
+        }
+        #expect(monitor.update(activeCall: nil, at: firstAbsence.addingTimeInterval(20))
+                == .shouldStop(appName: "Browser Call"))
+    }
+
+    @Test
+    func interruptedGenericBrowserInputDoesNotAccumulateArmTime() {
+        var monitor = CallEndMonitor()
+        #expect(monitor.update(activeCall: browserCall, at: now) == .none)
+        #expect(monitor.update(activeCall: browserCall, at: now.addingTimeInterval(10)) == .none)
+        #expect(monitor.update(activeCall: nil, at: now.addingTimeInterval(11)) == .none)
+        #expect(monitor.update(activeCall: browserCall, at: now.addingTimeInterval(12)) == .none)
+        #expect(monitor.update(activeCall: browserCall, at: now.addingTimeInterval(22)) == .none)
+        #expect(monitor.observedCallApp == nil)
+        #expect(monitor.update(activeCall: nil, at: now.addingTimeInterval(23)) == .none)
+        #expect(monitor.update(activeCall: nil, at: now.addingTimeInterval(60)) == .none)
+    }
+
+    @Test
+    func suspendedObservationClearsUnconfirmedBrowserInput() {
+        var monitor = CallEndMonitor()
+        _ = monitor.update(activeCall: browserCall, at: now)
+        monitor.suspendObservation()
+        #expect(monitor.update(activeCall: browserCall, at: now.addingTimeInterval(60)) == .none)
+        #expect(monitor.observedCallApp == nil)
+        _ = monitor.update(activeCall: browserCall, at: now.addingTimeInterval(75))
+        #expect(monitor.observedCallApp == "Browser Call")
     }
 
     @Test
