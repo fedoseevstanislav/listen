@@ -149,6 +149,7 @@ public actor AudioCaptureEngine {
     private var drain: AudioArchiveDrain?
     private var polling: Task<Void, Never>?
     private var captureFailure: (any Error)?
+    private var stopWaiters: [CheckedContinuation<MeetingStatus, any Error>] = []
     private var expectsSystemAudio = false
     private var systemEnabled = false
     private var starting = false
@@ -275,6 +276,10 @@ public actor AudioCaptureEngine {
 
     @discardableResult
     public func stop() async throws -> MeetingStatus {
+        if machine.state == .finalizing {
+            // A capture failure may already be closing the screen stream.
+            return try await withCheckedThrowingContinuation { stopWaiters.append($0) }
+        }
         if let captureFailure { throw captureFailure }
         guard machine.handle(.stop) else { return machine.completion ?? .failed }
         return try await finishCapture(error: nil)
@@ -406,8 +411,11 @@ public actor AudioCaptureEngine {
         captureFailure = failure
         let status: MeetingStatus = failure == nil ? .final : .failed
         machine.handle(.finished(status))
-        if let failure { throw failure }
-        return status
+        let result: Result<MeetingStatus, any Error> = if let failure { .failure(failure) } else { .success(status) }
+        let waiters = stopWaiters
+        stopWaiters.removeAll()
+        for waiter in waiters { waiter.resume(with: result) }
+        return try result.get()
     }
 }
 
