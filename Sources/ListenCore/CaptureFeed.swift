@@ -79,11 +79,13 @@ struct AudioMeterLevel {
 }
 
 public struct VoiceWaveMeter: Sendable {
-    private static let defaultFloorDB: Double = -38
-    private static let minFloorDB: Double = -42
-    private static let maxFloorDB: Double = -24
-    private static let gateMarginDB: Double = 5.0
-    private static let dynamicRangeDB: Double = 24.0
+    private static let defaultFloorDB: Double = -50
+    private static let minFloorDB: Double = -56
+    private static let maxFloorDB: Double = -26
+    private static let gateMarginDB: Double = 6.0
+    private static let floorAdaptMarginDB: Double = 10.0
+    private static let dynamicRangeDB: Double = 28.0
+    private static let responseExponent: Double = 0.80
 
     /// History ordered from oldest to newest.
     public private(set) var bars: [Double]
@@ -105,13 +107,14 @@ public struct VoiceWaveMeter: Sendable {
         let clamped = meterLevel.isFinite ? min(max(meterLevel, 0), 1) : 0
         let linear = clamped * clamped // Undo AudioMeterLevel's square root before converting to dB.
         let db = linear > 1e-6 ? 20 * log10(linear) : -120.0
-        if db > -90 && db <= noiseFloorDB + 8.0 {
+        if db > -90 && db <= noiseFloorDB + Self.floorAdaptMarginDB {
             let alpha = db > noiseFloorDB ? 0.12 : 0.20
             noiseFloorDB = min(Self.maxFloorDB, max(Self.minFloorDB, noiseFloorDB + alpha * (db - noiseFloorDB)))
         }
 
         let gateDB = noiseFloorDB + Self.gateMarginDB
-        let normalized = db <= gateDB ? 0 : min(1, (db - gateDB) / Self.dynamicRangeDB)
+        let linearNormalized = db <= gateDB ? 0 : min(1, (db - gateDB) / Self.dynamicRangeDB)
+        let normalized = linearNormalized > 0 ? pow(linearNormalized, Self.responseExponent) : 0
         currentLevel = normalized
         if bars.count > 1 {
             bars.removeFirst()

@@ -78,20 +78,22 @@ struct CaptureFeedTests {
 
     @Test
     func quietRoomRemainsAtZero() {
-        var meter = VoiceWaveMeter()
-        let quiet = meterLevel(db: -45)
         let zeros = [Double](repeating: 0, count: 9)
-        for _ in 0..<30 {
-            let bars = meter.push(meterLevel: quiet)
-            #expect(bars == zeros)
-            #expect(meter.currentLevel == 0)
+        for db in [-55.0, -60.0] {
+            var meter = VoiceWaveMeter()
+            let quiet = meterLevel(db: db)
+            for _ in 0..<30 {
+                let bars = meter.push(meterLevel: quiet)
+                #expect(bars == zeros)
+                #expect(meter.currentLevel == 0)
+            }
         }
     }
 
     @Test
     func steadyAmbientNoiseSettlesWithinTenTicks() {
         var meter = VoiceWaveMeter(barCount: 7)
-        let ambient = meterLevel(db: -31)
+        let ambient = meterLevel(db: -42)
         meter.push(meterLevel: ambient)
         #expect(meter.currentLevel > 0)
 
@@ -103,26 +105,34 @@ struct CaptureFeedTests {
     }
 
     @Test
-    func speechBreaksThroughWithoutRaisingTheFloor() {
+    func softAndNormalSpeechBreakThroughWithoutRaisingTheFloor() {
         var meter = VoiceWaveMeter()
-        let speech = meterLevel(db: -18)
-        meter.push(meterLevel: speech)
+        let soft = meterLevel(db: -36)
+        let bars = meter.push(meterLevel: soft)
         let onset = meter.currentLevel
-        #expect(onset > 0.4)
-        #expect(abs(onset - 0.625) < 0.000_001)
+        #expect(bars.last == onset)
+        #expect(onset > 0.30 && onset < 0.50)
+        #expect(abs(onset - pow(8.0 / 28.0, 0.80)) < 0.000_001)
 
         for _ in 0..<30 {
-            meter.push(meterLevel: speech)
+            meter.push(meterLevel: soft)
             #expect(meter.currentLevel == onset)
         }
+
+        meter.push(meterLevel: meterLevel(db: -28))
+        #expect((0.55..<0.75).contains(meter.currentLevel))
+        meter.push(meterLevel: meterLevel(db: -18))
+        #expect((0.85..<1.0).contains(meter.currentLevel))
+        meter.push(meterLevel: meterLevel(db: -14))
+        #expect(meter.currentLevel == 1)
     }
 
     @Test
     func speechPulseRollsFromNewestToOldestThenExits() {
         var meter = VoiceWaveMeter()
-        meter.push(meterLevel: meterLevel(db: -18))
+        meter.push(meterLevel: meterLevel(db: -28))
         let pulse = meter.currentLevel
-        let quiet = meterLevel(db: -45)
+        let quiet = meterLevel(db: -55)
         let zeros = [Double](repeating: 0, count: 9)
         #expect(pulse > 0)
         for index in zeros.indices.reversed() {
@@ -151,8 +161,8 @@ struct CaptureFeedTests {
     @Test
     func resetClearsHistoryAndRestoresTheDefaultFloor() {
         var meter = VoiceWaveMeter(barCount: 7)
-        let ambient = meterLevel(db: -31)
-        let speech = meterLevel(db: -18)
+        let ambient = meterLevel(db: -42)
+        let speech = meterLevel(db: -28)
         meter.push(meterLevel: speech)
         let initialSpeechLevel = meter.currentLevel
         for _ in 0..<10 {
