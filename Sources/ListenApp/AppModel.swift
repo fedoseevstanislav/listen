@@ -279,7 +279,6 @@ final class AppModel: ObservableObject {
     private(set) var changingRecording = false
     private(set) var finalizingMeetingIDs: Set<MeetingID> = []
     private(set) var isPaused = false { didSet { syncMeetingOverlay() } }
-    private(set) var recordingWidgetHiddenForCurrentMeeting = false
     private(set) var activeCall: ActiveConferenceCall?
     private(set) var callEndCountdown: (appName: String, secondsRemaining: Int)? {
         didSet { syncMeetingOverlay() }
@@ -370,13 +369,7 @@ final class AppModel: ObservableObject {
         calendar = CalendarController(settings: settings)
         privacyMode = settings.defaultPrivacy
         settings.onAutoStopDisabled = { [weak self] in self?.clearCallEndCountdown() }
-        settings.onOverlayPreferenceChanged = { [weak self] recordingWidgetEnabled in
-            guard let self else { return }
-            if recordingWidgetEnabled {
-                recordingWidgetHiddenForCurrentMeeting = false
-            }
-            syncMeetingOverlay()
-        }
+        settings.onOverlayPreferenceChanged = { [weak self] in self?.syncMeetingOverlay() }
         settings.onAutoStartEnabled = { [weak self] in self?.scheduleTriggers() }
         settings.onDictationLearningDisabled = { [weak self] in self?.cancelDictationLearning() }
     }
@@ -411,21 +404,6 @@ final class AppModel: ObservableObject {
 
     private func syncMeetingOverlay() {
         meetingOverlay.sync(with: self)
-    }
-
-    @MainActor
-    func hideRecordingWidgetForCurrentMeeting() {
-        recordingWidgetHiddenForCurrentMeeting = true
-        syncMeetingOverlay()
-    }
-
-    @MainActor
-    func showRecordingWidgetForCurrentMeeting() {
-        recordingWidgetHiddenForCurrentMeeting = false
-        if !settings.showFloatingRecordingWidget {
-            settings.showFloatingRecordingWidget = true
-        }
-        syncMeetingOverlay()
     }
 
     func isFinalizing(_ id: MeetingID) -> Bool { finalizingMeetingIDs.contains(id) }
@@ -1183,7 +1161,6 @@ final class AppModel: ObservableObject {
 
             let document = existing ?? MeetingDocument(manifest: manifest)
             if existing == nil { document.recordingGeneration += 1 }
-            recordingWidgetHiddenForCurrentMeeting = false
             activeID = id
             startCallEndMonitoring(for: id)
             documents[id] = document
@@ -1483,7 +1460,6 @@ final class AppModel: ObservableObject {
         let speakerThreshold = settings.voiceprintMatchThreshold
         finalizingMeetingIDs.insert(id)
         activeID = nil
-        recordingWidgetHiddenForCurrentMeeting = false
         captureState = .idle
         recordingElapsedSec = 0
         changingRecording = false

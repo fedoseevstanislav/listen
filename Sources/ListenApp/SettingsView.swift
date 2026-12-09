@@ -26,7 +26,7 @@ struct SettingsView: View {
                     Text("Offer to record from a small card while you work in other apps.")
                         .font(.caption).foregroundStyle(.secondary)
                     Toggle("Show floating recording widget", isOn: $settings.showFloatingRecordingWidget)
-                    Text("Hide it for one meeting from the widget, or toggle it from the menu bar.")
+                    Text("Show a small pill while recording. Click it to open the current notes, or toggle it from the menu bar.")
                         .font(.caption).foregroundStyle(.secondary)
                     Toggle("Auto-start when a conference call is detected", isOn: $settings.autoStartOnCall)
                     Text("Start recording eligible calls using the current Privacy Mode setting.")
