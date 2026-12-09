@@ -9,7 +9,6 @@ struct ListenApp: App {
     private let model: AppModel
 
     init() {
-        WorkspaceSplitPreferences.resetLegacyFrames(in: .standard)
         let model = AppModel()
         self.model = model
         Task { await model.startup() }
@@ -18,9 +17,11 @@ struct ListenApp: App {
     var body: some Scene {
         Window("Listen", id: "workspace") {
             WorkspaceView(model: model)
+                .frame(minWidth: 620, minHeight: 488)
                 .onAppear { appDelegate.model = model }
         }
         .defaultSize(width: 1_040, height: 680)
+        .windowResizability(.contentMinSize)
         .defaultLaunchBehavior(.presented)
         .commands {
             CommandMenu("Meeting") {
