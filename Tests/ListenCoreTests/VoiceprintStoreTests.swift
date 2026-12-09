@@ -119,11 +119,13 @@ struct VoiceprintStoreTests {
         defer { fixture.remove() }
         let store = try VoiceprintStore(paths: fixture.make())
         let speaker = try await store.createProfile(displayName: "Speaker")
+        #expect(VoiceprintStore.defaultMatchThreshold == 0.58)
         try await store.enrollSample(profileID: speaker.id, vector: vector(1), durationSec: 2)
-        let belowThreshold: Float = 0.45
+        let belowThreshold: Float = 0.57
         let probe = vector(belowThreshold, (1 - belowThreshold * belowThreshold).squareRoot())
         #expect(try await store.match(vector: probe, durationSec: 3) == nil)
-        #expect(try await store.match(vector: probe, durationSec: 3, threshold: 0.44) != nil)
+        #expect(try await store.match(vector: probe, durationSec: 3, attendeeHints: [speaker.displayName]) == nil)
+        #expect(try await store.match(vector: probe, durationSec: 3, threshold: 0.56) != nil)
         let second = try await store.enrollSample(profileID: speaker.id, vector: vector(0, 1), durationSec: 3)
         try await store.enrollSample(profileID: speaker.id, vector: vector(0, 0, 1), modelID: "other-model", durationSec: 3)
         let match = try #require(try await store.match(vector: probe, durationSec: 3))
@@ -139,6 +141,30 @@ struct VoiceprintStoreTests {
         try await store.deleteProfile(id: speaker.id)
         #expect(try await store.listSamples(profileID: speaker.id).isEmpty)
         #expect(try await store.listProfiles().isEmpty)
+    }
+
+    @Test(arguments: [Float(0.57), 0.59])
+    func closeRunnerUpRequiresAnExclusiveHintForTheTopProfile(runnerUpScore: Float) async throws {
+        let fixture = TestPaths()
+        defer { fixture.remove() }
+        let store = try VoiceprintStore(paths: fixture.make())
+        let top = try await store.createProfile(displayName: "First Speaker")
+        let runnerUp = try await store.createProfile(displayName: "Second Speaker")
+        for (profile, score) in [(top, runnerUpScore + 0.03), (runnerUp, runnerUpScore)] {
+            let embedding = vector(score, (1 - score * score).squareRoot())
+            try await store.enrollSample(profileID: profile.id, vector: embedding, durationSec: 2)
+        }
+
+        let probe = vector(1)
+        #expect(try await store.match(vector: probe, durationSec: 4) == nil)
+        #expect(try await store.match(vector: probe, durationSec: 4, attendeeHints: [runnerUp.displayName]) == nil)
+        #expect(try await store.match(vector: probe, durationSec: 4,
+                                      attendeeHints: [top.displayName, runnerUp.displayName]) == nil)
+        let hinted = try #require(try await store.match(vector: probe, durationSec: 4,
+                                                          attendeeHints: [" first speaker "]))
+        #expect(hinted.profile.id == top.id)
+        #expect(abs(hinted.score - Double(runnerUpScore + 0.03)) < 0.000_001)
+        #expect(try await store.match(vector: probe, durationSec: 4, margin: 0.02)?.profile.id == top.id)
     }
 
     @Test
@@ -161,6 +187,7 @@ struct VoiceprintStoreTests {
         for profile in [first, invited] {
             try await store.enrollSample(profileID: profile.id, vector: vector(1), durationSec: 2)
         }
+        #expect(try await store.match(vector: vector(1), durationSec: 2) == nil)
         let match = try await store.match(vector: vector(1), durationSec: 2, attendeeHints: [" invited "])
         #expect(match?.profile.id == invited.id)
     }

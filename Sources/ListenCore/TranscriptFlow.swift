@@ -3,7 +3,7 @@ import Foundation
 enum TranscriptTextFormatter {
     static func normalize(_ text: String) -> String {
         guard text.contains("—") else { return text }
-        return text.replacingOccurrences(of: #"([\p{L}\p{M}\p{Nd}\p{Pe}\p{Pf}"'])—(?=\s)"#,
+        return text.replacingOccurrences(of: #"([\p{L}\p{M}\p{Nd}\p{Pe}\p{Pf}%"'])—(?=\s)"#,
                                          with: "$1 —", options: .regularExpression)
             .replacingOccurrences(of: #"(\s)—(?=\p{L})"#, with: "$1— ", options: .regularExpression)
     }

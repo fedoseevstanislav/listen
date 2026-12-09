@@ -32,6 +32,8 @@ public protocol ZoomSpeakerHintProviding: Sendable {
 }
 
 public struct HybridSpeakerResolver: Sendable {
+    public static let minAutoMatchDurationSec: TimeInterval = 4.0
+
     private let diarizer: any DiarizationProvider
     private let voiceprints: VoiceprintStore
     private let meetings: MeetingStore
@@ -146,6 +148,7 @@ public struct HybridSpeakerResolver: Sendable {
             for (label, embedding) in result.clusterEmbeddings {
                 let key = Self.clusterKey(track, label)
                 embeddings[key] = embedding
+                guard embedding.durationSec >= Self.minAutoMatchDurationSec else { continue }
                 if let match = try await voiceprints.match(vector: embedding.vector, durationSec: embedding.durationSec,
                                                             attendeeHints: attendeeHints, threshold: threshold) {
                     assignments[key] = (match.profile.displayName, .voiceprint)

@@ -62,8 +62,8 @@ struct TranscriptFlowTests {
 
     @Test
     func normalizesOneSidedEmDashSpacing() {
-        let input = "проекты— это, проекты —это, 42— next, «quote»— next, (word)— next"
-        let expected = "проекты — это, проекты — это, 42 — next, «quote» — next, (word) — next"
+        let input = #"проекты— это, проекты —это, 42— next, 10%— это, (тест)— да, «quote»— next, “quote”— next, "quote"— next"#
+        let expected = #"проекты — это, проекты — это, 42 — next, 10% — это, (тест) — да, «quote» — next, “quote” — next, "quote" — next"#
         let unchanged = "space — space, two—sided, word -- word, well-known, 3 —4"
         #expect(TranscriptTextFormatter.normalize(input) == expected)
         #expect(TranscriptTextFormatter.normalize(unchanged) == unchanged)

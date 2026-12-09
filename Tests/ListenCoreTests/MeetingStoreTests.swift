@@ -206,6 +206,47 @@ struct MeetingStoreTests {
         #expect(try await store.details(for: id, privacyMode: false)?.turns == turns)
     }
 
+    @Test
+    func relabelsAllMatchingLiveTurnsAndOnlyTheSelectedDiarizedCluster() async throws {
+        let fixture = TestPaths()
+        defer { fixture.remove() }
+        let paths = try fixture.make()
+        let store = MeetingStore(paths: paths)
+        let id = try await store.startMeeting(title: "Meeting", captureMode: .onlineSharedMic,
+                                              sttEngine: "fixture").meetingID
+        let turns: [TranscriptTurn] = [
+            .init(startSec: 56.9, endSec: 58, track: .system, speaker: "Speaker A", speakerSource: .diarizer,
+                  text: "First live turn", speakerCluster: "system:live:56.9:Speaker A"),
+            .init(startSec: 60, endSec: 61, track: .system, speaker: "Speaker A", speakerSource: .diarizer,
+                  text: "Second live turn", speakerCluster: "system:live:60.0:Speaker A"),
+            .init(startSec: 62, endSec: 63, track: .system, speaker: "Speaker B", speakerSource: .diarizer,
+                  text: "Other live speaker", speakerCluster: "system:live:62.0:Speaker B"),
+            .init(startSec: 64, endSec: 65, track: .mic, speaker: "Speaker A", speakerSource: .diarizer,
+                  text: "Other track", speakerCluster: "mic:live:64.0:Speaker A"),
+            .init(startSec: 66, endSec: 67, track: .system, speaker: "Speaker A", speakerSource: .diarizer,
+                  text: "First diarized cluster", speakerCluster: "system:cluster:S1"),
+            .init(startSec: 68, endSec: 69, track: .system, speaker: "Speaker A", speakerSource: .diarizer,
+                  text: "Second diarized cluster", speakerCluster: "system:cluster:S2"),
+        ]
+        for turn in turns { try await store.appendTurn(turn, to: id) }
+
+        let liveCluster = turns[0].speakerGroup
+        let live = try await store.relabelSpeaker(in: id, privacyMode: false, clusterLabel: liveCluster, name: "Guest")
+        var expected = turns
+        for index in 0..<2 {
+            expected[index] = turns[index].assigningSpeaker("Guest", source: .manual, cluster: liveCluster)
+        }
+        #expect(live.turns == expected)
+
+        let diarizedCluster = turns[4].speakerGroup
+        let diarized = try await store.relabelSpeaker(in: id, privacyMode: false, clusterLabel: diarizedCluster,
+                                                       name: "Facilitator")
+        expected[4] = turns[4].assigningSpeaker("Facilitator", source: .manual, cluster: diarizedCluster)
+        #expect(diarized.turns == expected)
+        _ = try await store.finalizeMeeting(id)
+        #expect(try await MeetingStore(paths: paths).details(for: id, privacyMode: false)?.turns == expected)
+    }
+
     @Test(arguments: [false, true])
     func deleteMeetingRemovesOnlyTheSelectedMeetingAndArchive(privacyMode: Bool) async throws {
         let temp = TestPaths()

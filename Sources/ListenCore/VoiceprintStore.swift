@@ -29,7 +29,8 @@ public actor VoiceprintStore {
     public static let modelID = "campplus-192"
     public static let dim = 192
     public static let minSpeechDuration = 2.0
-    public static let defaultMatchThreshold = 0.48
+    public static let defaultMatchThreshold = 0.58
+    public static let defaultMatchMargin: Float = 0.05
     public static let thresholdRange = 0.35...0.75
 
     private let matchThreshold: Double
@@ -177,7 +178,8 @@ public actor VoiceprintStore {
     }
 
     public func match(vector: [Float], durationSec: Double, modelID: String = VoiceprintStore.modelID,
-                      attendeeHints: [String] = [], threshold: Double? = nil) throws
+                      attendeeHints: [String] = [], threshold: Double? = nil,
+                      margin: Float = VoiceprintStore.defaultMatchMargin) throws
         -> (profile: SpeakerProfile, score: Double)? {
         let threshold = threshold ?? matchThreshold
         guard Self.thresholdRange.contains(threshold) else { throw VoiceprintStoreError.invalidThreshold }
@@ -194,7 +196,7 @@ public actor VoiceprintStore {
             (profile: Self.profile(row), vector: try Self.vector(row, 4))
         }
         let hints = Set(attendeeHints.map(Self.nameKey))
-        var best: (profile: SpeakerProfile, score: Double)?
+        var scored: [(profile: SpeakerProfile, score: Double, hinted: Bool)] = []
         let clusters = Dictionary(grouping: samples) { $0.profile.id }
         for id in clusters.keys.sorted() {
             var sum = [Float](repeating: 0, count: Self.dim)
@@ -204,15 +206,17 @@ public actor VoiceprintStore {
             }
             guard let centroid = Self.normalized(sum) else { continue }
             let score = min(1, zip(probe, centroid).reduce(0.0) { $0 + Double($1.0) * Double($1.1) })
-            guard score >= threshold else { continue }
-            if let current = best {
-                let preferred = hints.contains(Self.nameKey(profile.displayName))
-                    && !hints.contains(Self.nameKey(current.profile.displayName))
-                guard score > current.score || (score == current.score && preferred) else { continue }
-            }
-            best = (profile, score)
+            scored.append((profile, score, hints.contains(Self.nameKey(profile.displayName))))
         }
-        return best
+        let ranked = scored.sorted {
+            if $0.score == $1.score { return $0.hinted && !$1.hinted }
+            return $0.score > $1.score
+        }
+        guard let best = ranked.first, best.score >= threshold else { return nil }
+        // A runner-up below the threshold can still make the match ambiguous.
+        if let runnerUp = ranked.dropFirst().first, best.score - runnerUp.score < Double(margin),
+           !(best.hinted && !runnerUp.hinted) { return nil }
+        return (best.profile, best.score)
     }
 
     private static func validatedName(_ displayName: String) throws -> String {

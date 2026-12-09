@@ -597,7 +597,16 @@ public actor MeetingStore {
     public func relabelSpeaker(in id: MeetingID, privacyMode: Bool, clusterLabel: String, name: String)
         throws -> MeetingDetails {
         try updateSpeakers(in: id, privacyMode: privacyMode, publishWhileRecording: true) { turns in
-            turns.filter { $0.speakerGroup == clusterLabel }.map {
+            guard let target = turns.first(where: { $0.speakerGroup == clusterLabel }) else { return [] }
+            let livePrefix = "\(target.track.rawValue):live:"
+            let isLiveCluster = clusterLabel.hasPrefix(livePrefix)
+            return turns.filter { turn in
+                if isLiveCluster {
+                    return turn.track == target.track && turn.speaker == target.speaker
+                        && turn.speakerGroup.hasPrefix(livePrefix)
+                }
+                return turn.speakerGroup == clusterLabel
+            }.map {
                 ($0, [$0.assigningSpeaker(name, source: .manual, cluster: clusterLabel)])
             }
         }

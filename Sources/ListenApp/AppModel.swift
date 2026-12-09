@@ -2042,6 +2042,15 @@ final class AppModel: ObservableObject {
                                      voiceprints: voiceprints, meetings: store, zoom: zoom)
     }
 
+    private static func liveSpeakerPollInterval(elapsedSec: TimeInterval) -> Duration? {
+        switch elapsedSec {
+        case ...900: .seconds(20)
+        case ...2700: .seconds(60)
+        case ...7200: .seconds(120)
+        default: nil
+        }
+    }
+
     private func startLiveSpeakers(for document: MeetingDocument, paths: StoragePaths) {
         guard let speakerResolver = recordingSpeakerResolver else { return }
         let manifest = document.manifest
@@ -2051,9 +2060,11 @@ final class AppModel: ObservableObject {
         liveSpeakers = Task { [weak self, weak document] in
             await previous?.value
             while !Task.isCancelled {
-                do { try await Task.sleep(for: .seconds(20)) } catch { return }
+                guard let elapsedSec = self?.elapsedRecordingTime(),
+                      let interval = Self.liveSpeakerPollInterval(elapsedSec: elapsedSec) else { return }
+                do { try await Task.sleep(for: interval) } catch { return }
                 guard let self, let document, self.recordingMeetingID == manifest.meetingID else { return }
-                guard self.elapsedRecordingTime() <= 900 else { return }
+                guard Self.liveSpeakerPollInterval(elapsedSec: self.elapsedRecordingTime()) != nil else { return }
                 guard !self.isPaused, document.liveTranscriptSequence > self.liveSpeakerSequence else { continue }
                 // A live pass is opportunistic. The closed archive is analyzed at Stop.
                 guard let result = try? await speakerResolver.resolveLiveAndApply(to: manifest.meetingID,
