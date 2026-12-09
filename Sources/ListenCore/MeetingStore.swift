@@ -964,9 +964,10 @@ public actor MeetingStore {
             lines += meeting.journal.screenshots.map { "![Screenshot](\($0.path))" }
         }
         lines += ["", "## Transcript", ""]
-        lines += meeting.journal.turns.filter(\.isFinal).sorted { $0.startSec < $1.startSec }.map { turn in
-            let speaker = Self.singleLine(turn.speaker).replacingOccurrences(of: ":", with: "꞉")
-            return "\(speaker): \(Self.singleLine(turn.text))"
+        let paragraphs = TranscriptParagraph.coalescing(meeting.journal.turns.filter(\.isFinal))
+        lines += paragraphs.map { paragraph in
+            let speaker = Self.singleLine(paragraph.speaker).replacingOccurrences(of: ":", with: "꞉")
+            return "\(speaker): \(Self.singleLine(paragraph.text))"
         }
         return Data((lines.joined(separator: "\n") + "\n").utf8)
     }

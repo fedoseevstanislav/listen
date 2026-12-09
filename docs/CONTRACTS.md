@@ -45,7 +45,7 @@ Standard Mode meetings write to `<export_root>/meetings/<meeting_id>/` (UUID v4 
 3. **`meeting.md`** — written atomically on meeting finalization, title changes, speaker re-labeling, and note updates. Live snapshots include finalized turns.
    - YAML frontmatter: `source: listen`, `document_id: '<uuid>'`, `title: '<current title>'`, `meeting_date: 'YYYY-MM-DD'`, `started_at: '<RFC3339>'`, `stt_engine: '<id>'`, `participants: [...]`, `privacy_mode: <bool>` (`false` in `<export_root>`, `true` in `private-meetings/`).
    - A title change replaces Markdown and manifest under the meeting lock. A temporary `.pending-title.json` records the update so Listen can complete an interrupted rename on reopen.
-   - Body sections in fixed order: `## Notes` (optional user/enhanced notes), `## Screenshots` (optional relative Markdown image links), `## Transcript` followed by one turn per line formatted strictly as `<Speaker Label>: <utterance text>` (no inline timestamps breaking speaker-turn parsers).
+   - Body sections in fixed order: `## Notes` (optional user/enhanced notes), `## Screenshots` (optional relative Markdown image links), `## Transcript` followed by one coalesced paragraph per line formatted as `<Speaker Label>: <text>`.
 4. **`screenshots/`** — PNG images (`shot_0001.png`, ...) saved **only** while an active screen share is detected and 64-bit perceptual dHash Hamming distance vs previous saved frame exceeds `dhash_threshold` (default `4`, sampled at `screenshot_interval_sec`, default `5`).
 
 Raw audio files and `voiceprints.sqlite` MUST NEVER be created inside `<export_root>`.

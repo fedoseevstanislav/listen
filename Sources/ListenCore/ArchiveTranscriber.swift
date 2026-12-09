@@ -57,7 +57,7 @@ public actor ArchiveTranscriber {
         let available = wav.byteCount - offset
         let limit = 40 * Self.bytesPerSecond
         let count = min(available, limit)
-        guard count >= (final ? 2 : 10 * Self.bytesPerSecond) else { return nil }
+        guard count >= (final ? 2 : 22 * Self.bytesPerSecond) else { return nil }
         let pcm = try wav.read(from: offset, count: count)
         let vad = EnergyVAD()
         let energies = vad.frameEnergies(in: pcm)
@@ -75,8 +75,7 @@ public actor ArchiveTranscriber {
         let end = offset + cut
         let voiced = energies.indices.prefix((cut + bytesPerFrame - 1) / bytesPerFrame)
             .filter { energies[$0] > threshold }
-        let minimumFrames = final && end == wav.byteCount ? 5 : 8
-        guard voiced.prefix(while: { $0 < cut / bytesPerFrame }).count >= minimumFrames,
+        guard voiced.prefix(while: { $0 < cut / bytesPerFrame }).count >= 5,
               let firstVoiced = voiced.first, let lastVoiced = voiced.last else {
             offsets[track] = end
             return []
