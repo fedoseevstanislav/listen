@@ -1,6 +1,9 @@
 import AppKit
 import Observation
+import QuartzCore
 import SwiftUI
+
+private let recordingPillResizeDuration = 0.15
 
 enum MeetingOverlayMode: Equatable {
     case hidden, callPrompt, recording, recordingCountdown
@@ -19,11 +22,13 @@ enum MeetingOverlayMode: Equatable {
         }
     }
 
-    var size: NSSize {
+    var size: NSSize { size(expanded: false) }
+
+    func size(expanded: Bool = false) -> NSSize {
         switch self {
         case .hidden: .zero
         case .callPrompt: NSSize(width: 304, height: 58)
-        case .recording: NSSize(width: 144, height: 32)
+        case .recording: NSSize(width: expanded ? 212 : 92, height: 30)
         case .recordingCountdown: NSSize(width: 288, height: 68)
         }
     }
@@ -41,6 +46,38 @@ private final class MeetingOverlayWindow: NSPanel {
 }
 
 @MainActor
+private final class TrackingOverlayHostingView: NSHostingView<MeetingOverlayView> {
+    weak var overlayController: MeetingOverlayController?
+    private var hoverArea: NSTrackingArea?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        // AppKit keeps this area in sync as the hosting view changes size.
+        guard overlayController != nil, hoverArea == nil else { return }
+        let area = NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                                  owner: self, userInfo: nil)
+        addTrackingArea(area)
+        hoverArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        guard let hoverArea, event.trackingArea === hoverArea else {
+            super.mouseEntered(with: event)
+            return
+        }
+        if window != nil { overlayController?.mouseEnteredOverlay() }
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        guard let hoverArea, event.trackingArea === hoverArea else {
+            super.mouseExited(with: event)
+            return
+        }
+        if window != nil { overlayController?.mouseExitedOverlay() }
+    }
+}
+
+@MainActor
 final class MeetingOverlayController: NSObject, NSWindowDelegate {
     let hoverState = MeetingOverlayHoverState()
     private var panel: MeetingOverlayWindow?
@@ -48,6 +85,8 @@ final class MeetingOverlayController: NSObject, NSWindowDelegate {
     private var draggedAnchor: NSPoint?
     private var positionedOrigin: NSPoint?
     private var positioning = false
+    private var resizeGeneration = 0
+    private var hoverExitTask: Task<Void, Never>?
 
     func sync(with model: AppModel) {
         let next = MeetingOverlayMode(model: model)
@@ -59,34 +98,58 @@ final class MeetingOverlayController: NSObject, NSWindowDelegate {
 
         let panel = self.panel ?? makePanel(size: next.size)
         self.panel = panel
+        cancelHoverExit()
         hoverState.isHovered = false
         mode = next
-        let hostingView = NSHostingView(rootView: MeetingOverlayView(model: model, mode: next, hover: hoverState))
+        let view = MeetingOverlayView(model: model, mode: next, hover: hoverState)
+        let hostingView = TrackingOverlayHostingView(rootView: view)
+        hostingView.overlayController = next == .recording ? self : nil
         hostingView.sizingOptions = []
         panel.contentView = hostingView
 
-        let anchorScreen = draggedAnchor.flatMap { anchor in
-            screen(at: NSPoint(x: anchor.x - 1, y: anchor.y - 1))
-        }
-        let currentScreen = panel.isVisible ? panel.screen : nil
-        if let screen = currentScreen ?? anchorScreen ?? activeScreen {
-            let visibleFrame = screen.visibleFrame
-            let anchor = draggedAnchor ?? NSPoint(x: visibleFrame.maxX - 16, y: visibleFrame.maxY - 16)
-            position(panel, size: next.size, anchor: anchor, in: visibleFrame)
-        } else {
-            panel.setContentSize(next.size)
-        }
+        position(panel, size: next.size)
         if !panel.isVisible { panel.orderFrontRegardless() }
     }
 
     func hide() {
+        cancelHoverExit()
         hoverState.isHovered = false
         mode = .hidden
+        resizeGeneration += 1
+        positioning = false
         panel?.delegate = nil
         panel?.close()
         panel?.contentView = nil
         panel = nil
         positionedOrigin = nil
+    }
+
+    fileprivate func mouseEnteredOverlay() {
+        cancelHoverExit()
+        setHovered(true)
+    }
+
+    fileprivate func mouseExitedOverlay() {
+        guard mode == .recording, hoverState.isHovered else { return }
+        cancelHoverExit()
+        hoverExitTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .milliseconds(120)) } catch { return }
+            guard let self else { return }
+            hoverExitTask = nil
+            guard let panel, !panel.frame.contains(NSEvent.mouseLocation) else { return }
+            setHovered(false)
+        }
+    }
+
+    private func cancelHoverExit() {
+        hoverExitTask?.cancel()
+        hoverExitTask = nil
+    }
+
+    private func setHovered(_ isHovered: Bool) {
+        guard mode == .recording, let panel, panel.isVisible, hoverState.isHovered != isHovered else { return }
+        hoverState.isHovered = isHovered
+        position(panel, size: mode.size(expanded: isHovered), animated: true)
     }
 
     func windowDidMove(_ notification: Notification) {
@@ -106,20 +169,74 @@ final class MeetingOverlayController: NSObject, NSWindowDelegate {
         NSScreen.screens.first { $0.frame.contains(point) }
     }
 
-    private func position(_ panel: MeetingOverlayWindow, size: NSSize, anchor: NSPoint, in bounds: NSRect) {
-        let maxX = max(bounds.minX, bounds.maxX - size.width)
+    private func position(_ panel: MeetingOverlayWindow, size: NSSize, animated: Bool = false) {
+        let anchorScreen = draggedAnchor.flatMap { anchor in
+            screen(at: NSPoint(x: anchor.x - 1, y: anchor.y - 1))
+        }
+        let currentScreen = panel.isVisible ? panel.screen : nil
+        guard let screen = currentScreen ?? anchorScreen ?? activeScreen else {
+            setFrame(NSRect(origin: panel.frame.origin, size: size), on: panel, animated: animated)
+            return
+        }
+        let bounds = screen.visibleFrame
+        let anchor = draggedAnchor ?? NSPoint(x: bounds.maxX - 16, y: bounds.maxY - 16)
+        position(panel, size: size, anchor: anchor, in: bounds, animated: animated)
+    }
+
+    private func position(_ panel: MeetingOverlayWindow, size: NSSize, anchor: NSPoint, in bounds: NSRect,
+                          animated: Bool = false) {
+        func originX(for width: CGFloat) -> CGFloat {
+            min(max(anchor.x - width, bounds.minX), max(bounds.minX, bounds.maxX - width))
+        }
+
         let maxY = max(bounds.minY, bounds.maxY - size.height)
-        var frame = NSRect(x: min(max(anchor.x - size.width, bounds.minX), maxX),
+        var frame = NSRect(x: originX(for: size.width),
                            y: min(max(anchor.y - size.height, bounds.minY), maxY),
                            width: size.width, height: size.height)
         let dictationFrame = DictationHUDController.frame(in: bounds)
-        if frame.intersects(dictationFrame) {
+        // Use the elongated footprint for both widths so hovering never shifts the pill vertically.
+        let collisionWidth = mode == .recording ? mode.size(expanded: true).width : size.width
+        let collisionFrame = NSRect(x: originX(for: collisionWidth), y: frame.minY,
+                                    width: collisionWidth, height: size.height)
+        if collisionFrame.intersects(dictationFrame) {
             frame.origin.y = min(maxY, dictationFrame.maxY + 8)
         }
+        setFrame(frame, on: panel, animated: animated)
+    }
+
+    private func setFrame(_ frame: NSRect, on panel: MeetingOverlayWindow, animated: Bool) {
+        let wasPositioning = positioning
+        guard panel.frame != frame || wasPositioning else {
+            positionedOrigin = frame.origin
+            return
+        }
+        resizeGeneration += 1
+        let generation = resizeGeneration
         positioning = true
-        defer { positioning = false }
-        if panel.frame != frame { panel.setFrame(frame, display: true) }
-        positionedOrigin = panel.frame.origin
+        if animated && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = recordingPillResizeDuration
+                context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                panel.animator().setFrame(frame, display: true)
+            } completionHandler: { [weak self, weak panel] in
+                Task { @MainActor in
+                    guard let self, let panel, self.resizeGeneration == generation else { return }
+                    self.positionedOrigin = panel.frame.origin
+                    self.positioning = false
+                }
+            }
+        } else {
+            defer { positioning = false }
+            if wasPositioning {
+                // Interrupt an in-flight resize when switching to another overlay mode.
+                NSAnimationContext.runAnimationGroup { context in
+                    context.duration = 0
+                    panel.animator().setFrame(frame, display: true)
+                }
+            }
+            panel.setFrame(frame, display: true)
+            positionedOrigin = panel.frame.origin
+        }
     }
 
     private func makePanel(size: NSSize) -> MeetingOverlayWindow {
@@ -149,7 +266,9 @@ struct MeetingOverlayView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        Group {
+        let isHovered = mode == .recording && hover.isHovered
+        let size = mode.size(expanded: isHovered)
+        return Group {
             switch mode {
             case .hidden:
                 EmptyView()
@@ -161,7 +280,8 @@ struct MeetingOverlayView: View {
                 recordingCountdown
             }
         }
-        .frame(width: mode.size.width, height: mode.size.height)
+        .frame(width: size.width, height: size.height)
+        .animation(reduceMotion ? nil : .easeInOut(duration: recordingPillResizeDuration), value: isHovered)
         .allowsWindowActivationEvents()
     }
 
@@ -201,22 +321,26 @@ struct MeetingOverlayView: View {
 
     private var recordingCapsule: some View {
         let isHovered = hover.isHovered
-        return ZStack {
+        return HStack(spacing: 0) {
             recordingStatusButton
-                .opacity(isHovered ? 0 : 1)
-                .allowsHitTesting(!isHovered)
-                .accessibilityHidden(isHovered)
-            recordingControls
-                .opacity(isHovered ? 1 : 0)
-                .allowsHitTesting(isHovered)
-                .accessibilityHidden(!isHovered)
+                .frame(width: mode.size.width)
+            if isHovered {
+                HStack(spacing: 6) {
+                    Rectangle()
+                        .fill(Color.primary.opacity(0.12))
+                        .frame(width: 0.5, height: 14)
+                        .accessibilityHidden(true)
+                    recordingControls(spacing: 3)
+                }
+                .fixedSize()
+                .transition(.opacity)
+            }
         }
-        .frame(width: mode.size.width, height: mode.size.height)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .clipped()
         .background { surface(Capsule()) }
         .contentShape(Capsule())
         .opacity(isHovered ? 1 : 0.86)
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: isHovered)
-        .onHover { hover.isHovered = $0 }
     }
 
     private var recordingStatusButton: some View {
@@ -248,8 +372,8 @@ struct MeetingOverlayView: View {
         .help("Open Listen notes")
     }
 
-    private var recordingControls: some View {
-        HStack(spacing: 8) {
+    private func recordingControls(spacing: CGFloat = 8) -> some View {
+        HStack(spacing: spacing) {
             IconButton(symbol: "doc.text", title: "Open Listen notes", action: model.openActiveRecordingInWorkspace)
             IconButton(symbol: model.isPaused ? "play.fill" : "pause.fill",
                        title: model.isPaused ? "Resume recording" : "Pause recording") {
@@ -289,7 +413,7 @@ struct MeetingOverlayView: View {
             HStack(spacing: 8) {
                 recordingStatusButton
                 Spacer(minLength: 0)
-                recordingControls
+                recordingControls()
             }
             .padding(.horizontal, 12)
             .frame(height: 32)
