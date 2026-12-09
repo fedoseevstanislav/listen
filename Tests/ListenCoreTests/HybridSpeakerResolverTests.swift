@@ -383,7 +383,7 @@ struct HybridSpeakerResolverTests {
         ]
 
         let resolution = try await resolver.resolve(mode: .onlineSolo, tracks: [.mic: micURL, .system: systemURL],
-                                                     turns: turns)
+                                                     turns: turns, attendeeHints: ["Calendar Guest"])
         #expect(resolution.turns.map(\.speaker) == ["Me", "Speaker S1", "Me", "Speaker S2", "Speaker S2"])
         #expect(resolution.turns.map(\.speakerSource) == [.trackDefault, .diarizer, .trackDefault, .diarizer, .diarizer])
         #expect(resolution.turns.map(\.speakerGroup)
@@ -442,10 +442,94 @@ struct HybridSpeakerResolverTests {
         let zoom = Zoom()
         let resolver = HybridSpeakerResolver(diarizer: Diarizer(), voiceprints: voiceprints,
                                              meetings: MeetingStore(paths: paths), zoom: zoom)
-        let output = try await resolver.resolve(mode: .onlineSolo, tracks: [.system: fixture.root], turns: turns())
+        let output = try await resolver.resolve(mode: .onlineSolo, tracks: [.system: fixture.root], turns: turns(),
+                                                attendeeHints: ["Calendar Guest"])
         #expect(output.turns[1].speaker == "Guest")
         #expect(output.turns[1].speakerSource == .zoomAX)
         #expect(await zoom.calls == 1)
+    }
+
+    @Test
+    func calendarNamesSingleRemoteClusterAndPersistsTheAssignment() async throws {
+        let fixture = TestPaths()
+        defer { fixture.remove() }
+        let paths = try fixture.make()
+        let store = MeetingStore(paths: paths)
+        let voiceprints = try VoiceprintStore(paths: paths)
+        _ = try await voiceprints.createProfile(displayName: "Owner", isSelf: true)
+        let resolver = HybridSpeakerResolver(diarizer: Diarizer(), voiceprints: voiceprints, meetings: store)
+        let meeting = try await store.startMeeting(title: "Meeting", captureMode: .onlineSolo, sttEngine: "fixture")
+        for turn in turns() { try await store.appendTurn(turn, to: meeting.meetingID) }
+        let result = try #require(try await resolver.resolveAndApply(to: meeting.meetingID, privacyMode: false,
+            tracks: [.system: fixture.root], attendeeHints: [" ", " me ", "OWNER", " Guest ", "guest"], zoomHints: []))
+        #expect(result.meeting.turns.map(\.speaker) == ["Me", "Guest"])
+        #expect(result.meeting.turns.map(\.speakerSource) == [.trackDefault, .calendarAttendee])
+        #expect(result.meeting.turns.last?.speakerGroup == "system:cluster:S1")
+        #expect(SpeakerSource.calendarAttendee.rawValue == "calendar_attendee")
+        _ = try await store.finalizeMeeting(meeting.meetingID)
+        let replay = MeetingStore(paths: paths)
+        let details = try #require(try await replay.details(for: meeting.meetingID, privacyMode: false))
+        #expect(details.turns.last?.speakerSource == .calendarAttendee)
+    }
+
+    @Test(arguments: [["", "Me", "Owner"], ["First Guest", "Second Guest"]])
+    func calendarKeepsDiarizerLabelWithoutOneEligibleName(attendees: [String]) async throws {
+        let fixture = TestPaths()
+        defer { fixture.remove() }
+        let paths = try fixture.make()
+        let voiceprints = try VoiceprintStore(paths: paths)
+        _ = try await voiceprints.createProfile(displayName: "Owner", isSelf: true)
+        let resolver = HybridSpeakerResolver(diarizer: Diarizer(), voiceprints: voiceprints,
+                                             meetings: MeetingStore(paths: paths))
+        let result = try await resolver.resolve(mode: .onlineSolo, tracks: [.system: fixture.root], turns: turns(),
+                                                attendeeHints: attendees, zoomHints: [])
+        #expect(result.turns.last?.speaker == "Speaker S1")
+        #expect(result.turns.last?.speakerSource == .diarizer)
+    }
+
+    @Test
+    func calendarExcludesNamesAlreadyAssignedByVoiceprint() async throws {
+        let fixture = TestPaths()
+        defer { fixture.remove() }
+        let paths = try fixture.make()
+        let voiceprints = try VoiceprintStore(paths: paths)
+        let enrolled = try await voiceprints.createProfile(displayName: "Enrolled")
+        try await voiceprints.enrollSample(profileID: enrolled.id, vector: Self.vector, durationSec: 3)
+        let diarizer = ScriptedDiarizer { _ in
+            .init(segments: [.init(startSec: 0, endSec: 3, clusterLabel: "S1"),
+                             .init(startSec: 3, endSec: 6, clusterLabel: "S2")],
+                  clusterEmbeddings: ["S1": (Self.vector, 3)])
+        }
+        let resolver = HybridSpeakerResolver(diarizer: diarizer, voiceprints: voiceprints,
+                                             meetings: MeetingStore(paths: paths))
+        let later = TranscriptTurn(startSec: 3, endSec: 6, track: .system, speaker: "Remote",
+                                   speakerSource: .trackDefault, text: "Second reply")
+        let result = try await resolver.resolve(mode: .onlineSolo, tracks: [.system: fixture.root],
+            turns: turns() + [later], attendeeHints: ["Guest", " enrolled "], zoomHints: [])
+        #expect(result.turns.map(\.speaker) == ["Me", "Enrolled", "Guest"])
+        #expect(result.turns.map(\.speakerSource) == [.trackDefault, .voiceprint, .calendarAttendee])
+    }
+
+    @Test(arguments: [false, true])
+    func manualTurnPreventsCalendarFromRenamingItsCluster(enroll: Bool) async throws {
+        let fixture = TestPaths()
+        defer { fixture.remove() }
+        let paths = try fixture.make()
+        let voiceprints = try VoiceprintStore(paths: paths)
+        if enroll {
+            let profile = try await voiceprints.createProfile(displayName: "Enrolled")
+            try await voiceprints.enrollSample(profileID: profile.id, vector: Self.vector, durationSec: 3)
+        }
+        let resolver = HybridSpeakerResolver(diarizer: Diarizer(), voiceprints: voiceprints,
+                                             meetings: MeetingStore(paths: paths))
+        let manual = TranscriptTurn(startSec: 0, endSec: 1, track: .system, speaker: "Assigned",
+                                    speakerSource: .manual, text: "First reply")
+        let later = TranscriptTurn(startSec: 1, endSec: 3, track: .system, speaker: "Remote",
+                                   speakerSource: .trackDefault, text: "Second reply")
+        let result = try await resolver.resolve(mode: .onlineSolo, tracks: [.system: fixture.root],
+            turns: [manual, later], attendeeHints: ["Calendar Guest"], zoomHints: enroll ? ["Zoom Guest"] : [])
+        #expect(result.turns.map(\.speaker) == ["Assigned", enroll ? "Enrolled" : "Speaker S1"])
+        #expect(result.turns.map(\.speakerSource) == [.manual, enroll ? .voiceprint : .diarizer])
     }
 
     @Test

@@ -713,7 +713,7 @@ struct WorkspaceView: View {
         let participants = MeetingParticipants.summarize(
             paragraphs: document.paragraphs,
             manifestParticipants: document.manifest.participants,
-            calendarAttendees: document.attendeeNames + (document.manifest.calendarAttendeeNames ?? [])
+            calendarAttendees: document.attendeeNames
         )
         return VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 5) {

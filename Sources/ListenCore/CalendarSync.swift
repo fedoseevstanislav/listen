@@ -354,7 +354,15 @@ public actor GoogleCalendarClient {
         let start: DateValue?
         let end: DateValue?
         let originalStartTime: DateValue?
-        struct Attendee: Decodable { let displayName: String? }
+        struct Attendee: Decodable {
+            let displayName: String?
+            let isSelf: Bool?
+
+            enum CodingKeys: String, CodingKey {
+                case displayName
+                case isSelf = "self"
+            }
+        }
         let hangoutLink: URL?
         let attendees: [Attendee]?
 
@@ -365,7 +373,7 @@ public actor GoogleCalendarClient {
             return CalendarEvent(id: CalendarEvent.occurrenceID(uid: iCalUID ?? id, start: occurrence),
                                  title: summary ?? "Calendar event", startsAt: startsAt, endsAt: endsAt,
                                  isAllDay: start.date != nil, meetingURL: hangoutLink,
-                                 attendeeNames: attendees?.compactMap(\.displayName) ?? [])
+                                 attendeeNames: attendees?.compactMap { $0.isSelf == true ? nil : $0.displayName } ?? [])
         }
     }
 }

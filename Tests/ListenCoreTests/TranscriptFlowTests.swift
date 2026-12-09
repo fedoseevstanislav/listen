@@ -61,6 +61,59 @@ struct TranscriptFlowTests {
     }
 
     @Test
+    func normalizesOneSidedEmDashSpacing() {
+        let input = "проекты— это, проекты —это, 42— next, «quote»— next, (word)— next"
+        let expected = "проекты — это, проекты — это, 42 — next, «quote» — next, (word) — next"
+        let unchanged = "space — space, two—sided, word -- word, well-known, 3 —4"
+        #expect(TranscriptTextFormatter.normalize(input) == expected)
+        #expect(TranscriptTextFormatter.normalize(unchanged) == unchanged)
+        #expect(TranscriptTextFormatter.normalize(expected) == expected)
+    }
+
+    @Test
+    func normalizesTurnsBeforePersistingAndRendering() async throws {
+        let fixture = TestPaths()
+        defer { fixture.remove() }
+        let paths = try fixture.make()
+        let store = MeetingStore(paths: paths)
+        let meeting = try await store.startMeeting(title: "Meeting", captureMode: .offlineRoom, sttEngine: "fixture")
+        let turn = TranscriptTurn(startSec: 1, endSec: 2, track: .mic, speaker: "Me", speakerSource: .trackDefault,
+                                  text: "One— two", words: [.init(text: "One—", startSec: 1, endSec: 1.5)])
+        let saved = try await store.replaceLiveTurns([turn], on: .mic, in: meeting.meetingID).turns
+        #expect(saved.map(\.text) == ["One — two"])
+        #expect(saved.first?.words == turn.words)
+        _ = try await store.finalizeMeeting(meeting.meetingID)
+        let export = paths.meetingDirectory(id: meeting.meetingID, privacyMode: false)
+        let markdown = try String(contentsOf: export.appendingPathComponent("meeting.md"), encoding: .utf8)
+        #expect(markdown.contains("Me: One — two"))
+    }
+
+    @Test
+    func coalescingRepairsRepeatedPartialWordsAndEmDashSeams() {
+        let cases = [
+            ("Вот дом, кот-", "который мы строим.", "Вот дом, который мы строим."),
+            ("Find the trans-", "transcript— here.", "Find the transcript — here."),
+            ("A well-", "known example", "A well- known example"),
+            ("A state-of-", "office notice", "A state-of- office notice"),
+            ("A note--", "noteworthy", "A note-- noteworthy"),
+            ("About trans-", "trans-Atlantic travel", "About trans- trans-Atlantic travel"),
+            ("Try the go-", "go step", "Try the go- go step"),
+            ("A trans-", "Transcript", "A trans- Transcript"),
+            ("The first—", "the second.", "The first — the second."),
+            ("The first", "—the second.", "The first — the second."),
+        ]
+        for (first, next, expected) in cases {
+            let turns = [
+                TranscriptTurn(startSec: 0, endSec: 1, track: .mic, speaker: "Me",
+                               speakerSource: .trackDefault, text: first),
+                TranscriptTurn(startSec: 1, endSec: 2, track: .mic, speaker: "Me",
+                               speakerSource: .trackDefault, text: next),
+            ]
+            #expect(TranscriptParagraph.coalescing(turns).map(\.text) == [expected])
+        }
+    }
+
+    @Test
     func coalescesOnlyConsecutiveTurnsWithMatchingSpeakerGroupAndAtMostTenSecondsGap() {
         func turn(_ id: String, _ start: Double, _ end: Double, _ speaker: String, _ group: String,
                   _ text: String) -> TranscriptTurn {

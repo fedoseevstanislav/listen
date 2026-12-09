@@ -18,6 +18,20 @@ enum NotesEngine: String, CaseIterable, Identifiable {
     }
 }
 
+enum TranscriptionLanguagePreset: String, CaseIterable, Identifiable {
+    case auto, englishRussian, englishOnly, custom
+
+    var id: Self { self }
+    var displayName: String {
+        switch self {
+        case .auto: "Auto"
+        case .englishRussian: "English & Russian"
+        case .englishOnly: "English Only"
+        case .custom: "Custom"
+        }
+    }
+}
+
 @MainActor @Observable
 final class AppSettings {
     private let defaults: UserDefaults
@@ -27,6 +41,20 @@ final class AppSettings {
     var speechEngine: SpeechEngine { didSet { defaults.set(speechEngine.rawValue, forKey: "speechEngine") } }
     var dictationSpeechEngine: SpeechEngine {
         didSet { defaults.set(dictationSpeechEngine.rawValue, forKey: "dictationSpeechEngine") }
+    }
+    var speechLanguagePreset: TranscriptionLanguagePreset {
+        didSet { defaults.set(speechLanguagePreset.rawValue, forKey: "speechLanguagePreset") }
+    }
+    var speechLanguageCodesCustom: String {
+        didSet { defaults.set(speechLanguageCodesCustom, forKey: "speechLanguageCodesCustom") }
+    }
+    var resolvedSpeechLanguageCodes: [String] {
+        switch speechLanguagePreset {
+        case .auto: []
+        case .englishRussian: ["en", "ru"]
+        case .englishOnly: ["en"]
+        case .custom: speechLanguageCodesCustom.split(separator: ",").map(String.init)
+        }
     }
     private(set) var hasSavedAssemblyAIKey = false
     private(set) var hasOpenAIKey = false
@@ -120,6 +148,9 @@ final class AppSettings {
         speechEngine = defaults.string(forKey: "speechEngine").flatMap(SpeechEngine.init(rawValue:)) ?? .assemblyAI
         dictationSpeechEngine = defaults.string(forKey: "dictationSpeechEngine")
             .flatMap(SpeechEngine.init(rawValue:)) ?? .parakeet
+        speechLanguagePreset = defaults.string(forKey: "speechLanguagePreset")
+            .flatMap(TranscriptionLanguagePreset.init(rawValue:)) ?? .auto
+        speechLanguageCodesCustom = defaults.string(forKey: "speechLanguageCodesCustom") ?? ""
         notesEngine = defaults.string(forKey: "notesEngine").flatMap(NotesEngine.init(rawValue:)) ?? .codex
         autoEnhanceNotes = defaults.object(forKey: "autoEnhanceNotes") as? Bool ?? true
         defaultEnhanceTemplate = defaults.string(forKey: "defaultEnhanceTemplate").flatMap(EnhanceTemplate.init(rawValue:))

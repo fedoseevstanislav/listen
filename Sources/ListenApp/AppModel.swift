@@ -104,7 +104,7 @@ final class MeetingDocument {
     var reanalyzing = false
     var newPersonAction: NewMeetingPersonAction?
     var newPersonName = ""
-    var attendeeNames: [String] = []
+    var attendeeNames: [String] { manifest.calendarAttendeeNames ?? [] }
     var clusterEmbeddings: [String: DiarizationResult.Embedding] = [:]
     @ObservationIgnored var transcriptRevision: Int
     @ObservationIgnored var liveTranscriptSequence = 0
@@ -708,7 +708,8 @@ final class AppModel: ObservableObject {
             guard let key = try settings.assemblyAIKey(), !key.isEmpty else {
                 throw DictationController.ConfigurationError.missingSpeechCredential
             }
-            return STTDispatcher(provider: AssemblyAIProvider(apiKey: key, keytermsPrompt: dictionary.assemblyAIKeyterms()))
+            return STTDispatcher(provider: AssemblyAIProvider(apiKey: key, keytermsPrompt: dictionary.assemblyAIKeyterms(),
+                                                               languageCodes: settings.resolvedSpeechLanguageCodes))
         }
     }
 
@@ -1143,7 +1144,6 @@ final class AppModel: ObservableObject {
 
         do {
             let manifest: MeetingManifest
-            let event: CalendarEvent?
             if let existing {
                 existing.recordingGeneration += 1
                 let id = existing.manifest.meetingID
@@ -1153,10 +1153,9 @@ final class AppModel: ObservableObject {
                 await persistTitle(existing, submitting: true, store: store)
                 try await flushNotes(in: existing)
                 manifest = try await store.reopenMeeting(id: id, privacyMode: existing.manifest.privacyMode)
-                event = nil
             } else {
                 let now = Date()
-                event = calendarEvent ?? prompt?.event
+                let event = calendarEvent ?? prompt?.event
                     ?? calendar.events.first { !$0.isAllDay && $0.startsAt <= now && $0.endsAt > now }
                 let title = event?.title ?? "Meeting · \(now.formatted(date: .abbreviated, time: .shortened))"
                 let engineID = local ? "fluidaudio-parakeet-ultra" : "assemblyai-stt-3-7"
@@ -1184,7 +1183,6 @@ final class AppModel: ObservableObject {
 
             let document = existing ?? MeetingDocument(manifest: manifest)
             if existing == nil { document.recordingGeneration += 1 }
-            if let event { document.attendeeNames = event.attendeeNames }
             recordingWidgetHiddenForCurrentMeeting = false
             activeID = id
             startCallEndMonitoring(for: id)
@@ -1214,10 +1212,13 @@ final class AppModel: ObservableObject {
             startRecordingLevels(for: id, engine: engine)
             await startScreenshots(for: document, store: store)
             let dictionary = self.dictionary
+            let languageCodes = settings.resolvedSpeechLanguageCodes
             let transcriber = Task<ArchiveTranscriber, any Error> {
                 let provider: any STTProvider
-                if let key { provider = AssemblyAIProvider(apiKey: key, keytermsPrompt: dictionary.assemblyAIKeyterms()) }
-                else {
+                if let key {
+                    provider = AssemblyAIProvider(apiKey: key, keytermsPrompt: dictionary.assemblyAIKeyterms(),
+                                                  languageCodes: languageCodes)
+                } else {
                     provider = try await FluidAudioParakeetProvider(diarizeChunks: false,
                                                                    cachedModelsOnly: cachedModelsOnly)
                 }
