@@ -47,17 +47,17 @@ final class AppSettings {
             if !autoStopOnCallEnd { onAutoStopDisabled?() }
         }
     }
-    @ObservationIgnored var onOverlayPreferenceChanged: (@MainActor () -> Void)?
+    @ObservationIgnored var onOverlayPreferenceChanged: (@MainActor (_ recordingWidgetEnabled: Bool) -> Void)?
     var showFloatingCallPrompt: Bool {
         didSet {
             defaults.set(showFloatingCallPrompt, forKey: "showFloatingCallPrompt")
-            onOverlayPreferenceChanged?()
+            onOverlayPreferenceChanged?(false)
         }
     }
     var showFloatingRecordingWidget: Bool {
         didSet {
             defaults.set(showFloatingRecordingWidget, forKey: "showFloatingRecordingWidget")
-            onOverlayPreferenceChanged?()
+            onOverlayPreferenceChanged?(showFloatingRecordingWidget)
         }
     }
     @ObservationIgnored var onAutoStartEnabled: (@MainActor () -> Void)?

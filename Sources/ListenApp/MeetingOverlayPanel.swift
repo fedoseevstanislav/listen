@@ -8,7 +8,8 @@ enum MeetingOverlayMode: Equatable {
     init(model: AppModel) {
         if model.isQuitting {
             self = .hidden
-        } else if model.isRecording, model.settings.showFloatingRecordingWidget {
+        } else if model.isRecording, model.settings.showFloatingRecordingWidget,
+                  !model.recordingWidgetHiddenForCurrentMeeting {
             self = model.callEndCountdown == nil ? .recording : .recordingCountdown
         } else if !model.isRecording, model.prompt != nil, model.settings.showFloatingCallPrompt {
             self = .callPrompt
@@ -21,8 +22,8 @@ enum MeetingOverlayMode: Equatable {
         switch self {
         case .hidden: .zero
         case .callPrompt: NSSize(width: 316, height: 62)
-        case .recording: NSSize(width: 252, height: 40)
-        case .recordingCountdown: NSSize(width: 300, height: 76)
+        case .recording: NSSize(width: 284, height: 40)
+        case .recordingCountdown: NSSize(width: 308, height: 76)
         }
     }
 }
@@ -242,6 +243,8 @@ struct MeetingOverlayView: View {
                 }
             }
             .disabled(model.changingRecording)
+            iconButton("xmark", title: "Hide recording widget for this meeting",
+                       action: model.hideRecordingWidgetForCurrentMeeting)
         }
         .padding(.horizontal, 12)
         .frame(height: MeetingOverlayMode.recording.size.height)
