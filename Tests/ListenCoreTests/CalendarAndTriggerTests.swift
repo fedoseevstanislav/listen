@@ -81,6 +81,16 @@ struct CalendarAndTriggerTests {
     }
 
     @Test
+    func googleCalendarOmitsSelfFromAttendeeNames() async throws {
+        let item = eventJSON(id: "event", uid: "event", at: 120, title: "Planning")
+        let attendees = #","attendees":[{"displayName":"Owner","self":true},{"displayName":"Guest","self":false},{"displayName":"Optional Guest"}]}"#
+        let transport = Transport(items: ["first": String(item.dropLast()) + attendees])
+        let client = GoogleCalendarClient(clientID: "client", tokenStore: await tokenStore(), transport: transport)
+        let events = try await client.sync(account: first, now: now)
+        #expect(events.map(\.attendeeNames) == [["Guest", "Optional Guest"]])
+    }
+
+    @Test
     func expiredSyncTokenPerformsOneFullReload() async throws {
         let item = eventJSON(id: "event", uid: "event", at: 120, title: "Planning")
         let transport = Transport(items: ["first": item], replies: ["first/first-sync/first": ""])

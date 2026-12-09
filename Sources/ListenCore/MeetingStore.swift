@@ -213,7 +213,7 @@ public actor MeetingStore {
         let effective = assignment.map {
             turn.assigningSpeaker($0.speaker, source: .manual, cluster: turn.speakerGroup)
         } ?? turn
-        try append(.turn(effective), at: date, to: &meeting)
+        try append(.turn(effective.normalizingText()), at: date, to: &meeting)
         meeting.manifest.revision += meeting.journal.revision - previousRevision
         active[id] = meeting
         try writeManifest(meeting)
@@ -248,7 +248,7 @@ public actor MeetingStore {
                 Self.overlap($0, turn) < Self.overlap($1, turn)
             }
             if let previous { availableIDs.remove(previous.turnID) }
-            let corrected = dictionary.applyingReplacements(to: turn)
+            let corrected = dictionary.applyingReplacements(to: turn).normalizingText()
             let identified = corrected.withID(previous?.turnID ?? turn.turnID, isFinal: turn.isFinal)
             let best = overlaps.max {
                 Self.overlap($0, turn) < Self.overlap($1, turn)

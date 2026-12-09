@@ -66,6 +66,7 @@ struct AssemblyAIProviderTests {
         #expect(payload["speech_models"] as? [String] == ["assemblyai-stt-3-7"])
         #expect(payload["speaker_labels"] as? Bool == true)
         #expect(payload["language_detection"] as? Bool == true)
+        #expect(payload["language_codes"] == nil)
         #expect(payload["audio_url"] as? String == "fixture-audio")
         #expect(payload["keyterms_prompt"] == nil)
         #expect(turns.map(\.speaker) == ["Speaker A", "Speaker B"])
@@ -74,6 +75,90 @@ struct AssemblyAIProviderTests {
         #expect(turns.map(\.startSec) == [0.5, 2.7])
         #expect(turns.map(\.endSec) == [2.6, 5.4])
         #expect(turns.map(\.text) == ["Hello", "Hi"])
+    }
+
+    @Test
+    func submitsOnlySanitizedExplicitLanguageCodes() async throws {
+        let mock = MockTransport([upload, completed])
+        let provider = AssemblyAIProvider(apiKey: "", transport: mock,
+            languageCodes: [" EN ", "ru", "en", " PT-BR\n", "es-419", "zh-Hant", "ru!", "FR_ca", "-en", " ", "éé"])
+        let expected = ["en", "ru", "pt-br", "es-419", "zh-hant"]
+        #expect(provider.languageCodes == expected)
+        _ = try await provider.transcribe(wavURL: .temporaryDirectory, track: .system,
+                                          captureMode: .onlineSolo, privacyMode: false)
+        let calls = await mock.calls
+        let body = try #require(calls[1].request.httpBody)
+        let payload = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        #expect(payload["language_codes"] as? [String] == expected)
+        #expect(payload["language_detection"] == nil)
+    }
+
+    @Test
+    func soloMicUsesTimedWordsWhenUtterancesAreOmitted() async throws {
+        let response = """
+        {"id":"test-id","status":"completed","text":"Hello— world.","audio_duration":5,"words":[
+          {"start":250,"end":500,"text":"Hello—","speaker":null},
+          {"start":600,"end":850,"text":"world.","speaker":null}]}
+        """
+        let mock = MockTransport([upload, response])
+        let provider = AssemblyAIProvider(apiKey: "", transport: mock, languageCodes: ["!", " "])
+        let turns = try await provider.transcribe(wavURL: .temporaryDirectory, track: .mic,
+                                                  captureMode: .onlineSolo, privacyMode: false)
+        let calls = await mock.calls
+        let body = try #require(calls[1].request.httpBody)
+        let payload = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        #expect(payload["speaker_labels"] as? Bool == false)
+        #expect(payload["language_detection"] as? Bool == true)
+        #expect(payload["language_codes"] == nil)
+        #expect(turns.count == 1)
+        let turn = try #require(turns.first)
+        #expect(turn.track == .mic)
+        #expect(turn.speaker == "Me")
+        #expect(turn.speakerSource == .trackDefault)
+        #expect(turn.isFinal)
+        #expect(turn.text == "Hello — world.")
+        #expect(turn.startSec == 0.25)
+        #expect(turn.endSec == 0.85)
+        #expect(turn.words == [.init(startSec: 0.25, endSec: 0.5, text: "Hello—"),
+                              .init(startSec: 0.6, endSec: 0.85, text: "world.")])
+    }
+
+    @Test(arguments: ["[]", "null"])
+    func soloMicFallsBackToTextAndDuration(utterances: String) async throws {
+        let response = """
+        {"id":"test-id","status":"completed","utterances":\(utterances),"text":"A pause —then a word.",
+         "audio_duration":2.5,"words":[]}
+        """
+        let provider = AssemblyAIProvider(apiKey: "", transport: MockTransport([upload, response]))
+        let turns = try await provider.transcribe(wavURL: .temporaryDirectory, track: .mic,
+                                                  captureMode: .onlineSolo, privacyMode: false)
+        #expect(turns.map(\.startSec) == [0])
+        #expect(turns.map(\.endSec) == [2.5])
+        #expect(turns.map(\.text) == ["A pause — then a word."])
+        #expect(turns.first?.words == nil)
+    }
+
+    @Test
+    func soloMicDoesNotCreateATurnForAnEmptyResult() async throws {
+        let response = #"{"id":"test-id","status":"completed","text":" ","words":null,"audio_duration":3}"#
+        let provider = AssemblyAIProvider(apiKey: "", transport: MockTransport([upload, response]))
+        let turns = try await provider.transcribe(wavURL: .temporaryDirectory, track: .mic,
+                                                  captureMode: .onlineSolo, privacyMode: false)
+        #expect(turns.isEmpty)
+    }
+
+    @Test
+    func soloMicBuildsTextFromWordsWhenTopLevelTextIsAbsent() async throws {
+        let response = """
+        {"id":"test-id","status":"completed","words":[
+          {"start":100,"end":200,"text":"One"},{"start":300,"end":400,"text":"word."}]}
+        """
+        let provider = AssemblyAIProvider(apiKey: "", transport: MockTransport([upload, response]))
+        let turns = try await provider.transcribe(wavURL: .temporaryDirectory, track: .mic,
+                                                  captureMode: .onlineSolo, privacyMode: false)
+        #expect(turns.map(\.text) == ["One word."])
+        #expect(turns.map(\.startSec) == [0.1])
+        #expect(turns.map(\.endSec) == [0.4])
     }
 
     @Test
@@ -114,6 +199,10 @@ struct AssemblyAIProviderTests {
                                               voiceprints: matcher)
             let turns = try await provider.transcribe(wavURL: .temporaryDirectory, track: track,
                                                       captureMode: mode, privacyMode: false)
+            let calls = await mock.calls
+            let body = try #require(calls[1].request.httpBody)
+            let payload = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+            #expect(payload["speaker_labels"] as? Bool == expectsMatch)
             let matched = await matcher.tracks
             #expect(matched == (expectsMatch ? [track, track] : []))
             #expect(turns.map(\.speaker) == (expectsMatch ? ["Enrolled", "Enrolled"] : ["Me", "Me"]))

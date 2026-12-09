@@ -15,7 +15,7 @@ struct ArchiveTranscriberTests {
                         privacyMode: Bool) throws -> [TranscriptTurn] {
             let pcm = Data(try Data(contentsOf: wavURL).dropFirst(WavChunkWriter.headerByteCount))
             inputs.append(pcm)
-            if isCloud { return [turn(track, 0, 1, "Cloud")] }
+            if isCloud { return [turn(track, 0.3, 0.4, "Cloud")] }
             let start = pcm.withUnsafeBytes { Int($0.loadUnaligned(as: Int16.self)) - 1_000 }
             let count = pcm.count / FlushedWAV.bytesPerSecond
             switch (start, count) {
@@ -317,7 +317,7 @@ struct ArchiveTranscriberTests {
     }
 
     @Test
-    func cloudCutsAtSilenceAndUploadsEachSampleOnce() async throws {
+    func cloudFindsValleyInTrailingTenSecondsAndTrimsBothChunks() async throws {
         let fixture = TestPaths()
         defer { fixture.remove() }
         let paths = try fixture.make()
@@ -330,30 +330,94 @@ struct ArchiveTranscriberTests {
         let clock = ContinuousClock.now
         let writer = try WavChunkWriter(paths: paths, id: id, track: .mic, now: clock)
         let sampleRate = WavChunkWriter.sampleRate
-        let samples: [Int16] = (0..<(27 * sampleRate)).map { index in
+        let samples: [Int16] = (0..<(48 * sampleRate)).map { index in
             let second = index / sampleRate
-            return second == 13 ? 0 : Int16(1_000 + second)
+            return (3..<30).contains(second) || (32..<44).contains(second) ? Int16(1_000 + second) : 0
         }
-        try Array(samples.prefix(20 * sampleRate)).withUnsafeBufferPointer {
+        try Array(samples.prefix(40 * sampleRate)).withUnsafeBufferPointer {
             try writer.append($0, now: clock + .seconds(2))
         }
-        _ = try await worker.transcribeAvailable()
+        let live = try await worker.transcribeAvailable()
+        #expect(live.map(\.startSec) == [3])
         let first = try #require(await speech.inputs.first)
-        #expect(first.count == Int(13.5 * Double(FlushedWAV.bytesPerSecond)))
-        #expect(first.suffix(1_000).allSatisfy { $0 == 0 })
-        try Array(samples.dropFirst(20 * sampleRate)).withUnsafeBufferPointer {
+        let pad = 15 * EnergyVAD.frameSamples
+        let firstRange = (3 * sampleRate - pad)..<(30 * sampleRate + pad)
+        #expect(first == Array(samples[firstRange]).withUnsafeBytes { Data($0) })
+        #expect(try await worker.transcribeAvailable().isEmpty)
+        try Array(samples.dropFirst(40 * sampleRate)).withUnsafeBufferPointer {
             try writer.append($0, now: clock + .seconds(4))
         }
-        _ = try await worker.transcribeAvailable()
-        #expect(await speech.inputs.count == 1)
-
         try writer.close()
         let final = try await worker.transcribeAvailable(final: true)
         let inputs = await speech.inputs
         #expect(inputs.count == 2)
-        #expect(Data(inputs.joined()) == samples.withUnsafeBytes { Data($0) })
-        #expect(final.map(\.startSec) == [0, 13.5])
+        let secondRange = (32 * sampleRate - pad)..<(44 * sampleRate + pad)
+        #expect(inputs.last == Array(samples[secondRange]).withUnsafeBytes { Data($0) })
+        #expect(final.map(\.startSec) == [3, 32])
+        let last = try #require(final.last)
+        #expect(abs(last.endSec - 32.1) < 0.000_001)
+        #expect(last.words?.first?.startSec == last.startSec)
+        #expect(last.words?.last?.endSec == last.endSec)
         #expect(final.allSatisfy { $0.isFinal })
+        _ = try await worker.transcribeAvailable(final: true)
+        #expect(await speech.inputs.count == 2)
+    }
+
+    @Test
+    func cloudForcesCutAtFortySecondsOfContinuousSpeech() async throws {
+        let fixture = TestPaths()
+        defer { fixture.remove() }
+        let paths = try fixture.make()
+        let store = MeetingStore(paths: paths)
+        let speech = Speech(cloud: true)
+        let meeting = try await store.startMeeting(title: "Meeting", captureMode: .offlineRoom, sttEngine: speech.id)
+        let worker = ArchiveTranscriber(paths: paths, meeting: meeting,
+                                       dispatcher: STTDispatcher(provider: speech), store: store)
+        let clock = ContinuousClock.now
+        let writer = try WavChunkWriter(paths: paths, id: meeting.meetingID, track: .mic, now: clock)
+        try append(seconds: 0..<39, to: writer, at: clock + .seconds(2))
+        #expect(try await worker.transcribeAvailable().isEmpty)
+        #expect(await speech.inputs.isEmpty)
+        try append(seconds: 39..<41, to: writer, at: clock + .seconds(4))
+        #expect(try await worker.transcribeAvailable().map(\.startSec) == [0.3])
+        try writer.close()
+        let turns = try await worker.transcribeAvailable(final: true)
+        let inputs = await speech.inputs
+        #expect(inputs.map(\.count) == [40, 1].map { $0 * FlushedWAV.bytesPerSecond })
+        #expect(turns.map(\.startSec) == [0.3, 40.3])
+        #expect(turns.map(\.endSec) == [0.4, 40.4])
+    }
+
+    @Test(arguments: [1, 2, 3, 4, 5, 7, 8], [false, true])
+    func cloudRequiresSustainedSpeech(voicedFrames: Int, final: Bool) async throws {
+        let fixture = TestPaths()
+        defer { fixture.remove() }
+        let paths = try fixture.make()
+        let store = MeetingStore(paths: paths)
+        let speech = Speech(cloud: true)
+        let meeting = try await store.startMeeting(title: "Meeting", captureMode: .offlineRoom, sttEngine: speech.id)
+        let worker = ArchiveTranscriber(paths: paths, meeting: meeting,
+                                       dispatcher: STTDispatcher(provider: speech), store: store)
+        let clock = ContinuousClock.now
+        let writer = try WavChunkWriter(paths: paths, id: meeting.meetingID, track: .mic, now: clock)
+        let sampleRate = WavChunkWriter.sampleRate
+        let duration = final ? 2 : 10
+        let voice = sampleRate..<(sampleRate + voicedFrames * EnergyVAD.frameSamples)
+        let samples = (0..<(duration * sampleRate)).map { voice.contains($0) ? Int16(12_000) : 0 }
+        try samples.withUnsafeBufferPointer { try writer.append($0, now: clock + .seconds(2)) }
+        if final { try writer.close() }
+
+        let turns = try await worker.transcribeAvailable(final: final)
+        let shouldUpload = voicedFrames >= (final ? 5 : 8)
+        let inputs = await speech.inputs
+        #expect(turns.map(\.startSec) == (shouldUpload ? [1] : []))
+        let paddedBytes = (voicedFrames + 30) * EnergyVAD.frameSamples * 2
+        #expect(inputs.map(\.count) == (shouldUpload ? [paddedBytes] : []))
+        if !final {
+            try writer.close()
+            _ = try await worker.transcribeAvailable(final: true)
+            #expect(await speech.inputs == inputs)
+        }
     }
 
     @Test

@@ -53,6 +53,7 @@ public enum SpeakerSource: String, Codable, Sendable {
     case trackDefault = "track_default"
     case diarizer, voiceprint
     case zoomAX = "zoom_ax"
+    case calendarAttendee = "calendar_attendee"
     case manual
 }
 
@@ -205,10 +206,19 @@ public struct TranscriptTurn: Codable, Equatable, Sendable {
              speaker: speaker, speakerSource: speakerSource, text: text, speakerCluster: speakerCluster, words: words)
     }
 
+    func normalizingText() -> Self {
+        let normalized = TranscriptTextFormatter.normalize(text)
+        guard normalized != text else { return self }
+        return Self(turnID: turnID, isFinal: isFinal, startSec: startSec, endSec: endSec, track: track,
+                    speaker: speaker, speakerSource: speakerSource, text: normalized, speakerCluster: speakerCluster,
+                    words: words)
+    }
+
     func slice(words: [TranscriptWord], id: String) -> Self {
         Self(turnID: id, isFinal: isFinal, startSec: words[0].startSec, endSec: words[words.count - 1].endSec,
              track: track, speaker: speaker, speakerSource: speakerSource,
-             text: words.map(\.text).joined(separator: " "), speakerCluster: speakerCluster, words: words)
+             text: TranscriptTextFormatter.normalize(words.map(\.text).joined(separator: " ")),
+             speakerCluster: speakerCluster, words: words)
     }
 
     enum CodingKeys: String, CodingKey {

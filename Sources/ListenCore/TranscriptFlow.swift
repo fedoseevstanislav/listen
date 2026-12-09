@@ -1,5 +1,14 @@
 import Foundation
 
+enum TranscriptTextFormatter {
+    static func normalize(_ text: String) -> String {
+        guard text.contains("—") else { return text }
+        return text.replacingOccurrences(of: #"([\p{L}\p{M}\p{Nd}\p{Pe}\p{Pf}"'])—(?=\s)"#,
+                                         with: "$1 —", options: .regularExpression)
+            .replacingOccurrences(of: #"(\s)—(?=\p{L})"#, with: "$1— ", options: .regularExpression)
+    }
+}
+
 public enum ProvisionalTranscript {
     public typealias Word = TranscriptWord
 
@@ -110,12 +119,31 @@ public struct TranscriptParagraph: Identifiable, Sendable {
                paragraphs[last].speakerGroup == turn.speakerGroup,
                paragraphs[last].track == turn.track,
                turn.startSec - paragraphs[last].endSec <= 10 {
-                paragraphs[last].text += " " + text
+                if let rewind = repeatedStemLength(before: paragraphs[last].text, next: text) {
+                    paragraphs[last].text.removeLast(rewind)
+                } else {
+                    paragraphs[last].text += " "
+                }
+                paragraphs[last].text += text
                 paragraphs[last].endSec = max(paragraphs[last].endSec, turn.endSec)
             } else {
                 paragraphs.append(Self(turn: turn, text: text))
             }
         }
+        for index in paragraphs.indices {
+            paragraphs[index].text = TranscriptTextFormatter.normalize(paragraphs[index].text)
+        }
         return paragraphs
+    }
+
+    private static func repeatedStemLength(before previous: String, next: String) -> Int? {
+        guard previous.last == "-", next.first?.isLowercase == true, next.first?.isLetter == true else { return nil }
+        let beforeHyphen = previous.dropLast()
+        let reversedStem = beforeHyphen.reversed().prefix(while: \.isLetter)
+        guard !reversedStem.isEmpty, beforeHyphen.dropLast(reversedStem.count).last != "-" else { return nil }
+        let stem = String(reversedStem.reversed())
+        let nextWord = next.prefix { $0.isLetter || $0 == "-" }
+        guard nextWord.count > stem.count, nextWord.hasPrefix(stem), !nextWord.contains("-") else { return nil }
+        return stem.count + 1
     }
 }

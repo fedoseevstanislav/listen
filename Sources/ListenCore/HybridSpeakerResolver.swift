@@ -196,6 +196,25 @@ public struct HybridSpeakerResolver: Sendable {
                 assignments[key] = (name, .zoomAX)
             }
         }
+        if unresolvedSystemClusters.count == 1, let key = unresolvedSystemClusters.first,
+           assignments[key]?.source == .diarizer, !attendeeHints.isEmpty,
+           !piecesByTurnID.values.contains(where: { pieces in
+               pieces.contains { turn, cluster in cluster == key && turn.speakerSource == .manual }
+           }) {
+            var excluded = Set(assignments.values.filter { $0.source == .voiceprint }
+                .map { VoiceprintStore.nameKey($0.name) })
+            excluded.formUnion(["", "me"])
+            if let owner = try await voiceprints.listProfiles().first(where: \.isSelf) {
+                excluded.insert(VoiceprintStore.nameKey(owner.displayName))
+            }
+            let names = attendeeHints.compactMap { hint -> String? in
+                let name = hint.trimmingCharacters(in: .whitespacesAndNewlines)
+                return excluded.insert(VoiceprintStore.nameKey(name)).inserted ? name : nil
+            }
+            if names.count == 1, let name = names.first {
+                assignments[key] = (name, .calendarAttendee)
+            }
+        }
         var replacements: [String: [TranscriptTurn]] = [:]
         let resolved = turns.flatMap { turn -> [TranscriptTurn] in
             if let pieces = piecesByTurnID[turn.turnID] {

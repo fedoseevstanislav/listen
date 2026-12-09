@@ -76,6 +76,14 @@ struct SettingsView: View {
                     }
                     .help("Choose the transcription engine for standard meetings")
                     if settings.speechEngine == .assemblyAI || settings.dictationSpeechEngine == .assemblyAI {
+                        Picker("AssemblyAI Languages", selection: $settings.speechLanguagePreset) {
+                            ForEach(TranscriptionLanguagePreset.allCases) { Text($0.displayName).tag($0) }
+                        }
+                        if settings.speechLanguagePreset == .custom {
+                            TextField("Language Codes", text: $settings.speechLanguageCodesCustom,
+                                      prompt: Text("en, ru"))
+                                .help("Enter comma-separated language codes. An empty list uses Auto.")
+                        }
                         credentialField("AssemblyAI API Key", saveTitle: "Save AssemblyAI Key",
                                         value: $draft.assemblyKey, account: "assemblyai",
                                         saved: settings.hasSavedAssemblyAIKey)

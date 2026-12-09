@@ -29,6 +29,7 @@ public enum AssemblyAIError: Error, Equatable, Sendable {
 public struct AssemblyAIProvider: STTProvider {
     public let id = "assemblyai-stt-3-7"
     public let isCloud = true
+    public let languageCodes: [String]
 
     private let apiKey: String
     private let transport: any HTTPTransport
@@ -39,13 +40,20 @@ public struct AssemblyAIProvider: STTProvider {
 
     public init(apiKey: String, transport: any HTTPTransport = URLSessionHTTPTransport(),
                 pollInterval: Duration = .seconds(1), maxPollAttempts: Int = 900,
-                voiceprints: (any SpeakerVoiceprintMatching)? = nil, keytermsPrompt: [String] = []) {
+                voiceprints: (any SpeakerVoiceprintMatching)? = nil, keytermsPrompt: [String] = [],
+                languageCodes: [String] = []) {
         self.apiKey = apiKey
         self.transport = transport
         self.pollInterval = pollInterval
         self.maxPollAttempts = max(1, maxPollAttempts)
         self.voiceprints = voiceprints
         self.keytermsPrompt = keytermsPrompt
+        var seen: Set<String> = []
+        self.languageCodes = languageCodes.compactMap { value in
+            let code = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let valid = code.range(of: #"\A[a-z]{2,3}(?:-[a-z0-9]{1,8})*\z"#, options: .regularExpression) != nil
+            return valid && seen.insert(code).inserted ? code : nil
+        }
     }
 
     public func transcribe(wavURL: URL, track: AudioTrack, captureMode: CaptureMode,
@@ -66,8 +74,11 @@ public struct AssemblyAIProvider: STTProvider {
 
         var submit = request("transcript", method: "POST")
         submit.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let diarize = captureMode.needsDiarization(on: track)
         submit.httpBody = try JSONEncoder().encode(Submission(audio_url: uploaded.upload_url, speech_models: [id],
-            keyterms_prompt: keytermsPrompt.isEmpty ? nil : keytermsPrompt))
+            keyterms_prompt: keytermsPrompt.isEmpty ? nil : keytermsPrompt, speaker_labels: diarize,
+            language_detection: languageCodes.isEmpty ? true : nil,
+            language_codes: languageCodes.isEmpty ? nil : languageCodes))
         var result: Transcript = try await send(submit)
         guard !result.id.isEmpty,
               result.id.utf8.allSatisfy({ $0 == 45 || (48...57).contains($0)
@@ -85,11 +96,26 @@ public struct AssemblyAIProvider: STTProvider {
         case .completed: break
         }
 
-        let diarize = captureMode.needsDiarization(on: track)
-        let turns = (result.utterances ?? []).map { utterance in
+        var turns = (result.utterances ?? []).map { utterance in
             TranscriptTurn(startSec: utterance.start / 1_000, endSec: utterance.end / 1_000, track: track,
-                           speaker: diarize ? "Speaker \(utterance.speaker)" : "Me",
-                           speakerSource: diarize ? .diarizer : .trackDefault, text: utterance.text)
+                           speaker: diarize ? "Speaker \(utterance.speaker ?? "Unknown")" : "Me",
+                           speakerSource: diarize ? .diarizer : .trackDefault,
+                           text: TranscriptTextFormatter.normalize(utterance.text))
+        }
+        if !diarize, turns.isEmpty {
+            let words = result.words?.map {
+                TranscriptWord(startSec: $0.start / 1_000, endSec: $0.end / 1_000, text: $0.text)
+            } ?? []
+            let text = result.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let transcription = text.isEmpty ? words.map(\.text).joined(separator: " ") : text
+            if !transcription.isEmpty {
+                let end = words.last?.endSec ?? result.audio_duration
+                    ?? Double((try? FlushedWAV(wavURL))?.byteCount ?? 0) / Double(FlushedWAV.bytesPerSecond)
+                turns = [TranscriptTurn(startSec: words.first?.startSec ?? 0, endSec: end, track: track,
+                                        speaker: "Me", speakerSource: .trackDefault,
+                                        text: TranscriptTextFormatter.normalize(transcription),
+                                        words: words.isEmpty ? nil : words)]
+            }
         }
         if diarize, let voiceprints {
             let matched = try await voiceprints.match(wavURL: wavURL, turns: turns)
@@ -118,8 +144,9 @@ public struct AssemblyAIProvider: STTProvider {
         let audio_url: String
         let speech_models: [String]
         let keyterms_prompt: [String]?
-        let speaker_labels = true
-        let language_detection = true
+        let speaker_labels: Bool
+        let language_detection: Bool?
+        let language_codes: [String]?
     }
 
     private struct Transcript: Decodable {
@@ -128,13 +155,22 @@ public struct AssemblyAIProvider: STTProvider {
         struct Utterance: Decodable {
             let start: Double
             let end: Double
-            let speaker: String
+            let speaker: String?
+            let text: String
+        }
+
+        struct Word: Decodable {
+            let start: Double
+            let end: Double
             let text: String
         }
 
         let id: String
         let status: Status
         let utterances: [Utterance]?
+        let text: String?
+        let words: [Word]?
+        let audio_duration: Double?
         let speech_model_used: String?
     }
 }

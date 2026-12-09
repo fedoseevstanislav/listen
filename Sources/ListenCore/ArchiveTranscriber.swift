@@ -55,41 +55,51 @@ public actor ArchiveTranscriber {
                                  final: Bool) async throws -> [TranscriptTurn]? {
         let offset = offsets[track, default: 0]
         let available = wav.byteCount - offset
-        let limit = 20 * Self.bytesPerSecond
+        let limit = 40 * Self.bytesPerSecond
         let count = min(available, limit)
-        guard count >= (final ? 2 : 8 * Self.bytesPerSecond) else { return nil }
+        guard count >= (final ? 2 : 10 * Self.bytesPerSecond) else { return nil }
         let pcm = try wav.read(from: offset, count: count)
         let vad = EnergyVAD()
         let energies = vad.frameEnergies(in: pcm)
+        let threshold = Double(vad.threshold * vad.threshold)
+        let bytesPerFrame = EnergyVAD.frameSamples * 2
         let cut: Int
         if final && available <= limit {
             cut = count
-        } else {
-            guard let valley = Self.silenceValley(in: energies), valley.energy <= Double(vad.threshold * vad.threshold)
-                    || available >= limit else { return nil }
+        } else if let valley = Self.silenceValley(in: energies), valley.energy <= threshold {
             cut = valley.offset
+        } else {
+            guard available >= limit else { return nil }
+            cut = count
         }
-        let speech = energies.prefix((cut + EnergyVAD.frameSamples * 2 - 1) / (EnergyVAD.frameSamples * 2))
-            .contains { $0 > Double(vad.threshold * vad.threshold) }
-        if speech {
-            try Task.checkCancellation()
-            // Finish an in-flight upload when Stop cancels the recording loop.
-            let result = try await Task {
-                try await transcribe(Data(pcm.prefix(cut)), from: offset, track: track, directory: directory)
-            }.value
-            let committed = STTResult(turns: result.turns.map { $0.withID($0.turnID, isFinal: true) },
-                                      speechModelUsed: result.speechModelUsed)
-            pendingCloud[track] = (offset + cut, committed)
-            return try await save(committed, track: track, end: offset + cut)
+        let end = offset + cut
+        let voiced = energies.indices.prefix((cut + bytesPerFrame - 1) / bytesPerFrame)
+            .filter { energies[$0] > threshold }
+        let minimumFrames = final && end == wav.byteCount ? 5 : 8
+        guard voiced.prefix(while: { $0 < cut / bytesPerFrame }).count >= minimumFrames,
+              let firstVoiced = voiced.first, let lastVoiced = voiced.last else {
+            offsets[track] = end
+            return []
         }
-        offsets[track] = offset + cut
-        return []
+
+        let trimStart = max(0, firstVoiced - 15) * bytesPerFrame
+        let trimEnd = min(cut, (lastVoiced + 1 + 15) * bytesPerFrame)
+        let trimmed = pcm.subdata(in: trimStart..<trimEnd)
+        try Task.checkCancellation()
+        // Finish an in-flight upload when Stop cancels the recording loop.
+        let result = try await Task {
+            try await transcribe(trimmed, from: offset + trimStart, track: track, directory: directory)
+        }.value
+        let committed = STTResult(turns: result.turns.map { $0.withID($0.turnID, isFinal: true) },
+                                  speechModelUsed: result.speechModelUsed)
+        pendingCloud[track] = (end, committed)
+        return try await save(committed, track: track, end: end)
     }
 
     private static func silenceValley(in energies: [Double]) -> (offset: Int, energy: Double)? {
         let bytesPerFrame = EnergyVAD.frameSamples * 2
-        let first = max(8 * bytesPerSecond / bytesPerFrame, energies.count - 8 * bytesPerSecond / bytesPerFrame)
-        let last = energies.count - 2
+        let first = max(8 * bytesPerSecond / bytesPerFrame, energies.count - 10 * bytesPerSecond / bytesPerFrame)
+        let last = energies.count - 3
         guard first <= last else { return nil }
         var best = first...first
         var floor = Double.infinity
@@ -106,7 +116,7 @@ public actor ArchiveTranscriber {
                 runStart = frame + 1
             }
         }
-        return ((best.lowerBound + best.upperBound + 1) * bytesPerFrame / 2, floor)
+        return ((best.lowerBound + best.upperBound + 1) / 2 * bytesPerFrame, floor)
     }
 
     private func transcribeLocal(_ wav: FlushedWAV, track: AudioTrack, directory: URL,
