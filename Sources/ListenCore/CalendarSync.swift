@@ -114,6 +114,30 @@ public struct GoogleCalendarAuthorization: Sendable {
 }
 
 public actor GoogleCalendarClient {
+    private static let genericAttendeeLocalParts: Set<String> = [
+        "noreply", "no-reply", "calendar", "notifications", "mailer-daemon", "invitations",
+        "info", "hello", "support", "admin", "team", "meetings",
+    ]
+
+    static func attendeeDisplayName(displayName: String?, email: String?) -> String? {
+        if let name = displayName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+            return name
+        }
+        guard let address = email?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !address.contains(where: \.isWhitespace) else { return nil }
+        let parts = address.split(separator: "@", omittingEmptySubsequences: false)
+        guard parts.count == 2, !parts[1].isEmpty,
+              !parts[1].lowercased().hasSuffix("calendar.google.com") else { return nil }
+
+        let localPart = parts[0].prefix { $0 != "+" }
+        guard !genericAttendeeLocalParts.contains(localPart.lowercased()) else { return nil }
+        let name = localPart.split { $0 == "." || $0 == "_" || $0 == "-" }
+            .filter { $0.contains(where: \.isLetter) }
+            .map { String($0).capitalized }
+            .joined(separator: " ")
+        return name.isEmpty ? nil : name
+    }
+
     private struct Cache: Sendable {
         let startedAt: Date
         var token: String?
@@ -356,10 +380,12 @@ public actor GoogleCalendarClient {
         let originalStartTime: DateValue?
         struct Attendee: Decodable {
             let displayName: String?
+            let email: String?
             let isSelf: Bool?
+            let resource: Bool?
 
             enum CodingKeys: String, CodingKey {
-                case displayName
+                case displayName, email, resource
                 case isSelf = "self"
             }
         }
@@ -370,10 +396,14 @@ public actor GoogleCalendarClient {
             guard status != "cancelled", let start, let startsAt = start.value(defaultZone: timeZone),
                   let endsAt = end?.value(defaultZone: timeZone), endsAt > startsAt else { return nil }
             let occurrence = originalStartTime?.value(defaultZone: timeZone) ?? startsAt
+            let attendeeNames = attendees?.compactMap { attendee -> String? in
+                guard attendee.isSelf != true, attendee.resource != true else { return nil }
+                return GoogleCalendarClient.attendeeDisplayName(displayName: attendee.displayName, email: attendee.email)
+            } ?? []
             return CalendarEvent(id: CalendarEvent.occurrenceID(uid: iCalUID ?? id, start: occurrence),
                                  title: summary ?? "Calendar event", startsAt: startsAt, endsAt: endsAt,
                                  isAllDay: start.date != nil, meetingURL: hangoutLink,
-                                 attendeeNames: attendees?.compactMap { $0.isSelf == true ? nil : $0.displayName } ?? [])
+                                 attendeeNames: attendeeNames)
         }
     }
 }

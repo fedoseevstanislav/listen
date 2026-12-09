@@ -81,13 +81,47 @@ struct CalendarAndTriggerTests {
     }
 
     @Test
-    func googleCalendarOmitsSelfFromAttendeeNames() async throws {
+    func googleCalendarUsesNamesOrEmailFallbackAndOmitsNonAttendees() async throws {
         let item = eventJSON(id: "event", uid: "event", at: 120, title: "Planning")
-        let attendees = #","attendees":[{"displayName":"Owner","self":true},{"displayName":"Guest","self":false},{"displayName":"Optional Guest"}]}"#
+        let attendees = #"""
+        ,"attendees":[
+            {"displayName":"  Guest  ","email":"unused@example.invalid","self":false},
+            {"displayName":"Optional Guest"},
+            {"email":"sample.guest+work@example.invalid"},
+            {"displayName":"   ","email":"observer@example.invalid","resource":false},
+            {"email":"owner@example.invalid","self":true},
+            {"displayName":"Meeting Room","email":"room@example.invalid","resource":true},
+            {"email":"room@resource.calendar.google.com"},
+            {"email":"noreply@example.invalid"}
+        ]}
+        """#
         let transport = Transport(items: ["first": String(item.dropLast()) + attendees])
         let client = GoogleCalendarClient(clientID: "client", tokenStore: await tokenStore(), transport: transport)
         let events = try await client.sync(account: first, now: now)
-        #expect(events.map(\.attendeeNames) == [["Guest", "Optional Guest"]])
+        #expect(events.map(\.attendeeNames) == [["Guest", "Optional Guest", "Sample Guest", "Observer"]])
+    }
+
+    @Test
+    func attendeeFallbackSplitsLocalPartAndDropsTokensWithoutLetters() {
+        let email = "  sample--42_GUEST7+work@example.invalid\n"
+        #expect(GoogleCalendarClient.attendeeDisplayName(displayName: nil, email: email) == "Sample Guest7")
+    }
+
+    @Test(arguments: [
+        "noreply", "no-reply", "calendar", "notifications", "mailer-daemon", "invitations",
+        "info", "hello", "support", "admin", "team", "meetings",
+    ])
+    func attendeeFallbackSkipsGenericAddresses(localPart: String) {
+        let email = "\(localPart.uppercased())+tag@example.invalid"
+        #expect(GoogleCalendarClient.attendeeDisplayName(displayName: nil, email: email) == nil)
+    }
+
+    @Test(arguments: [
+        nil, "", "  ", "invalid", "@example.invalid", "sample@", "sample@@example.invalid",
+        "123_456@example.invalid", "room@CALENDAR.GOOGLE.COM", "room@resource.calendar.google.com",
+    ] as [String?])
+    func attendeeFallbackSkipsUnusableAddresses(email: String?) {
+        #expect(GoogleCalendarClient.attendeeDisplayName(displayName: nil, email: email) == nil)
     }
 
     @Test

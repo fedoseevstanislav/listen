@@ -171,6 +171,41 @@ struct MeetingStoreTests {
         #expect(Set(files) == [".active.lock", "manifest.json", "live.jsonl", "meeting.md"])
     }
 
+    @Test
+    func markdownCoalescesNearbyTurnsAndKeepsTheSpeakerLineFormat() async throws {
+        let fixture = TestPaths()
+        defer { fixture.remove() }
+        let paths = try fixture.make()
+        let store = MeetingStore(paths: paths)
+        let id = try await store.startMeeting(title: "Meeting", captureMode: .offlineRoom,
+                                              sttEngine: "local", at: epoch).meetingID
+        let segments: [(start: Double, end: Double, speaker: String, text: String)] = [
+            (0, 1, "Facilitator: Lead", "Find the trans-"),
+            (2, 3, "Facilitator: Lead", "transcript—"),
+            (13, 14, "Facilitator: Lead", "start here."),
+            (15, 16, "Guest", "I found it."),
+            (27, 28, "Guest", "Now open it."),
+        ]
+        let turns = segments.map {
+            TranscriptTurn(startSec: $0.start, endSec: $0.end, track: .mic, speaker: $0.speaker,
+                           speakerSource: .manual, text: $0.text, speakerCluster: "mic:\($0.speaker)")
+        }
+        for turn in turns { try await store.appendTurn(turn, to: id, at: epoch) }
+        _ = try await store.finalizeMeeting(id, at: epoch.addingTimeInterval(30))
+
+        let directory = paths.meetingDirectory(id: id, privacyMode: false)
+        let markdown = try String(contentsOf: directory.appendingPathComponent("meeting.md"), encoding: .utf8)
+        #expect(markdown.hasSuffix("""
+        ## Transcript
+
+        Facilitator꞉ Lead: Find the transcript — start here.
+        Guest: I found it.
+        Guest: Now open it.
+
+        """))
+        #expect(try await store.details(for: id, privacyMode: false)?.turns == turns)
+    }
+
     @Test(arguments: [false, true])
     func deleteMeetingRemovesOnlyTheSelectedMeetingAndArchive(privacyMode: Bool) async throws {
         let temp = TestPaths()
@@ -247,9 +282,10 @@ struct MeetingStoreTests {
 
         let reopened = MeetingStore(paths: paths)
         let expected: [(meeting: MeetingManifest, status: MeetingStatus, endedAt: Date, notes: String,
-                        turns: [TranscriptTurn])] = [
-            (first, .failed, firstEnd, firstNotes, [firstTurn, firstTail]),
-            (second, .final, secondEnd, secondNotes, [secondFinalTurn]),
+                        turns: [TranscriptTurn], transcript: String)] = [
+            (first, .failed, firstEnd, firstNotes, [firstTurn, firstTail],
+             "Me: Review the launch plan Confirm the milestones"),
+            (second, .final, secondEnd, secondNotes, [secondFinalTurn], "Me: Inspect the new prototype"),
         ]
         for fixture in expected {
             let id = fixture.meeting.meetingID
@@ -264,8 +300,7 @@ struct MeetingStoreTests {
             #expect(details.notes == fixture.notes)
             #expect(details.turns == fixture.turns)
             let markdown = try String(contentsOf: directory.appendingPathComponent("meeting.md"), encoding: .utf8)
-            let transcript = fixture.turns.map { "\($0.speaker): \($0.text)" }.joined(separator: "\n")
-            #expect(markdown.hasSuffix("## Notes\n\n\(fixture.notes)\n\n## Transcript\n\n\(transcript)\n"))
+            #expect(markdown.hasSuffix("## Notes\n\n\(fixture.notes)\n\n## Transcript\n\n\(fixture.transcript)\n"))
         }
     }
 
