@@ -1,4 +1,5 @@
 import AppKit
+import Observation
 import SwiftUI
 
 enum MeetingOverlayMode: Equatable {
@@ -21,11 +22,16 @@ enum MeetingOverlayMode: Equatable {
     var size: NSSize {
         switch self {
         case .hidden: .zero
-        case .callPrompt: NSSize(width: 316, height: 62)
-        case .recording: NSSize(width: 284, height: 40)
-        case .recordingCountdown: NSSize(width: 308, height: 76)
+        case .callPrompt: NSSize(width: 304, height: 58)
+        case .recording: NSSize(width: 144, height: 32)
+        case .recordingCountdown: NSSize(width: 288, height: 68)
         }
     }
+}
+
+@MainActor @Observable
+final class MeetingOverlayHoverState {
+    var isHovered = false
 }
 
 @MainActor
@@ -36,6 +42,7 @@ private final class MeetingOverlayWindow: NSPanel {
 
 @MainActor
 final class MeetingOverlayController: NSObject, NSWindowDelegate {
+    let hoverState = MeetingOverlayHoverState()
     private var panel: MeetingOverlayWindow?
     private var mode: MeetingOverlayMode = .hidden
     private var draggedAnchor: NSPoint?
@@ -52,8 +59,9 @@ final class MeetingOverlayController: NSObject, NSWindowDelegate {
 
         let panel = self.panel ?? makePanel(size: next.size)
         self.panel = panel
+        hoverState.isHovered = false
         mode = next
-        let hostingView = NSHostingView(rootView: MeetingOverlayView(model: model, mode: next))
+        let hostingView = NSHostingView(rootView: MeetingOverlayView(model: model, mode: next, hover: hoverState))
         hostingView.sizingOptions = []
         panel.contentView = hostingView
 
@@ -72,6 +80,7 @@ final class MeetingOverlayController: NSObject, NSWindowDelegate {
     }
 
     func hide() {
+        hoverState.isHovered = false
         mode = .hidden
         panel?.delegate = nil
         panel?.close()
@@ -136,6 +145,7 @@ final class MeetingOverlayController: NSObject, NSWindowDelegate {
 struct MeetingOverlayView: View {
     @ObservedObject var model: AppModel
     let mode: MeetingOverlayMode
+    let hover: MeetingOverlayHoverState
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -146,18 +156,9 @@ struct MeetingOverlayView: View {
             case .callPrompt:
                 callPrompt
             case .recording:
-                recordingRow.background { surface(Capsule()) }
+                recordingCapsule
             case .recordingCountdown:
-                VStack(spacing: 0) {
-                    recordingRow
-                    Rectangle()
-                        .fill(Color.primary.opacity(0.15))
-                        .frame(height: 0.5)
-                        .padding(.horizontal, 12)
-                        .accessibilityHidden(true)
-                    countdownRow
-                }
-                .background { surface(RoundedRectangle(cornerRadius: 16)) }
+                recordingCountdown
             }
         }
         .frame(width: mode.size.width, height: mode.size.height)
@@ -166,9 +167,9 @@ struct MeetingOverlayView: View {
 
     private var callPrompt: some View {
         HStack(spacing: 8) {
-            Image(systemName: "waveform.circle.fill")
-                .font(.system(size: 22))
-                .foregroundStyle(Color.accentColor)
+            Image(systemName: "waveform")
+                .font(.system(size: 16, weight: .medium))
+                .foregroundStyle(.secondary)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 Text(model.promptTitle ?? "Call detected")
@@ -184,10 +185,11 @@ struct MeetingOverlayView: View {
             Button("Record") {
                 Task { await model.startMeeting(from: model.prompt?.event) }
             }
-            .buttonStyle(.borderedProminent)
+            .buttonStyle(.bordered)
             .buttonBorderShape(.capsule)
+            .tint(Color.primary)
             .disabled(!model.canStartRecording)
-            iconButton("xmark", title: "Dismiss") {
+            IconButton(symbol: "xmark", title: "Dismiss") {
                 Task { await model.dismissPrompt() }
             }
             .disabled(model.changingRecording)
@@ -197,57 +199,73 @@ struct MeetingOverlayView: View {
         .background { surface(RoundedRectangle(cornerRadius: 14)) }
     }
 
-    private var recordingRow: some View {
-        HStack(spacing: 5) {
-            Button(action: model.openActiveRecordingInWorkspace) {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(model.isPaused ? Color.orange : Color.red)
-                        .frame(width: 8, height: 8)
-                        .accessibilityHidden(true)
-                    waveform
-                        .accessibilityHidden(true)
-                    Text(elapsedTimestamp(model.recordingElapsedSec))
-                        .font(.callout.weight(.medium).monospacedDigit())
-                        .fixedSize()
+    private var recordingCapsule: some View {
+        let isHovered = hover.isHovered
+        return ZStack {
+            recordingStatusButton
+                .opacity(isHovered ? 0 : 1)
+                .allowsHitTesting(!isHovered)
+                .accessibilityHidden(isHovered)
+            recordingControls
+                .opacity(isHovered ? 1 : 0)
+                .allowsHitTesting(isHovered)
+                .accessibilityHidden(!isHovered)
+        }
+        .frame(width: mode.size.width, height: mode.size.height)
+        .background { surface(Capsule()) }
+        .contentShape(Capsule())
+        .opacity(isHovered ? 1 : 0.86)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.16), value: isHovered)
+        .onHover { hover.isHovered = $0 }
+    }
+
+    private var recordingStatusButton: some View {
+        let elapsed = elapsedTimestamp(model.recordingElapsedSec)
+        return Button(action: model.openActiveRecordingInWorkspace) {
+            HStack(spacing: 6) {
+                Group {
                     if model.isPaused {
-                        Text("Paused")
-                            .font(.caption2.weight(.medium))
-                            .foregroundStyle(.orange)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 2)
-                            .background(Color.orange.opacity(0.12), in: Capsule())
-                            .fixedSize()
+                        Image(systemName: "pause.fill")
+                            .font(.system(size: 10))
+                            .foregroundStyle(Color.secondary.opacity(0.75))
+                    } else {
+                        waveform
                     }
                 }
-                .frame(height: 28)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .help("Open Listen notes")
-            Spacer(minLength: 2)
-            Rectangle()
-                .fill(Color.primary.opacity(0.15))
-                .frame(width: 0.5, height: 16)
+                .frame(width: 18)
                 .accessibilityHidden(true)
-            iconButton("doc.text", title: "Open Listen notes", action: model.openActiveRecordingInWorkspace)
-            iconButton(model.isPaused ? "play.fill" : "pause.fill",
+                Text(elapsed)
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .fixedSize()
+            }
+            .frame(height: 24)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Open Listen notes")
+        .accessibilityValue(Text(model.isPaused ? "Paused, \(elapsed)" : elapsed))
+        .help("Open Listen notes")
+    }
+
+    private var recordingControls: some View {
+        HStack(spacing: 8) {
+            IconButton(symbol: "doc.text", title: "Open Listen notes", action: model.openActiveRecordingInWorkspace)
+            IconButton(symbol: model.isPaused ? "play.fill" : "pause.fill",
                        title: model.isPaused ? "Resume recording" : "Pause recording") {
                 Task { await model.toggleRecordingPause() }
             }
             .disabled(!model.canToggleRecordingPause)
-            iconButton("stop.fill", title: "Stop recording", destructive: true) {
+            IconButton(symbol: "stop.fill", title: "Stop recording") {
                 Task {
                     guard model.isRecording else { return }
                     await model.toggleRecording()
                 }
             }
             .disabled(model.changingRecording)
-            iconButton("xmark", title: "Hide recording widget for this meeting",
+            IconButton(symbol: "xmark", title: "Hide recording widget for this meeting",
                        action: model.hideRecordingWidgetForCurrentMeeting)
         }
-        .padding(.horizontal, 12)
-        .frame(height: MeetingOverlayMode.recording.size.height)
     }
 
     private var waveform: some View {
@@ -255,15 +273,37 @@ struct MeetingOverlayView: View {
         let samples = Array(bars.count >= 7 ? bars[1...5] : bars.prefix(5))
         return HStack(spacing: 2) {
             ForEach(0..<5) { index in
-                let sample = !model.isPaused && !reduceMotion && index < samples.count ? samples[index] : 0
+                let sample = !reduceMotion && index < samples.count ? samples[index] : 0
                 let active = sample >= 0.02
                 Capsule()
-                    .fill(Color.primary.opacity(active ? 0.75 : 0.35))
+                    .fill(active ? Color(nsColor: .systemGreen).opacity(0.72) : Color.secondary.opacity(0.32))
                     .frame(width: 2, height: active ? 2 + 12 * sample : 2)
             }
         }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.09), value: samples)
         .frame(height: 14)
+    }
+
+    private var recordingCountdown: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                recordingStatusButton
+                Spacer(minLength: 0)
+                recordingControls
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 32)
+            .overlay(alignment: .bottom) {
+                Rectangle()
+                    .fill(Color.primary.opacity(0.08))
+                    .frame(height: 0.5)
+                    .padding(.horizontal, 12)
+                    .accessibilityHidden(true)
+                    .allowsHitTesting(false)
+            }
+            countdownRow
+        }
+        .background { surface(RoundedRectangle(cornerRadius: 14)) }
     }
 
     private var countdownRow: some View {
@@ -276,36 +316,43 @@ struct MeetingOverlayView: View {
             }
             Spacer(minLength: 4)
             Button("Keep", action: model.keepRecordingAfterCallEnd)
-            Button("Stop", role: .destructive, action: model.stopNowAfterCallEnd)
-                .foregroundStyle(.red)
+            Button("Stop", action: model.stopNowAfterCallEnd)
         }
-        .buttonStyle(.borderless)
+        .buttonStyle(.bordered)
+        .buttonBorderShape(.capsule)
+        .tint(Color.primary)
         .controlSize(.small)
         .disabled(model.changingRecording || model.callEndCountdown == nil)
         .padding(.horizontal, 12)
-        .frame(maxHeight: .infinity)
+        .frame(height: 36)
     }
 
-    private func iconButton(_ symbol: String, title: String, destructive: Bool = false,
-                            action: @escaping @MainActor () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: symbol)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(destructive ? Color.red : Color.secondary)
-                .frame(width: 22, height: 22)
-                .background(destructive ? Color.red.opacity(0.13) : .clear, in: Circle())
-                .contentShape(Rectangle())
+    private struct IconButton: View {
+        @Environment(\.isEnabled) private var isEnabled
+        let symbol: String
+        let title: String
+        let action: @MainActor () -> Void
+
+        var body: some View {
+            Button(action: action) {
+                Image(systemName: symbol)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(isEnabled ? Color.primary.opacity(0.78) : Color.secondary)
+                    .frame(width: 24, height: 24)
+                    .background(Color.primary.opacity(0.06), in: Circle())
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(Text(title))
+            .help(title)
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel(Text(title))
-        .help(title)
     }
 
     private func surface<S: InsettableShape>(_ shape: S) -> some View {
         shape.fill(.ultraThinMaterial)
             .gesture(WindowDragGesture())
             .overlay {
-                shape.strokeBorder(Color.primary.opacity(0.16), lineWidth: 0.5)
+                shape.strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
                     .allowsHitTesting(false)
             }
     }
