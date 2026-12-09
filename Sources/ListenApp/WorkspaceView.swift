@@ -18,80 +18,68 @@ struct WorkspaceView: View {
     var body: some View {
         let selectedID = model.selectedID
         let searchRequest = model.meetingSearchRequest
-        return WorkspaceSplitLayout(columnVisibility: $model.columnVisibility) {
-            sidebar
-        } detail: {
-            VStack(spacing: 0) {
-                if let warning = model.error {
-                    alertBar(warning) { model.error = nil }
-                } else if let warning = model.exportError {
-                    alertBar(warning)
-                }
-                if let warning = model.dictationError, warning != model.error {
-                    alertBar(warning, dismiss: model.dismissDictationError)
-                }
-                if let warning = model.hotkeyError {
-                    alertBar(warning, opensListenSettings: true)
-                }
-                if let prompt = model.prompt, !model.isRecording {
-                    promptBar(prompt)
-                }
-                if let document = model.currentDocument {
-                    editor(document)
-                } else {
-                    categoryCanvas(searchRequest: searchRequest)
-                }
+        return VStack(spacing: 0) {
+            if let warning = model.error {
+                alertBar(warning) { model.error = nil }
+            } else if let warning = model.exportError {
+                alertBar(warning)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                if model.isRecording {
-                    recordingTransportDock
-                } else if model.currentDocument == nil {
-                    idleCaptureDock
-                }
+            if let warning = model.dictationError, warning != model.error {
+                alertBar(warning, dismiss: model.dismissDictationError)
             }
-            .background(.background)
-            .toolbar {
-                if let document = model.currentDocument {
-                    ToolbarItem(placement: .navigation) {
-                        Button(action: model.returnToCategoryList) {
-                            Label(categoryTitle, systemImage: "chevron.backward")
-                                .labelStyle(.titleAndIcon)
-                        }
-                        .help("Back to meetings list")
-                        .keyboardShortcut("[", modifiers: .command)
+            if let warning = model.hotkeyError {
+                alertBar(warning, opensListenSettings: true)
+            }
+            if let prompt = model.prompt, !model.isRecording {
+                promptBar(prompt)
+            }
+            if let document = model.currentDocument {
+                editor(document)
+            } else {
+                categoryCanvas(searchRequest: searchRequest)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .toolbar {
+            if let document = model.currentDocument {
+                ToolbarItem(placement: .navigation) {
+                    Button(action: model.returnToCategoryList) {
+                        Label(categoryTitle, systemImage: "chevron.backward")
+                            .labelStyle(.titleAndIcon)
                     }
-                    ToolbarItemGroup(placement: .primaryAction) {
-                        enhanceMenu(for: document)
-                        if document.manifest.endedAt != nil && document.hasAudioArchive {
-                            Button { model.openAudioSamples(in: document) } label: {
-                                Label("Audio & Samples", systemImage: "waveform").labelStyle(.iconOnly)
-                            }
-                            .disabled(!model.canUseMeetingAudio(in: document))
-                            .help("Play saved meeting audio and select any clip as a voice sample")
+                    .help("Back to \(categoryTitle)")
+                    .keyboardShortcut("[", modifiers: .command)
+                }
+                ToolbarItemGroup(placement: .primaryAction) {
+                    enhanceMenu(for: document)
+                    if document.manifest.endedAt != nil && document.hasAudioArchive {
+                        Button { model.openAudioSamples(in: document) } label: {
+                            Label("Audio & Samples", systemImage: "waveform").labelStyle(.iconOnly)
                         }
-                        meetingActionsMenu(for: document)
+                        .disabled(!model.canUseMeetingAudio(in: document))
+                        .help("Play saved meeting audio and select any clip as a voice sample")
                     }
-                    ToolbarItemGroup {
-                        Toggle(isOn: Binding(
-                            get: { model.isShowingTranscript },
-                            set: { _ in model.toggleInspector(.transcript) }
-                        )) {
-                            Label("Transcript", systemImage: "text.alignleft")
-                        }
-                        .toggleStyle(.button)
-                        .labelStyle(.iconOnly)
-                        .help(model.isShowingTranscript ? "Hide the transcript" : "Show the transcript")
-                        Toggle(isOn: Binding(
-                            get: { model.isShowingChat },
-                            set: { _ in model.toggleInspector(.chat) }
-                        )) {
-                            Label("Chat", systemImage: "bubble.left")
-                        }
-                        .toggleStyle(.button)
-                        .labelStyle(.iconOnly)
-                        .help(model.isShowingChat ? "Hide chat" : "Ask questions about this meeting")
+                    meetingActionsMenu(for: document)
+                }
+                ToolbarItemGroup {
+                    Toggle(isOn: Binding(
+                        get: { model.isShowingTranscript },
+                        set: { _ in model.toggleInspector(.transcript) }
+                    )) {
+                        Label("Transcript", systemImage: "text.alignleft")
                     }
+                    .toggleStyle(.button)
+                    .labelStyle(.iconOnly)
+                    .help(model.isShowingTranscript ? "Hide the transcript" : "Show the transcript")
+                    Toggle(isOn: Binding(
+                        get: { model.isShowingChat },
+                        set: { _ in model.toggleInspector(.chat) }
+                    )) {
+                        Label("Chat", systemImage: "bubble.left")
+                    }
+                    .toggleStyle(.button)
+                    .labelStyle(.iconOnly)
+                    .help(model.isShowingChat ? "Hide chat" : "Ask questions about this meeting")
                 }
             }
         }
@@ -101,6 +89,21 @@ struct WorkspaceView: View {
         )) {
             inspectorContent
         }
+        .safeAreaInset(edge: .bottom, alignment: .center, spacing: 0) {
+            VStack(spacing: 0) {
+                if model.isRecording {
+                    recordingTransportDock
+                        .transition(.opacity)
+                } else if model.currentDocument == nil {
+                    workspaceDock
+                        .transition(.opacity)
+                }
+            }
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: model.isRecording)
+        }
+        .background(.background)
+        .navigationTitle("")
+        .toolbarBackgroundVisibility(.hidden, for: .windowToolbar)
         .background { WorkspaceWindowReader(model: model).allowsHitTesting(false) }
         .task(id: selectedID) { await model.loadSelectedMeeting(selectedID) }
         .task(id: searchRequest) { await model.searchMeetingContent(searchRequest) }
@@ -165,106 +168,112 @@ struct WorkspaceView: View {
         model.activeCategory == .meetings ? "Meetings" : "Private"
     }
 
-    private var newMeetingTitle: String {
-        model.privacyMode ? "New Private Meeting" : "New Meeting"
-    }
-
-    private var sidebar: some View {
-        List(selection: Binding<SidebarCategory?>(
-            get: { model.activeCategory },
-            set: { if let category = $0 { model.showCategory(category) } }
-        )) {
-            Section("Library") {
-                categoryRow(.meetings, title: "Meetings", icon: "tray.full", count: model.allMeetingsCount)
-                categoryRow(.privateMeetings, title: "Private", icon: "lock.fill", count: model.privateMeetingsCount)
-            }
-            .collapsible(false)
-        }
-        .workspaceSidebar()
-        .safeAreaInset(edge: .bottom, spacing: 0) {
-            HStack {
-                SettingsLink { Label("Settings…", systemImage: "gear") }
-                    .buttonStyle(.borderless)
-                Spacer()
-                if model.setupNeedsAttention {
-                    Image(systemName: "exclamationmark.circle")
-                        .foregroundStyle(.orange)
-                        .accessibilityLabel("Setup needs attention")
-                        .help("Setup needs attention")
+    private var workspaceDock: some View {
+        HStack(spacing: 8) {
+            dockPill {
+                HStack(spacing: 4) {
+                    dockTab(.meetings, title: "Meetings")
+                    dockTab(.privateMeetings, title: "Private", icon: "lock.fill")
+                    Divider().frame(height: 16)
+                    SettingsLink {
+                        Label("Settings", systemImage: "gearshape")
+                            .labelStyle(.iconOnly)
+                            .overlay(alignment: .topTrailing) {
+                                if model.setupNeedsAttention {
+                                    Circle()
+                                        .fill(.orange)
+                                        .frame(width: 5, height: 5)
+                                        .offset(x: 3, y: -2)
+                                        .accessibilityHidden(true)
+                                }
+                            }
+                            .frame(width: 30, height: 30)
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityValue(model.setupNeedsAttention ? "Setup needs attention" : "")
+                    .help("Settings")
                 }
             }
-            .font(.callout)
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
+            recordPill
         }
+        .font(.callout)
+        .padding(.horizontal, 16)
+        .padding(.bottom, 12)
     }
 
-    private func categoryRow(_ category: SidebarCategory, title: String, icon: String, count: Int) -> some View {
-        Button { model.showCategory(category) } label: {
-            HStack(spacing: 6) {
-                Label(title, systemImage: icon)
-                Spacer()
-                if category == .meetings && model.setupNeedsAttention {
-                    Circle()
-                        .fill(.orange)
-                        .frame(width: 6, height: 6)
-                        .accessibilityLabel("Setup needs attention")
+    private func dockTab(_ category: MeetingCategory, title: String, icon: String? = nil) -> some View {
+        let isSelected = model.activeCategory == category
+        return Button { model.showCategory(category) } label: {
+            HStack(spacing: 5) {
+                if let icon {
+                    Image(systemName: icon)
+                        .accessibilityHidden(true)
                 }
-                Text(count, format: .number)
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1)
-                    .background(.quaternary.opacity(0.5), in: Capsule())
+                Text(title)
             }
-            .padding(.vertical, 3)
-            .contentShape(Rectangle())
+            .fontWeight(.medium)
+            .foregroundStyle(isSelected ? Color.accentColor : Color.primary)
+            .fixedSize()
+            .padding(.horizontal, 11)
+            .frame(height: 30)
+            .background(Color.accentColor.opacity(isSelected ? 0.15 : 0), in: Capsule())
+            .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .tag(category)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
     }
 
-    private var idleCaptureDock: some View {
-        HStack(spacing: 8) {
-            Button {
-                Task { await model.toggleRecording() }
-            } label: {
-                Label(newMeetingTitle, systemImage: model.privacyMode ? "lock.fill" : "record.circle")
-                    .fixedSize()
-                    .padding(.horizontal, 12)
-                    .frame(minHeight: 28)
-            }
-            .buttonStyle(RecordingButtonStyle())
-            .clipShape(Capsule())
-            .disabled(!model.canToggleRecording)
-            .help(model.startRecordingHelp)
+    private var recordPill: some View {
+        let defaultPrivacy = model.settings.defaultPrivacy
+        return dockPill {
+            HStack(spacing: 4) {
+                Button {
+                    Task { await model.start(privacy: defaultPrivacy) }
+                } label: {
+                    Label(defaultPrivacy ? "Private" : "Record",
+                          systemImage: defaultPrivacy ? "lock.fill" : "record.circle.fill")
+                        .fixedSize()
+                        .padding(.horizontal, 12)
+                        .frame(height: 30)
+                }
+                .buttonStyle(RecordingButtonStyle())
+                .clipShape(Capsule())
+                .accessibilityLabel(defaultPrivacy ? "Record Private Meeting" : "Record")
+                .help(model.startRecordingHelp)
 
-            Rectangle()
-                .fill(Color(nsColor: .separatorColor))
-                .frame(width: 0.5, height: 16)
-                .accessibilityHidden(true)
+                Divider().frame(height: 16)
 
-            Toggle(isOn: $model.privacyMode) {
-                Label("Privacy Mode", systemImage: model.privacyMode ? "lock.fill" : "lock.open")
-                    .labelStyle(.iconOnly)
-                    .foregroundStyle(model.privacyMode ? Color.accentColor : Color.secondary)
-                    .frame(width: 26, height: 26)
+                Menu {
+                    Button(defaultPrivacy ? "Record Standard Meeting" : "Record Private Meeting",
+                           systemImage: defaultPrivacy ? "record.circle.fill" : "lock.fill") {
+                        Task { await model.start(privacy: !defaultPrivacy) }
+                    }
+                } label: {
+                    Label("Recording options", systemImage: "chevron.down")
+                        .labelStyle(.iconOnly)
+                        .font(.caption.weight(.semibold))
+                        .frame(width: 26, height: 30)
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("Recording options")
             }
-            .toggleStyle(.button)
-            .buttonStyle(.borderless)
-            .disabled(model.changingRecording)
-            .help(model.privacyModeHelp)
         }
-        .padding(6)
-        .background(.ultraThinMaterial, in: Capsule())
-        .overlay {
-            Capsule()
-                .strokeBorder(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 0.5)
-                .allowsHitTesting(false)
-        }
-        .shadow(color: .black.opacity(0.12), radius: 6, y: 3)
-        .padding(.bottom, 12)
+        .disabled(!model.canStartRecording)
+    }
+
+    private func dockPill<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        content()
+            .padding(4)
+            .background(.regularMaterial, in: Capsule())
+            .overlay {
+                Capsule()
+                    .strokeBorder(Color.primary.opacity(0.10), lineWidth: 1)
+                    .allowsHitTesting(false)
+            }
+            .shadow(color: .black.opacity(0.12), radius: 6, y: 3)
     }
 
     private func categoryCanvas(searchRequest: MeetingSearchRequest?) -> some View {
@@ -415,11 +424,11 @@ struct WorkspaceView: View {
                     .frame(maxWidth: .infinity)
             }
         } else if model.storageReady, model.activeCategory == .privateMeetings {
-            Text("No private meetings yet. Record with Privacy Mode to add one here.")
+            Text("No private meetings yet.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
         } else if model.storageReady {
-            Text("No meetings yet. Select \(newMeetingTitle) below to start recording.")
+            Text("No meetings yet.")
                 .font(.callout)
                 .foregroundStyle(.secondary)
         }

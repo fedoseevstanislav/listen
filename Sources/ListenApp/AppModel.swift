@@ -14,7 +14,7 @@ enum InspectorTab: Hashable {
     case transcript, chat
 }
 
-enum SidebarCategory: Hashable, Sendable {
+enum MeetingCategory: Hashable, Sendable {
     case meetings
     case privateMeetings
 }
@@ -223,7 +223,6 @@ final class AppModel: ObservableObject {
     let calendar: CalendarController
     let audioPlayer = MeetingAudioPlayer()
     let screenshotThumbnails = ScreenshotThumbnailCache()
-    var columnVisibility: NavigationSplitViewVisibility = .all
     var showInspector = false
     var inspectorTab: InspectorTab = .transcript
     private(set) var meetings: [MeetingManifest] = []
@@ -232,7 +231,7 @@ final class AppModel: ObservableObject {
     var pendingDeleteMeeting: MeetingManifest?
     private(set) var prompt: MeetingPrompt? { didSet { syncMeetingOverlay() } }
     private(set) var captureState: CaptureStateMachine.State = .idle { didSet { syncMeetingOverlay() } }
-    var activeCategory: SidebarCategory = .meetings
+    var activeCategory: MeetingCategory = .meetings
     var selectedID: MeetingID? {
         didSet {
             guard oldValue != selectedID else { return }
@@ -913,7 +912,7 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func showCategory(_ category: SidebarCategory) {
+    func showCategory(_ category: MeetingCategory) {
         activeCategory = category
         returnToCategoryList()
     }
@@ -1029,9 +1028,6 @@ final class AppModel: ObservableObject {
         case .privateMeetings: visibleMeetings.filter(\.privacyMode)
         }
     }
-
-    var allMeetingsCount: Int { meetings.count }
-    var privateMeetingsCount: Int { meetings.filter(\.privacyMode).count }
 
     func searchMeetingContent(_ request: MeetingSearchRequest?) async {
         guard let request, let store else { return }
