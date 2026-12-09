@@ -167,6 +167,7 @@ private struct ListenMenu: View {
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
+        @Bindable var settings = model.settings
         if let title = model.promptTitle {
             Text(title)
         } else if let event = model.nextEvent {
@@ -229,17 +230,8 @@ private struct ListenMenu: View {
         Toggle("Privacy Mode", isOn: $model.privacyMode)
             .disabled(model.isRecording || model.changingRecording)
             .help(model.privacyModeHelp)
-        Toggle("Floating Recording Widget", isOn: Binding(
-            get: { model.settings.showFloatingRecordingWidget && !model.recordingWidgetHiddenForCurrentMeeting },
-            set: { isOn in
-                if isOn {
-                    model.showRecordingWidgetForCurrentMeeting()
-                } else {
-                    model.settings.showFloatingRecordingWidget = false
-                }
-            }
-        ))
-        .help("Show or hide the floating recording widget on screen")
+        Toggle("Floating Recording Widget", isOn: $settings.showFloatingRecordingWidget)
+            .help("Show or hide the floating recording widget on screen")
         Divider()
         Button("Open Listen", action: openWorkspace)
             .help("Open the Listen workspace")
