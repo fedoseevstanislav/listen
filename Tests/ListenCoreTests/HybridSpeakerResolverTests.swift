@@ -27,18 +27,18 @@ struct HybridSpeakerResolverTests {
         try await voiceprints.enrollSample(profileID: me.id, vector: Self.vector, durationSec: 3)
         try await voiceprints.enrollSample(profileID: guest.id, vector: other, durationSec: 3)
         let diarizer = ScriptedDiarizer { _ in
-            .init(segments: [.init(startSec: 0, endSec: 3, clusterLabel: "A"),
-                             .init(startSec: 3, endSec: 6, clusterLabel: "B")],
-                  clusterEmbeddings: ["A": (Self.vector, 3), "B": (other, 3)])
+            .init(segments: [.init(startSec: 0, endSec: 4, clusterLabel: "A"),
+                             .init(startSec: 4, endSec: 8, clusterLabel: "B")],
+                  clusterEmbeddings: ["A": (Self.vector, 4), "B": (other, 4)])
         }
         let resolver = HybridSpeakerResolver(diarizer: diarizer, voiceprints: voiceprints, meetings: store)
         let words: [TranscriptWord] = [
             .init(startSec: 1, endSec: 1.4, text: "Our"),
             .init(startSec: 1.5, endSec: 2, text: "plan."),
-            .init(startSec: 3.2, endSec: 3.5, text: "Sounds"),
-            .init(startSec: 3.6, endSec: 4.2, text: "good."),
+            .init(startSec: 4.2, endSec: 4.5, text: "Sounds"),
+            .init(startSec: 4.6, endSec: 5.2, text: "good."),
         ]
-        let turn = TranscriptTurn(startSec: 1, endSec: 4.2, track: .mic, speaker: "Me",
+        let turn = TranscriptTurn(startSec: 1, endSec: 5.2, track: .mic, speaker: "Me",
                                   speakerSource: .trackDefault, text: "Our plan. Sounds good.", words: words)
         let meeting = try await store.startMeeting(title: "Meeting", captureMode: .offlineRoom, sttEngine: "fixture")
         let id = meeting.meetingID
@@ -50,8 +50,8 @@ struct HybridSpeakerResolverTests {
         #expect(pieces.map(\.speaker) == ["Me", "Guest"])
         #expect(pieces.map(\.speakerSource) == [.voiceprint, .voiceprint])
         #expect(pieces.map(\.speakerCluster) == ["mic:cluster:A", "mic:cluster:B"])
-        #expect(pieces.map(\.startSec) == [1, 3.2])
-        #expect(pieces.map(\.endSec) == [2, 4.2])
+        #expect(pieces.map(\.startSec) == [1, 4.2])
+        #expect(pieces.map(\.endSec) == [2, 5.2])
         #expect(pieces.map(\.text) == ["Our plan.", "Sounds good."])
         #expect(pieces.map { $0.words ?? [] } == [Array(words.prefix(2)), Array(words.suffix(2))])
         #expect(pieces.first?.turnID == turn.turnID)
@@ -59,6 +59,42 @@ struct HybridSpeakerResolverTests {
         let reopened = try #require(try await MeetingStore(paths: paths).details(for: id, privacyMode: false))
         #expect(reopened.turns == pieces)
         #expect(reopened.notes == "Keep the note.")
+    }
+
+    @Test(arguments: [3.99, 4.0])
+    func autoMatchesClearVoiceprintOnlyWithFourSecondsOfSpeech(durationSec: Double) async throws {
+        let fixture = TestPaths()
+        defer { fixture.remove() }
+        let paths = try fixture.make()
+        let voiceprints = try VoiceprintStore(paths: paths)
+        let top = try await voiceprints.createProfile(displayName: "First Speaker")
+        let runnerUp = try await voiceprints.createProfile(displayName: "Second Speaker")
+        for (profile, score) in [(top, Float(0.65)), (runnerUp, 0.59)] {
+            let embedding = [score, (1 - score * score).squareRoot()]
+                + Array(repeating: 0, count: VoiceprintStore.dim - 2)
+            try await voiceprints.enrollSample(profileID: profile.id, vector: embedding, durationSec: 2)
+        }
+        let diarizer = ScriptedDiarizer { _ in
+            .init(segments: [.init(startSec: 0, endSec: durationSec, clusterLabel: "S1")],
+                  clusterEmbeddings: ["S1": (Self.vector, durationSec)])
+        }
+        let resolver = HybridSpeakerResolver(diarizer: diarizer, voiceprints: voiceprints,
+                                             meetings: MeetingStore(paths: paths))
+        let output = try await resolver.resolve(mode: .onlineSolo, tracks: [.system: fixture.root], turns: turns())
+        let embedding = try #require(output.clusterEmbeddings["system:cluster:S1"])
+        #expect(embedding.vector == Self.vector)
+        #expect(embedding.durationSec == durationSec)
+        if durationSec == 4.0 {
+            #expect(output.turns[1].speaker == top.displayName)
+            #expect(output.turns[1].speakerSource == .voiceprint)
+        } else {
+            #expect(output.turns[1].speaker == "Speaker S1")
+            #expect(output.turns[1].speakerSource == .diarizer)
+            let hinted = try await resolver.resolve(mode: .onlineSolo, tracks: [.system: fixture.root], turns: turns(),
+                                                    attendeeHints: ["Guest"], zoomHints: [])
+            #expect(hinted.turns[1].speaker == "Guest")
+            #expect(hinted.turns[1].speakerSource == .calendarAttendee)
+        }
     }
 
     @Test
@@ -195,12 +231,12 @@ struct HybridSpeakerResolverTests {
             tracks.append(track)
             if track == .system, systemFails { throw Failure.unavailable }
             if track == .mic, !hasMicSegment { return .init(segments: []) }
-            var segments = [DiarizedSegment(startSec: 0, endSec: 3, clusterLabel: "S1")]
+            var segments = [DiarizedSegment(startSec: 0, endSec: 4, clusterLabel: "S1")]
             if track == .mic, hasSecondMicSpeaker {
-                segments.append(.init(startSec: 3, endSec: 6, clusterLabel: "S2"))
+                segments.append(.init(startSec: 4, endSec: 7, clusterLabel: "S2"))
             }
             return .init(segments: segments,
-                         clusterEmbeddings: ["S1": (HybridSpeakerResolverTests.vector, 3)])
+                         clusterEmbeddings: ["S1": (HybridSpeakerResolverTests.vector, 4)])
         }
     }
 
@@ -291,7 +327,7 @@ struct HybridSpeakerResolverTests {
                                                    sttEngine: "fixture", privacyMode: privacyMode)
         let id = started.meetingID
         let writer = try WavChunkWriter(paths: paths, id: id, track: .mic)
-        let samples = [Int16](repeating: 8_000, count: 3 * WavChunkWriter.sampleRate)
+        let samples = [Int16](repeating: 8_000, count: 4 * WavChunkWriter.sampleRate)
         try samples.withUnsafeBufferPointer { try writer.append($0) }
         try writer.close()
         let turn = try #require(turns().first)
@@ -421,7 +457,7 @@ struct HybridSpeakerResolverTests {
         }
         let resolver = HybridSpeakerResolver(diarizer: Diarizer(hasSecondMicSpeaker: true), voiceprints: voiceprints,
                                              meetings: MeetingStore(paths: paths))
-        let second = TranscriptTurn(startSec: 3, endSec: 6, track: .mic, speaker: "Unknown",
+        let second = TranscriptTurn(startSec: 4, endSec: 7, track: .mic, speaker: "Unknown",
                                     speakerSource: .trackDefault, text: "Second local speaker")
         let output = try await resolver.resolve(mode: .onlineSharedMic, tracks: [.mic: fixture.root],
                                                 turns: [turns()[0], second])
@@ -496,13 +532,13 @@ struct HybridSpeakerResolverTests {
         let enrolled = try await voiceprints.createProfile(displayName: "Enrolled")
         try await voiceprints.enrollSample(profileID: enrolled.id, vector: Self.vector, durationSec: 3)
         let diarizer = ScriptedDiarizer { _ in
-            .init(segments: [.init(startSec: 0, endSec: 3, clusterLabel: "S1"),
-                             .init(startSec: 3, endSec: 6, clusterLabel: "S2")],
-                  clusterEmbeddings: ["S1": (Self.vector, 3)])
+            .init(segments: [.init(startSec: 0, endSec: 4, clusterLabel: "S1"),
+                             .init(startSec: 4, endSec: 7, clusterLabel: "S2")],
+                  clusterEmbeddings: ["S1": (Self.vector, 4)])
         }
         let resolver = HybridSpeakerResolver(diarizer: diarizer, voiceprints: voiceprints,
                                              meetings: MeetingStore(paths: paths))
-        let later = TranscriptTurn(startSec: 3, endSec: 6, track: .system, speaker: "Remote",
+        let later = TranscriptTurn(startSec: 4, endSec: 7, track: .system, speaker: "Remote",
                                    speakerSource: .trackDefault, text: "Second reply")
         let result = try await resolver.resolve(mode: .onlineSolo, tracks: [.system: fixture.root],
             turns: turns() + [later], attendeeHints: ["Guest", " enrolled "], zoomHints: [])
@@ -540,7 +576,11 @@ struct HybridSpeakerResolverTests {
         let voiceprints = try VoiceprintStore(paths: paths)
         let meetings = MeetingStore(paths: paths)
         let person = try await voiceprints.createProfile(displayName: "Assigned")
-        let resolver = HybridSpeakerResolver(diarizer: Diarizer(), voiceprints: voiceprints, meetings: meetings)
+        let diarizer = ScriptedDiarizer { _ in
+            .init(segments: [.init(startSec: 0, endSec: 2, clusterLabel: "S1")],
+                  clusterEmbeddings: ["S1": (Self.vector, 2)])
+        }
+        let resolver = HybridSpeakerResolver(diarizer: diarizer, voiceprints: voiceprints, meetings: meetings)
         let meeting = try await meetings.startMeeting(title: "Meeting", captureMode: .onlineSolo, sttEngine: "fixture")
         let id = meeting.meetingID
         let original = turns()
@@ -589,15 +629,16 @@ struct HybridSpeakerResolverTests {
         let resolver = HybridSpeakerResolver(diarizer: Diarizer(), voiceprints: voiceprints, meetings: meetings)
         let meeting = try await meetings.startMeeting(title: "Meeting", captureMode: .onlineSolo, sttEngine: "fixture")
         let id = meeting.meetingID
-        let turn = turns()[1]
-        let partial = TranscriptTurn(isFinal: false, startSec: 0, endSec: 3, track: .system, speaker: turn.speaker,
-                                     speakerSource: .trackDefault, text: "Partial")
+        let turn = turns()[1].assigningSpeaker("Speaker A", source: .diarizer, cluster: "system:live:0.0:Speaker A")
+        let partial = TranscriptTurn(isFinal: false, startSec: 3, endSec: 4, track: .system, speaker: turn.speaker,
+                                     speakerSource: .diarizer, text: "Partial", speakerCluster: "system:live:3.0:Speaker A")
         try await meetings.appendTurn(turn, to: id)
         try await meetings.appendTurn(partial, to: id)
 
         let saved = try await resolver.relabelSpeaker(meetingID: id, clusterLabel: turn.speakerGroup,
                                                        targetProfile: person)
         #expect(saved.turns.map(\.speaker) == ["Assigned", "Assigned"])
+        #expect(saved.turns.map(\.speakerSource) == [.manual, .manual])
         let url = paths.meetingDirectory(id: id, privacyMode: false).appendingPathComponent("meeting.md")
         let live = try String(contentsOf: url, encoding: .utf8)
         #expect(live.contains("Assigned: Remote"))
