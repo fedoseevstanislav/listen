@@ -16,9 +16,8 @@ struct WorkspaceSplitLayout<Sidebar: View, Detail: View>: View {
 }
 
 extension View {
-    func workspaceSidebar(search: Binding<String>) -> some View {
+    func workspaceSidebar() -> some View {
         listStyle(.sidebar)
-            .searchable(text: search, placement: .sidebar, prompt: "Search meetings")
-            .navigationSplitViewColumnWidth(min: 200, ideal: 240, max: 320)
+            .navigationSplitViewColumnWidth(min: 180, ideal: 210, max: 260)
     }
 }

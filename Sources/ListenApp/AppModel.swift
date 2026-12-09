@@ -14,9 +14,9 @@ enum InspectorTab: Hashable {
     case transcript, chat
 }
 
-enum SidebarSelection: Hashable {
-    case home
-    case meeting(MeetingID)
+enum SidebarCategory: Hashable, Sendable {
+    case meetings
+    case privateMeetings
 }
 
 @MainActor @Observable
@@ -232,23 +232,15 @@ final class AppModel: ObservableObject {
     var pendingDeleteMeeting: MeetingManifest?
     private(set) var prompt: MeetingPrompt? { didSet { syncMeetingOverlay() } }
     private(set) var captureState: CaptureStateMachine.State = .idle { didSet { syncMeetingOverlay() } }
-    var sidebarSelection: SidebarSelection = .home {
+    var activeCategory: SidebarCategory = .meetings
+    var selectedID: MeetingID? {
         didSet {
-            guard oldValue != sidebarSelection else { return }
-            if case .meeting(let id) = oldValue, let document = documents[id] {
+            guard oldValue != selectedID else { return }
+            if let id = oldValue, let document = documents[id] {
                 document.audioSampleDraft = nil
                 document.dismissCitationPopover()
             }
             audioPlayer.unload()
-        }
-    }
-    var selectedID: MeetingID? {
-        get {
-            if case .meeting(let id) = sidebarSelection { return id }
-            return nil
-        }
-        set {
-            sidebarSelection = newValue.map(SidebarSelection.meeting) ?? .home
         }
     }
     var captureMode: CaptureMode { settings.sharedMicrophoneRoom ? .onlineSharedMic : .onlineSolo }
@@ -921,27 +913,43 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func select(_ id: MeetingID?) async {
-        selectedID = id
-        guard let id, !deletingMeetingIDs.contains(id) else { return }
+    func showCategory(_ category: SidebarCategory) {
+        activeCategory = category
+        returnToCategoryList()
+    }
+
+    func returnToCategoryList() {
+        selectedID = nil
+    }
+
+    func loadSelectedMeeting(_ id: MeetingID?) async {
+        guard let id, selectedID == id, !Task.isCancelled, !deletingMeetingIDs.contains(id) else { return }
         if let document = documents[id] {
             refreshAudioArchive(for: document)
             if let store { await refreshPreviousBrief(for: document, store: store) }
             return
         }
         guard let store,
-              let manifest = meetings.first(where: { $0.meetingID == id }) else { return }
+              let manifest = meetings.first(where: { $0.meetingID == id }) else {
+            returnToCategoryList()
+            return
+        }
         do {
-            guard let details = try await store.details(for: id, privacyMode: manifest.privacyMode) else { return }
-            guard self.store === store, !deletingMeetingIDs.contains(id),
+            let details = try await store.details(for: id, privacyMode: manifest.privacyMode)
+            guard selectedID == id, !Task.isCancelled, self.store === store, !deletingMeetingIDs.contains(id),
                   meetings.contains(where: { $0.meetingID == id }) else { return }
+            guard let details else {
+                returnToCategoryList()
+                return
+            }
             let document = documents[id] ?? MeetingDocument(manifest: details.manifest, notes: details.notes,
                 turns: details.turns, screenshotURLs: details.screenshotURLs)
             documents[id] = document
             refreshAudioArchive(for: document)
             await refreshPreviousBrief(for: document, store: store)
         } catch {
-            guard !deletingMeetingIDs.contains(id), meetings.contains(where: { $0.meetingID == id }) else { return }
+            guard selectedID == id, !Task.isCancelled, self.store === store, !deletingMeetingIDs.contains(id) else { return }
+            returnToCategoryList()
             self.error = "The meeting could not be opened."
         }
     }
@@ -956,10 +964,10 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func openPreviousMeeting(_ id: MeetingID) async {
+    func openPreviousMeeting(_ id: MeetingID) {
         guard meetings.contains(where: { $0.meetingID == id }), !deletingMeetingIDs.contains(id) else { return }
         if !visibleMeetings.contains(where: { $0.meetingID == id }) { meetingSearchQuery = "" }
-        await select(id)
+        selectedID = id
     }
 
     func carryForward(_ item: String, in document: MeetingDocument) {
@@ -1015,6 +1023,16 @@ final class AppModel: ObservableObject {
         }
     }
 
+    var categoryMeetings: [MeetingManifest] {
+        switch activeCategory {
+        case .meetings: visibleMeetings
+        case .privateMeetings: visibleMeetings.filter(\.privacyMode)
+        }
+    }
+
+    var allMeetingsCount: Int { meetings.count }
+    var privateMeetingsCount: Int { meetings.filter(\.privacyMode).count }
+
     func searchMeetingContent(_ request: MeetingSearchRequest?) async {
         guard let request, let store else { return }
         var matches: Set<MeetingID> = []
@@ -1061,7 +1079,7 @@ final class AppModel: ObservableObject {
             for document in documents.values where document.previousBrief?.meetingID == id {
                 document.previousBrief = nil
             }
-            if selectedID == id { selectedID = nil }
+            if selectedID == id { returnToCategoryList() }
             await refreshMeetings()
         }
         do { try await voiceprints?.removeArchiveRecord(for: id) }
