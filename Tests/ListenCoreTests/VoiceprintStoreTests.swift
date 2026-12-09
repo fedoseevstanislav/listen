@@ -165,6 +165,16 @@ struct VoiceprintStoreTests {
         #expect(hinted.profile.id == top.id)
         #expect(abs(hinted.score - Double(runnerUpScore + 0.03)) < 0.000_001)
         #expect(try await store.match(vector: probe, durationSec: 4, margin: 0.02)?.profile.id == top.id)
+
+        // Third profile also within ambiguity margin and hinted must block an exclusive-hint match.
+        let third = try await store.createProfile(displayName: "Third Speaker")
+        let thirdScore = runnerUpScore - 0.01
+        let thirdEmbedding = vector(thirdScore, (1 - thirdScore * thirdScore).squareRoot())
+        try await store.enrollSample(profileID: third.id, vector: thirdEmbedding, durationSec: 2)
+        #expect(try await store.match(vector: probe, durationSec: 4,
+                                      attendeeHints: [top.displayName, third.displayName]) == nil)
+        #expect(try await store.match(vector: probe, durationSec: 4,
+                                      attendeeHints: [top.displayName])?.profile.id == top.id)
     }
 
     @Test

@@ -213,9 +213,9 @@ public actor VoiceprintStore {
             return $0.score > $1.score
         }
         guard let best = ranked.first, best.score >= threshold else { return nil }
-        // A runner-up below the threshold can still make the match ambiguous.
-        if let runnerUp = ranked.dropFirst().first, best.score - runnerUp.score < Double(margin),
-           !(best.hinted && !runnerUp.hinted) { return nil }
+        // Any close runner-up (even below threshold) makes the match ambiguous unless attendee hints uniquely pick best.
+        let closeRunnersUp = ranked.dropFirst().prefix { best.score - $0.score < Double(margin) }
+        if !closeRunnersUp.isEmpty, !(best.hinted && closeRunnersUp.allSatisfy { !$0.hinted }) { return nil }
         return (best.profile, best.score)
     }
 
