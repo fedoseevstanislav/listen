@@ -240,7 +240,7 @@ struct SettingsView: View {
         .toggleStyle(.switch)
         .tint(ListenTokens.recordCoral)
         .padding(12)
-        .frame(minWidth: 520, idealWidth: 540, minHeight: 540, idealHeight: 580, maxHeight: 680)
+        .frame(minWidth: 560, idealWidth: 580, minHeight: 540, idealHeight: 580, maxHeight: 680)
         .background(ListenTokens.canvas)
         .sheet(isPresented: $draft.showingPeopleSheet) { PeopleLibrarySheet(model: model) }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in

@@ -197,6 +197,7 @@ struct PeopleLibrarySheet: View {
         } label: {
             Label("Profile actions for \(person.displayName)", systemImage: "ellipsis.circle")
                 .labelStyle(.iconOnly)
+                .foregroundStyle(ListenTokens.inkSecondary)
         }
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
