@@ -19,6 +19,7 @@ struct WorkspaceView: View {
     }
 
     var body: some View {
+        @Bindable var ui = model.ui
         let selectedID = model.selectedID
         let searchRequest = model.meetingSearchRequest
         return VStack(spacing: 0) {
@@ -57,7 +58,7 @@ struct WorkspaceView: View {
                     enhanceMenu(for: document)
                     if document.manifest.endedAt != nil && document.hasAudioArchive {
                         Button { model.openAudioSamples(in: document) } label: {
-                            Label("Audio & Samples", systemImage: "waveform").labelStyle(.iconOnly)
+                            Label("Audio & Voice Samples", systemImage: "waveform").labelStyle(.iconOnly)
                         }
                         .disabled(!model.canUseMeetingAudio(in: document))
                         .help("Play saved meeting audio and select any clip as a voice sample")
@@ -72,21 +73,10 @@ struct WorkspaceView: View {
                 }
             } else {
                 ToolbarItemGroup(placement: .primaryAction) {
-                    Button {
-                        model.ui.searchExpanded = true
-                        searchFocused = true
-                    } label: {
-                        Label("Search", systemImage: "magnifyingglass")
-                            .labelStyle(.iconOnly)
-                    }
-                    .help("Search meetings")
-                    .keyboardShortcut("f")
-
-                    if model.ui.searchExpanded { searchField }
+                    searchControl
 
                     Button {
-                        model.settingsDraft.selectedTab = .people
-                        openSettings()
+                        openPeople()
                     } label: {
                         Label("People", systemImage: "person.2")
                             .labelStyle(.iconOnly)
@@ -133,6 +123,9 @@ struct WorkspaceView: View {
                        value: model.isRecording || model.currentDocument == nil)
         }
         .background(ListenTokens.canvas)
+        .sheet(isPresented: $ui.showingPeopleSheet) {
+            PeopleLibrarySheet(model: model, focusedProfileID: model.ui.peopleProfileID)
+        }
         .navigationTitle("")
         .modifier(WorkspaceToolbarBackground())
         .background { WorkspaceWindowReader(model: model).allowsHitTesting(false) }
@@ -191,36 +184,70 @@ struct WorkspaceView: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 }
             }
-            .inspectorColumnWidth(min: 320, ideal: 400, max: 560)
+            .inspectorColumnWidth(min: 320, ideal: 380, max: 520)
         }
     }
 
-    private var searchField: some View {
-        HStack(spacing: 6) {
-            TextField("Search meetings", text: $model.meetingSearchQuery)
-                .textFieldStyle(.plain)
-                .focused($searchFocused)
-                .onAppear { searchFocused = true }
-                .onExitCommand(perform: closeSearch)
-            Button(action: closeSearch) {
-                Label("Close Search", systemImage: "xmark.circle.fill")
-                    .labelStyle(.iconOnly)
-                    .foregroundStyle(.secondary)
+    private var searchControl: some View {
+        let expanded = model.ui.searchExpanded
+        return HStack(spacing: expanded ? 6 : 0) {
+            Button(action: openSearch) {
+                Image(systemName: "magnifyingglass")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(expanded ? ListenTokens.inkSecondary : .primary)
+                    .frame(width: 24, height: 24)
+                    .contentShape(Circle())
             }
-            .buttonStyle(.plain)
-            .help("Clear and close search")
+            .buttonStyle(TactileButtonStyle(compact: true))
+            .accessibilityLabel("Search")
+            .help("Search meetings (⌘F)")
+            .keyboardShortcut("f")
+
+            if expanded {
+                TextField("Search meetings", text: $model.meetingSearchQuery)
+                    .textFieldStyle(.plain)
+                    .focused($searchFocused)
+                    .onAppear { searchFocused = true }
+                    .onExitCommand(perform: closeSearch)
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .move(edge: .trailing)))
+                Button(action: closeSearch) {
+                    Label("Close Search", systemImage: "xmark.circle.fill")
+                        .labelStyle(.iconOnly)
+                        .foregroundStyle(ListenTokens.inkTertiary)
+                }
+                .buttonStyle(TactileButtonStyle(compact: true))
+                .help("Clear and close search")
+                .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.75)))
+            }
         }
         .font(.callout)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .background(ListenTokens.well, in: Capsule())
-        .frame(width: 190)
+        .padding(.horizontal, expanded ? 8 : 2)
+        .frame(width: expanded ? 216 : 28, height: 28, alignment: .leading)
+        .background(
+            Capsule()
+                .fill(expanded ? ListenTokens.well : .clear)
+        )
+        .overlay(
+            Capsule()
+                .strokeBorder(expanded ? ListenTokens.hairline : .clear, lineWidth: 0.5)
+        )
+        .clipped()
+        .animation(ListenMotion.animation(ListenMotion.glide, reduceMotion: reduceMotion), value: expanded)
+    }
+
+    private func openSearch() {
+        withAnimation(ListenMotion.animation(ListenMotion.glide, reduceMotion: reduceMotion)) {
+            model.ui.searchExpanded = true
+        }
+        searchFocused = true
     }
 
     private func closeSearch() {
         model.meetingSearchQuery = ""
-        model.ui.searchExpanded = false
         searchFocused = false
+        withAnimation(ListenMotion.animation(ListenMotion.glide, reduceMotion: reduceMotion)) {
+            model.ui.searchExpanded = false
+        }
     }
 
     private var heroPill: some View {
@@ -469,6 +496,7 @@ struct WorkspaceView: View {
 
     private func upcomingRow(_ event: CalendarEvent) -> some View {
         let hovered = model.ui.hoveredUpcomingID == event.id
+        let hoverFill = model.privacyMode ? ListenTokens.privacyFill : ListenTokens.recordCoralSoft
         let start = event.startsAt.formatted(date: .abbreviated, time: .shortened)
         let attendees = event.attendeeNames.prefix(3).joined(separator: ", ")
 
@@ -505,7 +533,7 @@ struct WorkspaceView: View {
                 .fixedSize()
                 .padding(.horizontal, 10)
                 .frame(height: 24)
-                .background(hovered ? ListenTokens.recordCoralSoft : .clear, in: Capsule(style: .continuous))
+                .background(hovered ? hoverFill : .clear, in: Capsule(style: .continuous))
                 .overlay {
                     Capsule(style: .continuous).strokeBorder(ListenTokens.hairline, lineWidth: 0.5)
                 }
@@ -644,18 +672,10 @@ struct WorkspaceView: View {
     }
 
     private func canvasCard<Content: View>(@ViewBuilder content: () -> Content) -> some View {
-        let shape = RoundedRectangle(cornerRadius: ListenTokens.cardRadius, style: .continuous)
-        return VStack(alignment: .leading, spacing: 0, content: content)
+        VStack(alignment: .leading, spacing: 0, content: content)
             .padding(ListenTokens.cardInset)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background {
-                shape.fill(ListenTokens.card)
-                    .shadow(color: ListenTokens.cardShadow, radius: 4, y: 1)
-            }
-            .overlay {
-                shape.strokeBorder(ListenTokens.cardHairline, lineWidth: 0.5)
-                    .allowsHitTesting(false)
-            }
+            .modifier(ListenPaperSurface())
     }
 
     private var cardHairline: some View {
@@ -970,164 +990,27 @@ struct WorkspaceView: View {
     }
 
     private func editor(_ document: MeetingDocument) -> some View {
-        let participants = MeetingParticipants.summarize(
-            paragraphs: document.paragraphs,
-            manifestParticipants: document.manifest.participants,
-            calendarAttendees: document.attendeeNames
-        )
+        @Bindable var document = document
         return VStack(alignment: .leading, spacing: 14) {
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    TextField("Meeting Title", text: Binding(
-                        get: { document.titleDraft ?? document.manifest.title },
-                        set: { model.editTitle($0, in: document) }
-                    ))
-                    .font(.largeTitle.weight(.semibold))
-                    .textFieldStyle(.plain)
-                    .focused($focusedTitle, equals: document.manifest.meetingID)
-                    .disabled(!model.canEditTitle(for: document))
-                    .help("Edit the title of this meeting")
-                    .onSubmit { model.submitTitle(for: document.manifest.meetingID) }
-                    if document.suggestingTitle {
-                        Text("Suggesting title…")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .fixedSize()
-                    }
-                }
-                HStack(spacing: 8) {
-                    Text(document.manifest.startedAt.formatted(date: .long, time: .shortened))
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                    if document.manifest.privacyMode {
-                        Label("Private Meeting", systemImage: "lock.fill")
-                            .font(.caption.weight(.medium))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(.quaternary, in: Capsule())
-                            .help("This meeting uses on-device transcription and local-only storage")
-                    }
-                }
-                if model.isFinalizing(document.manifest.meetingID) {
-                    HStack(spacing: 8) {
-                        ProgressView().controlSize(.small).accessibilityHidden(true)
-                        Text("Finishing transcript in the background… You can start a new meeting right away.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(.quaternary, in: Capsule())
-                }
-                if document.manifest.status == .failed {
-                    transcriptionIncompleteBadge
-                }
-                if model.aiBlocked(for: document) {
-                    HStack(spacing: 8) {
-                        Text("Private meeting · Cloud AI blocked")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Button("Enable Local AI…") {
-                            model.settingsDraft.selectedTab = .engines
-                            openSettings()
-                        }
-                        .controlSize(.small)
-                        .help("Open Engines settings to enable local AI for private meetings")
-                    }
-                }
-            }
+            meetingHeader(document)
             SpeakerStatusBanner(model: model, document: document)
             if !document.screenshotURLs.isEmpty || (model.canControlScreenCapture(for: document)
                 && (model.screenShareDetected || model.manualShareOverride)) {
                 screenshots(document)
             }
-            if !participants.isEmpty { participantSection(participants) }
-            Divider()
-            HStack {
-                Text("Notes").font(.headline)
-                Spacer()
-                Group {
-                    if document.editingNotes {
-                        Button("Done") { document.editingNotes = false }
-                            .help("Show formatted notes")
-                    } else {
-                        Button("Edit") { document.editingNotes = true }
-                            .disabled(document.enhancing || !model.canEditNotes(in: document))
-                            .help("Edit notes in Markdown")
-                    }
-                }
-                .buttonStyle(.borderless)
-                .controlSize(.small)
-                copyButton(copied: document.copiedNotes, contentName: "notes") { model.copyNotes(in: document) }
-                    .disabled(document.notes.isEmpty)
-            }
-            if document.enhancing {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small).accessibilityHidden(true)
-                    Text("Enhancing notes from transcript…").foregroundStyle(.secondary)
-                    Spacer(minLength: 4)
-                    Button("Cancel") { model.cancelEnhancement(in: document) }
-                        .help("Cancel note enhancement")
-                }
-                .font(.callout)
-                .controlSize(.small)
-                .padding(8)
-                .background(.quaternary.opacity(0.35), in: RoundedRectangle(cornerRadius: 6))
-            }
             if let brief = document.previousBrief {
                 previousMeetingBrief(brief, document: document)
             }
-            if document.previousNotesBeforeEnhance != nil {
-                HStack {
-                    Text("Enhanced from transcript").font(.callout).foregroundStyle(.secondary)
-                    Spacer()
-                    Button("Restore Original") { model.restoreOriginalNotes(in: document) }
-                        .buttonStyle(.borderless)
-                        .controlSize(.small)
-                        .disabled(document.enhancing)
-                        .help("Restore your notes from before AI enhancement")
-                }
-            }
-            Group {
-                if document.editingNotes {
-                    ZStack(alignment: .topLeading) {
-                        if document.notes.isEmpty {
-                            Text("Write a note…")
-                                .foregroundStyle(.secondary)
-                                .padding(.leading, 5)
-                                .padding(.top, 1)
-                                .allowsHitTesting(false)
-                        }
-                        TextEditor(text: Binding(get: { document.notes }, set: { model.editNotes($0, in: document) }))
-                            .font(.body)
-                            .scrollContentBackground(.hidden)
-                            .accessibilityLabel("Meeting notes")
-                            .disabled(document.enhancing || !model.canEditNotes(in: document))
-                            .help("Write or edit notes for this meeting")
-                    }
-                } else {
-                    NotesMarkdownView(
-                        markdown: document.notes,
-                        paragraphs: document.paragraphs,
-                        document: document,
-                        canEdit: model.canEditNotes(in: document) && !document.enhancing,
-                        onToggleTask: { line in model.toggleNoteTask(atLine: line, in: document) },
-                        onStartEditing: { document.editingNotes = true },
-                        onShowTranscriptParagraph: { id in
-                            document.dismissCitationPopover()
-                            document.followLiveTranscript = false
-                            model.showTranscriptInspector()
-                            document.requestedTranscriptParagraphID = id
-                        }
-                    )
-                    .id(document.manifest.meetingID)
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+
+            Rectangle().fill(ListenTokens.hairline).frame(height: 0.5).accessibilityHidden(true)
+            meetingNotes(document)
+                .layoutPriority(1)
         }
-        .padding(.horizontal, 36)
+        .frame(maxWidth: ListenTokens.notesMeasure, maxHeight: .infinity, alignment: .topLeading)
+        .padding(.horizontal, ListenTokens.notesPadding)
         .padding(.vertical, 24)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(ListenTokens.canvas)
         .sheet(isPresented: Binding(
             get: { document.audioSampleDraft != nil },
             set: { if !$0 { model.closeAudioSamples(in: document) } }
@@ -1136,34 +1019,279 @@ struct WorkspaceView: View {
                 AudioSamplesSheet(model: model, document: document, draft: draft)
             }
         }
-    }
-
-    private func participantSection(_ participants: [MeetingParticipant]) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Text("Participants")
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.secondary)
-            ParticipantFlowLayout {
-                ForEach(participants) { participant in
-                    let background = participant.isSelf
-                        ? AnyShapeStyle(Color.accentColor.opacity(0.14))
-                        : AnyShapeStyle(HierarchicalShapeStyle.quaternary.opacity(0.55))
-                    HStack(spacing: 5) {
-                        Image(systemName: "person.fill").font(.caption2)
-                            .accessibilityHidden(true)
-                        Text(participant.name)
-                            .font(.caption.weight(participant.isSelf ? .semibold : .medium))
-                            .lineLimit(1)
+        .alert("New Person", isPresented: Binding(
+            get: { document.newPersonAction != nil },
+            set: { if !$0 { document.newPersonAction = nil } }
+        ), presenting: document.newPersonAction) { action in
+            TextField("Name", text: $document.newPersonName)
+                .help("Enter the name for the new People profile")
+            Button("Cancel", role: .cancel) {}
+            Button(newPersonButtonTitle(for: action)) {
+                let name = document.newPersonName
+                Task {
+                    switch action {
+                    case .assignSpeaker(let cluster):
+                        await model.labelSpeaker(cluster, in: document, newName: name)
+                    case .saveSample(let selection):
+                        await model.saveMeetingSample(selection, target: .newPerson, name: name, in: document)
                     }
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 3)
-                    .background(background, in: Capsule())
-                    .help(participant.spoke
-                        ? "Spoke in \(participant.turnCount) \(participant.turnCount == 1 ? "segment" : "segments") · \(elapsedTimestamp(participant.speakingDurationSec))"
-                        : "Listed participant")
                 }
             }
+            .disabled(document.newPersonName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            .help(newPersonHelp(for: action))
         }
+    }
+
+    private func meetingHeader(_ document: MeetingDocument) -> some View {
+        let participants = MeetingParticipants.summarize(
+            paragraphs: document.paragraphs,
+            manifestParticipants: document.manifest.participants,
+            calendarAttendees: document.attendeeNames
+        )
+        let start = document.manifest.startedAt
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                TextField("Meeting Title", text: Binding(
+                    get: { document.titleDraft ?? document.manifest.title },
+                    set: { model.editTitle($0, in: document) }
+                ))
+                .font(.system(size: 26, weight: .semibold))
+                .tracking(-0.45)
+                .foregroundStyle(ListenTokens.inkPrimary)
+                .textFieldStyle(.plain)
+                .focused($focusedTitle, equals: document.manifest.meetingID)
+                .disabled(!model.canEditTitle(for: document))
+                .help("Edit the title of this meeting")
+                .onSubmit { model.submitTitle(for: document.manifest.meetingID) }
+                if document.suggestingTitle {
+                    Text("Suggesting title…")
+                        .font(.caption)
+                        .foregroundStyle(ListenTokens.inkSecondary)
+                        .fixedSize()
+                }
+            }
+            ParticipantFlowLayout {
+                HStack(spacing: 5) {
+                    Text(start.formatted(date: .abbreviated, time: .shortened))
+                    if let end = document.manifest.endedAt, end >= start {
+                        Text("·")
+                        Text((end.timeIntervalSince(start) / 60).formatted(.number.precision(.fractionLength(0))) + "m")
+                    }
+                }
+                .font(.system(size: 12))
+                .foregroundStyle(ListenTokens.inkSecondary)
+                .frame(minHeight: 24)
+
+                if document.manifest.privacyMode {
+                    Label("Private", systemImage: "lock.fill")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(ListenTokens.privacyIndigo)
+                        .padding(.horizontal, 8)
+                        .frame(height: 24)
+                        .background(ListenTokens.privacyFill, in: Capsule(style: .continuous))
+                        .help("This meeting uses on-device transcription and local-only storage")
+                }
+                ForEach(participants) { participant in
+                    participantChip(participant, in: document)
+                }
+            }
+            if model.isFinalizing(document.manifest.meetingID) {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small).accessibilityHidden(true)
+                    Text("Finishing transcript…")
+                        .font(.caption)
+                        .foregroundStyle(ListenTokens.inkSecondary)
+                }
+            }
+            if document.manifest.status == .failed { transcriptionIncompleteBadge }
+        }
+    }
+
+    private func meetingNotes(_ document: MeetingDocument) -> some View {
+        let canEdit = model.canEditNotes(in: document) && !document.enhancing
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Notes").font(.headline).accessibilityAddTraits(.isHeader)
+                Spacer()
+                if document.previousNotesBeforeEnhance != nil {
+                    Button("Restore Original") { model.restoreOriginalNotes(in: document) }
+                        .buttonStyle(.borderless)
+                        .controlSize(.small)
+                        .disabled(!canEdit)
+                        .help("Restore your notes from before AI enhancement")
+                }
+                copyButton(copied: document.copiedNotes, contentName: "notes") { model.copyNotes(in: document) }
+                    .disabled(document.notes.isEmpty)
+            }
+            if document.enhancing {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small).accessibilityHidden(true)
+                    Text("Enhancing notes from transcript…")
+                    Spacer(minLength: 4)
+                    Button("Cancel") { model.cancelEnhancement(in: document) }
+                        .help("Cancel note enhancement")
+                }
+                .font(.callout)
+                .controlSize(.small)
+                .foregroundStyle(ListenTokens.aiIris)
+                .padding(8)
+                .background(ListenTokens.aiWash, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+
+            ZStack(alignment: .topLeading) {
+                if document.editingNotes && canEdit {
+                    NotesTextEditor(
+                        text: Binding(get: { document.notes }, set: { model.editNotes($0, in: document) }),
+                        onFinish: { document.editingNotes = false }
+                    )
+                    .transition(.opacity)
+                } else {
+                    NotesMarkdownView(
+                        markdown: document.notes,
+                        paragraphs: document.paragraphs,
+                        document: document,
+                        canEdit: canEdit,
+                        onToggleTask: { line in model.toggleNoteTask(atLine: line, in: document) },
+                        onStartEditing: { document.editingNotes = true },
+                        onShowTranscriptParagraph: { id in
+                            document.dismissCitationPopover()
+                            document.followLiveTranscript = false
+                            withAnimation(ListenMotion.animation(ListenMotion.popover, reduceMotion: reduceMotion)) {
+                                model.showTranscriptInspector()
+                            }
+                            document.requestedTranscriptParagraphID = id
+                        }
+                    )
+                    .transition(.opacity)
+                }
+            }
+            .frame(maxWidth: .infinity, minHeight: 70, maxHeight: .infinity, alignment: .topLeading)
+            .animation(ListenMotion.animation(ListenMotion.notesCrossfade, reduceMotion: reduceMotion),
+                       value: document.editingNotes)
+            .onChange(of: canEdit) { if !canEdit { document.editingNotes = false } }
+            .onDisappear { document.editingNotes = false }
+        }
+        .id(document.manifest.meetingID)
+    }
+
+    private func openPeople(profileID: String? = nil) {
+        model.ui.peopleProfileID = profileID
+        model.ui.showingPeopleSheet = true
+    }
+
+    private func participantChip(_ participant: MeetingParticipant, in document: MeetingDocument) -> some View {
+        let ui = document.ui
+        let hovered = ui.hoveredParticipantChip == participant.id
+        return Button {
+            withAnimation(ListenMotion.animation(ListenMotion.popover, reduceMotion: reduceMotion)) {
+                ui.activeParticipantChip = participant.id
+            }
+        } label: {
+            HStack(spacing: 4) {
+                PersonMonogram(name: participant.name, isSelf: participant.isSelf, size: 16)
+                Text(participant.name)
+                    .font(.caption.weight(participant.isSelf ? .semibold : .medium))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(participant.isSelf ? ListenTokens.privacyIndigo : ListenTokens.inkPrimary)
+            .padding(.leading, 3)
+            .padding(.trailing, 8)
+            .frame(height: 24)
+            .background(participant.isSelf ? ListenTokens.privacyFill : ListenTokens.well, in: Capsule(style: .continuous))
+            .overlay {
+                Capsule(style: .continuous)
+                    .fill(ListenTokens.inkPrimary.opacity(hovered ? 0.06 : 0))
+                    .overlay {
+                        Capsule(style: .continuous).strokeBorder(ListenTokens.hairline, lineWidth: 0.5)
+                    }
+                    .allowsHitTesting(false)
+            }
+            .contentShape(Capsule(style: .continuous))
+        }
+        .buttonStyle(TactileButtonStyle(compact: true))
+        .onHover {
+            if $0 { ui.hoveredParticipantChip = participant.id }
+            else if ui.hoveredParticipantChip == participant.id { ui.hoveredParticipantChip = nil }
+        }
+        .animation(ListenMotion.animation(ListenMotion.micro, reduceMotion: reduceMotion), value: hovered)
+        .popover(isPresented: Binding(
+            get: { ui.activeParticipantChip == participant.id },
+            set: { if !$0, ui.activeParticipantChip == participant.id { ui.activeParticipantChip = nil } }
+        )) {
+            participantPopover(participant, in: document)
+                .transaction {
+                    if reduceMotion {
+                        $0.animation = nil
+                        $0.disablesAnimations = true
+                    }
+                }
+        }
+    }
+
+    private func participantPopover(_ participant: MeetingParticipant, in document: MeetingDocument) -> some View {
+        let paragraphs = document.paragraphs.filter {
+            $0.speaker.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == participant.id
+        }
+        var seenGroups: Set<String> = []
+        let groups = paragraphs.filter { seenGroups.insert($0.speakerGroup).inserted }
+        let clips = paragraphs.filter {
+            document.availableAudioTracks.contains($0.track) && $0.startSec.isFinite && $0.endSec.isFinite
+                && $0.endSec - max(0, $0.startSec) >= VoiceprintStore.minSpeechDuration
+        }
+        let profile = model.people.first {
+            (participant.isSelf && $0.isSelf) || $0.displayName.caseInsensitiveCompare(participant.name) == .orderedSame
+        }
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                PersonMonogram(name: participant.name, isSelf: participant.isSelf, size: 28)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(participant.name).font(.callout.weight(.semibold))
+                    let turns = participant.turnCount == 1 ? "turn" : "turns"
+                    Text("\(participant.turnCount) \(turns) · \(elapsedTimestamp(participant.speakingDurationSec))")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(ListenTokens.inkSecondary)
+                }
+            }
+            Divider()
+            Menu("Rename / Assign Profile", systemImage: "person.crop.circle") {
+                if groups.count == 1, let group = groups.first {
+                    speakerAssignments(for: group, in: document)
+                } else {
+                    ForEach(groups, id: \.speakerGroup) { group in
+                        let track = group.track == .mic ? "Microphone" : "System Audio"
+                        Menu("\(track) · \(elapsedTimestamp(group.startSec, tenths: true))") {
+                            speakerAssignments(for: group, in: document)
+                        }
+                    }
+                }
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .disabled(groups.isEmpty || !canAssignSpeaker(in: document))
+
+            if !clips.isEmpty {
+                Button("Add Voice Sample…", systemImage: "waveform") {
+                    document.ui.activeParticipantChip = nil
+                    let target: VoiceSampleTarget = if participant.isSelf || profile?.isSelf == true {
+                        .me
+                    } else if let profile {
+                        .person(profile.id)
+                    } else {
+                        .newPerson
+                    }
+                    model.openParticipantAudioSamples(clips, target: target, in: document)
+                }
+                .disabled(!model.canUseMeetingAudio(in: document))
+            }
+            Button("Open in People", systemImage: "person.2") {
+                document.ui.activeParticipantChip = nil
+                openPeople(profileID: profile?.id)
+            }
+        }
+        .buttonStyle(.borderless)
+        .padding(12)
+        .frame(width: 240, alignment: .leading)
     }
 
     private func previousMeetingBrief(_ brief: PreviousMeetingBrief, document: MeetingDocument) -> some View {
@@ -1201,6 +1329,9 @@ struct WorkspaceView: View {
         }
         .font(.callout)
         .controlSize(.small)
+        .padding(10)
+        .modifier(ListenPaperSurface(radius: 12))
+        .transaction { if reduceMotion { $0.animation = nil } }
     }
 
     private func meetingActionsMenu(for document: MeetingDocument) -> some View {
@@ -1256,18 +1387,36 @@ struct WorkspaceView: View {
 
     private func enhanceMenu(for document: MeetingDocument) -> some View {
         @Bindable var settings = model.settings
+        let blocked = model.aiBlocked(for: document)
         return Menu {
+            if blocked {
+                Button(action: openLocalAISettings) {
+                    Label("Cloud AI blocked · Enable Local AI…", systemImage: "lock")
+                        .foregroundStyle(ListenTokens.aiIris)
+                }
+                Divider()
+            }
             Picker("Enhance Template", selection: $settings.defaultEnhanceTemplate) {
                 ForEach(EnhanceTemplate.allCases) { Text($0.displayName).tag($0) }
             }
         } label: {
-            Label("Enhance", systemImage: "sparkles").labelStyle(.iconOnly)
+            Label("Enhance", systemImage: "sparkles")
+                .foregroundStyle(ListenTokens.aiIris)
         } primaryAction: {
-            Task { await model.enhance(document) }
+            if blocked {
+                openLocalAISettings()
+            } else {
+                Task { await model.enhance(document) }
+            }
         }
-        .disabled(!model.canEnhance(document))
+        .disabled(!blocked && !model.canEnhance(document))
         .accessibilityValue(settings.defaultEnhanceTemplate.displayName)
         .help(enhanceHelp(for: document))
+    }
+
+    private func openLocalAISettings() {
+        model.settingsDraft.selectedTab = .engines
+        openSettings()
     }
 
     private var transcriptionIncompleteBadge: some View {
@@ -1295,39 +1444,40 @@ struct WorkspaceView: View {
     }
 
     private func screenshots(_ document: MeetingDocument) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if document.screenshotURLs.isEmpty {
-                Label(model.screenShareDetected ? "Screen sharing detected" : "Display capture enabled",
-                      systemImage: "photo.on.rectangle")
+        @Bindable var ui = document.ui
+        let count = document.screenshotURLs.count
+        return DisclosureGroup(isExpanded: $ui.screenshotsExpanded) {
+            if count == 0 {
+                Text(model.screenShareDetected ? "Screen sharing detected" : "Display capture enabled")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
-            } else {
-                Label("\(document.screenshotURLs.count) screenshots", systemImage: "photo.on.rectangle")
-                    .font(.caption)
+                    .foregroundStyle(ListenTokens.inkSecondary)
+                    .padding(.top, 6)
             }
             if model.canControlScreenCapture(for: document), let error = model.screenshotError {
-                Text(error).font(.caption).foregroundStyle(.secondary)
+                Text(error).font(.caption).foregroundStyle(ListenTokens.inkSecondary)
             }
-            if !document.screenshotURLs.isEmpty {
+            if count > 0 {
                 ScrollView(.horizontal) {
                     LazyHStack(spacing: 8) {
                         ForEach(document.screenshotURLs, id: \.self) { url in
                             Button {
                                 NSWorkspace.shared.open(url)
                             } label: {
-                                Group {
+                                let shape = RoundedRectangle(cornerRadius: ListenTokens.cardRowRadius, style: .continuous)
+                                ZStack {
+                                    shape.fill(ListenTokens.well)
                                     if let image = model.screenshotThumbnails.image(for: url) {
                                         Image(nsImage: image)
                                             .resizable()
                                             .scaledToFit()
-                                    } else {
-                                        RoundedRectangle(cornerRadius: 4).fill(.quaternary)
                                     }
                                 }
-                                .frame(width: 96, height: 54)
-                                .contentShape(Rectangle())
+                                .frame(width: 104, height: 58)
+                                .clipShape(shape)
+                                .overlay { shape.strokeBorder(ListenTokens.cardHairline, lineWidth: 0.5) }
+                                .contentShape(shape)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(TactileButtonStyle())
                             .accessibilityLabel("Screenshot")
                             .help("Open screenshot in Preview")
                             .task { await model.screenshotThumbnails.load(url) }
@@ -1335,12 +1485,20 @@ struct WorkspaceView: View {
                     }
                 }
                 .frame(height: 58)
+                .padding(.top, 6)
             }
+        } label: {
+            Label(count > 0 ? (count == 1 ? "1 screenshot" : "\(count) screenshots") : "Screenshots",
+                  systemImage: "photo.on.rectangle").font(.callout)
         }
+        .controlSize(.small)
+        .padding(10)
+        .modifier(ListenPaperSurface())
+        .transaction { if reduceMotion { $0.animation = nil } }
     }
 
     private func transcript(_ document: MeetingDocument) -> some View {
-        @Bindable var document = document
+        let ui = document.ui
         let isActiveMeeting = model.recordingMeetingID == document.manifest.meetingID
         let paragraphs = document.paragraphs
         return ScrollViewReader { proxy in
@@ -1380,7 +1538,23 @@ struct WorkspaceView: View {
                                             inlinePlayback(for: paragraph, in: document)
                                         }
                                     }
-                                    Text(paragraph.text).lineSpacing(3)
+                                    Text(paragraph.text)
+                                        .font(.system(size: 13.5))
+                                        .lineSpacing(4.5)
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background {
+                                    if ui.highlightedParagraphID == paragraph.id {
+                                        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        shape.fill(ListenTokens.citationPulse)
+                                            .overlay(alignment: .leading) {
+                                                Rectangle().fill(ListenTokens.citationEdge).frame(width: 2)
+                                            }
+                                            .clipShape(shape)
+                                            .transition(.opacity)
+                                    }
                                 }
                                 .id(paragraph.id)
                             }
@@ -1403,41 +1577,38 @@ struct WorkspaceView: View {
                     }
                     .onChange(of: document.requestedTranscriptParagraphID, initial: true) { _, id in
                         guard let id else { return }
+                        document.requestedTranscriptParagraphID = nil
+                        guard paragraphs.contains(where: { $0.id == id }) else { return }
                         document.followLiveTranscript = false
-                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.22)) {
+                        withAnimation(ListenMotion.animation(ListenMotion.popover, reduceMotion: reduceMotion)) {
                             proxy.scrollTo(id, anchor: .center)
                         }
-                        document.requestedTranscriptParagraphID = nil
+                        withAnimation(ListenMotion.animation(ListenMotion.citationEntrance, reduceMotion: reduceMotion)) {
+                            ui.highlightedParagraphID = id
+                        }
+                        ui.citationPulseID = UUID()
                     }
-                    .onDisappear { document.transcriptScrollStart = nil }
+                    .task(id: ui.citationPulseID) {
+                        guard let pulse = ui.citationPulseID else { return }
+                        do {
+                            try await Task.sleep(for: .milliseconds(reduceMotion ? 1_200 : 340))
+                        } catch { return }
+                        guard !Task.isCancelled, ui.citationPulseID == pulse else { return }
+                        withAnimation(ListenMotion.animation(ListenMotion.citationFade, reduceMotion: reduceMotion)) {
+                            ui.highlightedParagraphID = nil
+                        }
+                    }
+                    .onDisappear {
+                        document.transcriptScrollStart = nil
+                        ui.highlightedParagraphID = nil
+                        ui.citationPulseID = nil
+                    }
                 }
             }
         }
         .id(document.manifest.meetingID)
         .padding(18)
         .frame(maxHeight: .infinity, alignment: .topLeading)
-        .alert("New Person", isPresented: Binding(
-            get: { document.newPersonAction != nil },
-            set: { if !$0 { document.newPersonAction = nil } }
-        ), presenting: document.newPersonAction) { action in
-            TextField("Name", text: $document.newPersonName)
-                .help("Enter the name for the new People profile")
-            Button("Cancel", role: .cancel) {}
-                .help("Close without creating a profile")
-            Button(newPersonButtonTitle(for: action)) {
-                let name = document.newPersonName
-                Task {
-                    switch action {
-                    case .assignSpeaker(let cluster):
-                        await model.labelSpeaker(cluster, in: document, newName: name)
-                    case .saveSample(let selection):
-                        await model.saveMeetingSample(selection, target: .newPerson, name: name, in: document)
-                    }
-                }
-            }
-            .disabled(document.newPersonName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            .help(newPersonHelp(for: action))
-        }
     }
 
     private func newPersonButtonTitle(for action: NewMeetingPersonAction) -> String {
@@ -1455,10 +1626,14 @@ struct WorkspaceView: View {
     }
 
     private func copyButton(copied: Bool, contentName: String, action: @escaping () -> Void) -> some View {
-        Button(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc", action: action)
+        Button(action: action) {
+            Label(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc")
+                .foregroundStyle(copied ? ListenTokens.statusSuccess : ListenTokens.inkSecondary)
+                .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
+        }
         .buttonStyle(.borderless)
         .controlSize(.small)
-        .disabled(copied)
+        .animation(ListenMotion.animation(ListenMotion.micro, reduceMotion: reduceMotion), value: copied)
         .help(copied ? "Copied to the clipboard" : "Copy \(contentName) to the clipboard")
     }
 
@@ -1494,39 +1669,50 @@ struct WorkspaceView: View {
         .help(isPlaying ? "Stop playback" : "Play this turn's audio")
     }
 
-    private func speakerMenu(for paragraph: TranscriptParagraph, in document: MeetingDocument) -> some View {
-        let others = model.people.filter { !$0.isSelf }
-        let selfName = model.people.first(where: \.isSelf)?.displayName
-        let hasAudio = document.manifest.endedAt != nil && document.availableAudioTracks.contains(paragraph.track)
-        let canAssign = model.canLabelSpeakers && !document.editingSpeaker && !document.reanalyzing
+    private func canAssignSpeaker(in document: MeetingDocument) -> Bool {
+        model.canLabelSpeakers && !document.editingSpeaker && !document.reanalyzing
             && !document.savingVoiceSample && !model.isFinalizing(document.manifest.meetingID)
             && !(document.manifest.endedAt == nil && model.changingRecording)
-        return Menu {
-            Group {
-                if paragraph.speaker != "Me" && paragraph.speaker != selfName {
-                    Button("This is Me") {
-                        Task { await model.labelSpeaker(paragraph.speakerGroup, in: document) }
-                    }
-                    .help("Assign this speaker to your Me profile")
+    }
+
+    private func speakerAssignments(for paragraph: TranscriptParagraph, in document: MeetingDocument) -> some View {
+        let selfName = model.people.first(where: \.isSelf)?.displayName
+        return Group {
+            if paragraph.speaker != "Me" && paragraph.speaker != selfName {
+                Button("This is Me") {
+                    document.ui.activeParticipantChip = nil
+                    Task { await model.labelSpeaker(paragraph.speakerGroup, in: document) }
                 }
-                ForEach(others.filter { $0.displayName != paragraph.speaker }) { person in
-                    Button(person.displayName) {
-                        Task { await model.labelSpeaker(paragraph.speakerGroup, in: document, person: person) }
-                    }
-                    .help("Assign this speaker to \(person.displayName)")
-                }
-                Button("New Person…") {
-                    document.newPersonName = ""
-                    document.newPersonAction = .assignSpeaker(paragraph.speakerGroup)
-                }
-                .help("Create a People profile and assign this speaker to it")
+                .help("Assign this speaker to your Me profile")
             }
-            .disabled(!canAssign)
+            ForEach(model.people.filter { !$0.isSelf && $0.displayName != paragraph.speaker }) { person in
+                Button(person.displayName) {
+                    document.ui.activeParticipantChip = nil
+                    Task { await model.labelSpeaker(paragraph.speakerGroup, in: document, person: person) }
+                }
+                .help("Assign this speaker to \(person.displayName)")
+            }
+            Button("New Person…") {
+                document.ui.activeParticipantChip = nil
+                document.newPersonName = ""
+                document.newPersonAction = .assignSpeaker(paragraph.speakerGroup)
+            }
+            .help("Create a People profile and assign this speaker to it")
+        }
+    }
+
+    private func speakerMenu(for paragraph: TranscriptParagraph, in document: MeetingDocument) -> some View {
+        let others = model.people.filter { !$0.isSelf }
+        let hasAudio = document.manifest.endedAt != nil && document.availableAudioTracks.contains(paragraph.track)
+        let canAssign = canAssignSpeaker(in: document)
+        return Menu {
+            speakerAssignments(for: paragraph, in: document)
+                .disabled(!canAssign)
             if hasAudio {
                 Divider()
                 let selection = MeetingAudioSelection(track: paragraph.track, startSec: paragraph.startSec,
                                                       endSec: paragraph.endSec)
-                Button("Open in Audio & Samples…", systemImage: "waveform") {
+                Button("Open in Audio & Voice Samples…", systemImage: "waveform") {
                     model.openAudioSamples(in: document, selection: selection)
                 }
                 .disabled(!model.canUseMeetingAudio(in: document))
@@ -1750,14 +1936,20 @@ private struct TranscriptChat: View {
                 }
             }
             if chatBlocked || model.aiDisabledLocalOnly(for: document) {
-                Text(chatBlocked ? "Private meeting · Cloud AI is blocked"
-                                 : "Choose an AI engine in Settings to use chat.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                Button(chatBlocked ? "Enable Local AI…" : "Choose Engine…") {
-                    model.settingsDraft.selectedTab = .engines
-                    openSettings()
+                VStack(alignment: .leading, spacing: 8) {
+                    Label(chatBlocked ? "Private meeting · Cloud AI blocked" : "Choose an AI engine to use chat.",
+                          systemImage: chatBlocked ? "lock" : "sparkles")
+                        .font(.callout)
+                    Button(chatBlocked ? "Enable Local AI…" : "Choose Engine…") {
+                        model.settingsDraft.selectedTab = .engines
+                        openSettings()
+                    }
+                    .buttonStyle(.borderless)
                 }
+                .foregroundStyle(ListenTokens.aiIris)
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(ListenTokens.aiWash, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 Spacer(minLength: 0)
             } else {
                 thread
