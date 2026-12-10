@@ -7,7 +7,7 @@ import Observation
 import SwiftUI
 
 enum SettingsTab: Hashable {
-    case general, engines, dictation, calendars, people, dictionary
+    case general, engines, dictation, calendars, dictionary
 }
 
 enum InspectorTab: Hashable {
@@ -23,11 +23,7 @@ final class SettingsDraft {
     var googleSecret = ""
     var googleLabel = ""
     var credentialMessage: String?
-    var voiceprintMessage: String?
-    var personName = ""
-    var editingPerson: SpeakerProfile?
-    var showingPersonName = false
-    var pendingDeleteProfile: SpeakerProfile?
+    var showingPeopleSheet = false
     var vocabularyTerm = ""
     var replacementSpoken = ""
     var replacementWritten = ""
@@ -59,7 +55,7 @@ final class MeetingDocument {
     var manifest: MeetingManifest
     var titleDraft: String?
     var notes: String
-    var editingNotes: Bool {
+    var editingNotes = false {
         didSet { if editingNotes, !oldValue { dismissCitationPopover() } }
     }
     var hasUnsavedNotes = false
@@ -110,7 +106,6 @@ final class MeetingDocument {
     init(manifest: MeetingManifest, notes: String = "", turns: [TranscriptTurn] = [], screenshotURLs: [URL] = []) {
         self.manifest = manifest
         self.notes = notes
-        editingNotes = manifest.status == .recording || notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         self.turns = turns
         self.paragraphs = TranscriptParagraph.coalescing(turns)
         self.screenshotURLs = screenshotURLs
@@ -217,6 +212,7 @@ struct MeetingSearchRequest: Equatable {
 final class AppModel: ObservableObject {
     let settings: AppSettings
     let settingsDraft: SettingsDraft
+    let peopleDraft = PeopleLibraryDraft()
     let ui = WorkspaceUIState()
     let calendar: CalendarController
     let audioPlayer = MeetingAudioPlayer()
@@ -238,7 +234,9 @@ final class AppModel: ObservableObject {
         didSet {
             guard oldValue != selectedID else { return }
             if let id = oldValue, let document = documents[id] {
-                document.audioSampleDraft = nil
+                closeAudioSamples(in: document)
+                document.editingNotes = false
+                document.ui.activeParticipantChip = nil
                 document.dismissCitationPopover()
             }
             audioPlayer.unload()
@@ -319,6 +317,7 @@ final class AppModel: ObservableObject {
     private(set) var voiceSamples: [String: [VoiceEmbeddingSample]] = [:]
     private(set) var enrollingProfileID: String?
     private(set) var enrollmentCountdown = 0
+    private(set) var enrollmentLevel = 0.0
     private var recordingVoiceSample = false
     @ObservationIgnored private var voiceprintMatcher: CampPlusVoiceprintMatcher?
     @ObservationIgnored private var peopleReloadRevision = 0
@@ -791,6 +790,7 @@ final class AppModel: ObservableObject {
         speakerResolver = nil
         people = []
         voiceSamples = [:]
+        peopleDraft.message = nil
         do {
             let voiceprints = try VoiceprintStore(paths: paths)
             self.voiceprints = voiceprints
@@ -799,7 +799,7 @@ final class AppModel: ObservableObject {
                                                     meetings: store, zoom: zoom)
             try await reloadPeople()
         } catch {
-            settingsDraft.voiceprintMessage = "The voiceprint store could not be opened."
+            peopleDraft.message = "The voiceprint store could not be opened."
         }
         documents.removeAll()
         meetings.removeAll()
@@ -1866,7 +1866,7 @@ final class AppModel: ObservableObject {
               let original = document.previousNotesBeforeEnhance else { return }
         document.previousNotesBeforeEnhance = nil
         editNotes(original, in: document)
-        document.editingNotes = original.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        document.editingNotes = false
     }
 
     func askChat(_ question: String, in document: MeetingDocument) async {
@@ -1938,16 +1938,45 @@ final class AppModel: ObservableObject {
         guard canUseMeetingAudio(in: document),
               let track = selection?.track ?? AudioTrack.allCases.first(where: { document.availableAudioTracks.contains($0) }),
               document.availableAudioTracks.contains(track) else { return }
-        document.audioSampleDraft = AudioSampleDraft(track: track)
+        let draft = AudioSampleDraft(track: track)
+        document.audioSampleDraft = draft
         loadSampleTrack(track, in: document)
-        if let selection, let draft = document.audioSampleDraft, audioPlayer.duration > 0 {
-            draft.startSec = selection.startSec
-            draft.endSec = selection.endSec
-            audioPlayer.seek(to: selection.startSec)
+        if let selection, audioPlayer.duration > 0 {
+            draft.startSec = min(max(0, selection.startSec), audioPlayer.duration)
+            draft.endSec = min(max(0, selection.endSec), audioPlayer.duration)
+            audioPlayer.seek(to: draft.startSec)
         }
     }
 
+    func openParticipantAudioSamples(_ paragraphs: [TranscriptParagraph], target: VoiceSampleTarget,
+                                     in document: MeetingDocument) {
+        guard canUseMeetingAudio(in: document) else { return }
+        let tracks = (try? archivedTracks(for: document)) ?? [:]
+        var unreadableTracks: Set<AudioTrack> = []
+        for paragraph in paragraphs {
+            guard let url = tracks[paragraph.track], !unreadableTracks.contains(paragraph.track) else { continue }
+            do { try audioPlayer.load(url: url) }
+            catch {
+                unreadableTracks.insert(paragraph.track)
+                continue
+            }
+            guard let range = try? AudioClipRange(startSec: paragraph.startSec, endSec: paragraph.endSec,
+                                                  totalDurationSec: audioPlayer.duration) else { continue }
+            audioPlayer.stop()
+            audioPlayer.seek(to: range.startSec)
+            let draft = AudioSampleDraft(track: paragraph.track)
+            draft.startSec = range.startSec
+            draft.endSec = range.embeddingEndSec
+            draft.target = target
+            document.audioSampleDraft = draft
+            return
+        }
+        audioPlayer.unload()
+        document.speakerStatusMessage = "No saved clip has at least 2 seconds for this participant."
+    }
+
     func closeAudioSamples(in document: MeetingDocument?) {
+        document?.ui.showingPeopleFromAudio = false
         document?.audioSampleDraft = nil
         if document === currentDocument { audioPlayer.unload() }
     }
@@ -2143,15 +2172,14 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func addPersonProfile(named name: String, isSelf: Bool = false) async {
+    func addPersonProfile(named name: String) async {
         do {
             guard let voiceprints else { throw VoiceprintStoreError.profileNotFound }
-            if isSelf { _ = try await voiceprints.selfProfile() }
-            else { try await voiceprints.createProfile(displayName: name) }
+            try await voiceprints.createProfile(displayName: name)
             try await reloadPeople()
-            settingsDraft.voiceprintMessage = nil
+            peopleDraft.message = nil
         } catch {
-            settingsDraft.voiceprintMessage = Self.personNameError(error, fallback: "The profile could not be added.")
+            peopleDraft.message = Self.personNameError(error, fallback: "The profile could not be added.")
         }
     }
 
@@ -2160,9 +2188,9 @@ final class AppModel: ObservableObject {
             guard let voiceprints else { throw VoiceprintStoreError.profileNotFound }
             try await voiceprints.renameProfile(id: person.id, displayName: newName)
             try await reloadPeople()
-            settingsDraft.voiceprintMessage = nil
+            peopleDraft.message = nil
         } catch {
-            settingsDraft.voiceprintMessage = Self.personNameError(error, fallback: "The profile could not be renamed.")
+            peopleDraft.message = Self.personNameError(error, fallback: "The profile could not be renamed.")
         }
     }
 
@@ -2174,33 +2202,40 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func recordVoiceSample(for person: SpeakerProfile, seconds: Int = 5) async {
+    func isEnrollingVoiceSample(for person: SpeakerProfile?) -> Bool {
+        enrollmentID(for: person) == enrollingProfileID
+    }
+
+    private func enrollmentID(for person: SpeakerProfile?) -> String { person?.id ?? "me" }
+
+    func recordVoiceSample(for person: SpeakerProfile?, seconds: Int = 5) async {
         guard activeID == nil, !changingRecording, dictationState == .idle, enrollingProfileID == nil else {
-            settingsDraft.voiceprintMessage = "Finish the current recording, dictation, or voice sample and try again."
+            peopleDraft.message = "Finish the current recording, dictation, or voice sample and try again."
             return
         }
         guard let voiceprints, let audio = dictationAudio, let dictation else {
-            settingsDraft.voiceprintMessage = "Voice sample recording is unavailable."
+            peopleDraft.message = "Voice sample recording is unavailable."
             return
         }
         guard Double(seconds) >= VoiceprintStore.minSpeechDuration else {
-            settingsDraft.voiceprintMessage = "Record at least 2 seconds of speech."
+            peopleDraft.message = "Record at least 2 seconds of speech."
             return
         }
 
-        enrollingProfileID = person.id
+        enrollingProfileID = enrollmentID(for: person)
         recordingVoiceSample = true
-        settingsDraft.voiceprintMessage = nil
+        peopleDraft.message = nil
         defer {
             enrollingProfileID = nil
             enrollmentCountdown = 0
+            enrollmentLevel = 0
             recordingVoiceSample = false
         }
 
         // Wait for hotkey actions already queued before reserving the microphone.
         await dictationCommand?.value
         guard await dictation.state == .idle else {
-            settingsDraft.voiceprintMessage = "Finish dictation before recording a voice sample."
+            peopleDraft.message = "Finish dictation before recording a voice sample."
             return
         }
         let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).wav")
@@ -2210,6 +2245,15 @@ final class AppModel: ObservableObject {
             let clock = ContinuousClock()
             var tick = clock.now
             do {
+                let meter = Task { [weak self] in
+                    while !Task.isCancelled {
+                        let level = await audio.takeLevel()
+                        guard !Task.isCancelled, let self else { return }
+                        self.enrollmentLevel = level
+                        do { try await Task.sleep(for: .milliseconds(90)) } catch { return }
+                    }
+                }
+                defer { meter.cancel() }
                 for remaining in stride(from: seconds, through: 1, by: -1) {
                     enrollmentCountdown = remaining
                     tick = tick.advanced(by: .seconds(1))
@@ -2224,34 +2268,34 @@ final class AppModel: ObservableObject {
             enrollmentCountdown = 0
             try await enrollVoiceSample(for: person, from: tempURL, in: voiceprints)
         } catch AudioCaptureError.microphoneDenied {
-            settingsDraft.voiceprintMessage = "Allow microphone access in System Settings to record a voice sample."
+            peopleDraft.message = "Allow microphone access in System Settings to record a voice sample."
         } catch is PathOverlapError {
-            settingsDraft.voiceprintMessage = "Choose an export folder outside the system temporary folder."
+            peopleDraft.message = "Choose an export folder outside the system temporary folder."
         } catch is CancellationError {
-            settingsDraft.voiceprintMessage = "Voice sample recording canceled."
+            peopleDraft.message = "Voice sample recording canceled."
         } catch {
-            settingsDraft.voiceprintMessage = Self.voiceSampleError(error, fallback: "The voice sample could not be recorded.")
+            peopleDraft.message = Self.voiceSampleError(error, fallback: "The voice sample could not be recorded.")
         }
     }
 
-    func importVoiceSample(for person: SpeakerProfile, from url: URL) async {
+    func importVoiceSample(for person: SpeakerProfile?, from url: URL) async {
         guard enrollingProfileID == nil else {
-            settingsDraft.voiceprintMessage = "Wait for the current voice sample to finish."
+            peopleDraft.message = "Wait for the current voice sample to finish."
             return
         }
         guard let voiceprints else {
-            settingsDraft.voiceprintMessage = "The voiceprint store could not be opened."
+            peopleDraft.message = "The voiceprint store could not be opened."
             return
         }
-        enrollingProfileID = person.id
-        settingsDraft.voiceprintMessage = nil
+        enrollingProfileID = enrollmentID(for: person)
+        peopleDraft.message = nil
         defer { enrollingProfileID = nil }
         let accessing = url.startAccessingSecurityScopedResource()
         defer { if accessing { url.stopAccessingSecurityScopedResource() } }
         do {
             try await enrollVoiceSample(for: person, from: url, in: voiceprints)
         } catch {
-            settingsDraft.voiceprintMessage = Self.voiceSampleError(error, fallback: "The audio file could not be added as a voice sample.")
+            peopleDraft.message = Self.voiceSampleError(error, fallback: "The audio file could not be added as a voice sample.")
         }
     }
 
@@ -2308,15 +2352,18 @@ final class AppModel: ObservableObject {
         return matcher
     }
 
-    private func enrollVoiceSample(for person: SpeakerProfile, from url: URL, in store: VoiceprintStore) async throws {
+    private func enrollVoiceSample(for person: SpeakerProfile?, from url: URL, in store: VoiceprintStore) async throws {
         let matcher = try await sampleMatcher()
         let (vector, durationSec) = try await matcher.extractEmbedding(from: url)
         try Task.checkCancellation()
-        try await store.enrollSample(profileID: person.id, vector: vector, durationSec: durationSec)
+        let profile: SpeakerProfile
+        if let person { profile = person }
+        else { profile = try await store.selfProfile() }
+        try await store.enrollSample(profileID: profile.id, vector: vector, durationSec: durationSec)
         try await reloadPeople()
         let duration = durationSec.formatted(.number.precision(.fractionLength(1)))
-        let name = people.first(where: { $0.id == person.id })?.displayName ?? person.displayName
-        settingsDraft.voiceprintMessage = "Added \(duration) s voice sample for \(name)."
+        let name = people.first(where: { $0.id == profile.id })?.displayName ?? profile.displayName
+        peopleDraft.message = "Added \(duration) s voice sample for \(name)."
     }
 
     private static func voiceSampleError(_ error: any Error, fallback: String) -> String {
@@ -2330,9 +2377,9 @@ final class AppModel: ObservableObject {
         do {
             try await voiceprints?.deleteProfile(id: profile.id)
             try await reloadPeople()
-            settingsDraft.voiceprintMessage = nil
+            peopleDraft.message = nil
         } catch {
-            settingsDraft.voiceprintMessage = "The profile could not be deleted."
+            peopleDraft.message = "The profile could not be deleted."
         }
     }
 
@@ -2340,9 +2387,9 @@ final class AppModel: ObservableObject {
         do {
             try await voiceprints?.deleteSample(id: sample.id)
             try await reloadPeople()
-            settingsDraft.voiceprintMessage = nil
+            peopleDraft.message = nil
         } catch {
-            settingsDraft.voiceprintMessage = "The voice sample could not be deleted."
+            peopleDraft.message = "The voice sample could not be deleted."
         }
     }
 

@@ -22,6 +22,7 @@ enum ListenTokens {
     static let statusSuccess = adaptive(0x248A3D, 0x30D158)
     static let statusWarn = adaptive(0xC97A00, 0xFF9F0A)
     static let citationPulse = adaptive(0xF59E0B, 0xFBBF24, lightOpacity: 0.15, darkOpacity: 0.18)
+    static let citationEdge = adaptive(0xC97A00, 0xFBBF24, lightOpacity: 0.58, darkOpacity: 0.64)
     static let hairline = adaptive(0x000000, 0xFFFFFF, lightOpacity: 0.07, darkOpacity: 0.08)
     static let cardHairline = adaptive(0x000000, 0xFFFFFF, lightOpacity: 0.07, darkOpacity: 0.09)
     static let cardShadow = adaptive(0x000000, 0x000000, lightOpacity: 0.04, darkOpacity: 0.24)
@@ -61,6 +62,8 @@ enum ListenTokens {
     static let homePadding: CGFloat = 28
     static let notesMeasure: CGFloat = 660
     static let notesPadding: CGFloat = 32
+    static let notesFontSize: CGFloat = 14.5
+    static let notesLineSpacing: CGFloat = 5.5
 
     private static func adaptive(_ light: UInt32, _ dark: UInt32,
                                  lightOpacity: CGFloat = 1, darkOpacity: CGFloat = 1,
@@ -93,10 +96,31 @@ enum ListenMotion {
     static let release = Animation.spring(duration: 0.28, bounce: 0.20)
     static let meter = Animation.spring(duration: 0.12, bounce: 0)
     static let timer = Animation.snappy(duration: 0.22)
+    static let notesCrossfade = Animation.easeInOut(duration: 0.16)
+    static let citationEntrance = Animation.easeOut(duration: 0.18)
+    static let citationFade = Animation.easeOut(duration: 1.4)
 
     static func animation(_ animation: Animation, reduceMotion: Bool, opacityOnly: Bool = false) -> Animation? {
         if !reduceMotion { return animation }
         return opacityOnly ? .easeInOut(duration: 0.15) : nil
+    }
+}
+
+@MainActor
+struct ListenPaperSurface: ViewModifier {
+    var radius = ListenTokens.cardRadius
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        content
+            .background {
+                shape.fill(ListenTokens.card)
+                    .shadow(color: ListenTokens.cardShadow, radius: 4, y: 1)
+            }
+            .overlay {
+                shape.strokeBorder(ListenTokens.cardHairline, lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            }
     }
 }
 
@@ -194,6 +218,8 @@ struct TactileButtonStyle: ButtonStyle {
 @MainActor @Observable
 final class WorkspaceUIState {
     var searchExpanded = false
+    var showingPeopleSheet = false
+    var peopleProfileID: String?
     var hoveredMeetingID: MeetingID?
     var hoveredUpcomingID: String?
     var upcomingExpanded = true
@@ -203,8 +229,11 @@ final class WorkspaceUIState {
 @MainActor @Observable
 final class MeetingUIState {
     var activeParticipantChip: String?
+    var hoveredParticipantChip: String?
     var highlightedParagraphID: TranscriptParagraph.ID?
-    var screenshotsExpanded = true
+    var citationPulseID: UUID?
+    var screenshotsExpanded = false
     var previousMeetingExpanded = false
+    var showingPeopleFromAudio = false
     var chatFocusRequest = 0
 }

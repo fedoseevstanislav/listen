@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 import ListenCore
 import SwiftUI
 
@@ -10,30 +10,42 @@ struct NotesMarkdownView: View {
     let onToggleTask: (Int) -> Void
     let onStartEditing: () -> Void
     let onShowTranscriptParagraph: (TranscriptParagraph.ID) -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let blocks = NotesMarkdown.parse(markdown)
-        ScrollView {
-            VStack(alignment: .leading, spacing: 8) {
-                if blocks.isEmpty {
-                    if canEdit {
+        GeometryReader { geometry in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 8) {
+                    if blocks.isEmpty {
                         Button("Write a note…", action: onStartEditing)
                             .buttonStyle(.plain)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(ListenTokens.inkSecondary)
+                            .disabled(!canEdit)
                     } else {
-                        Text("Write a note…")
-                            .foregroundStyle(.secondary)
+                        ForEach(Array(blocks.enumerated()), id: \.offset) { index, block in
+                            blockView(block, index: index)
+                        }
                     }
-                } else {
-                    ForEach(Array(blocks.enumerated()), id: \.offset) { index, block in
-                        blockView(block, index: index)
+                }
+                .font(.system(size: ListenTokens.notesFontSize))
+                .lineSpacing(ListenTokens.notesLineSpacing)
+                .foregroundStyle(ListenTokens.inkPrimary)
+                .frame(maxWidth: .infinity, minHeight: geometry.size.height, alignment: .topLeading)
+                .background {
+                    if canEdit {
+                        Rectangle().fill(.clear)
+                            .contentShape(Rectangle())
+                            .onTapGesture(perform: onStartEditing)
+                            .accessibilityHidden(true)
                     }
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .scrollIndicators(.visible)
         }
-        .scrollIndicators(.visible)
-        .textSelection(.enabled)
+        .accessibilityAction(named: Text("Edit Notes")) {
+            if canEdit { onStartEditing() }
+        }
     }
 
     @ViewBuilder
@@ -41,8 +53,7 @@ struct NotesMarkdownView: View {
         let key = "b-\(index)"
         switch block {
         case .heading(let level, let text):
-            inlineText(text)
-                .font(headingFont(level))
+            editableProse(inlineText(text).font(headingFont(level)))
                 .padding(.top, index == 0 ? 0 : 8)
                 .accessibilityAddTraits(.isHeader)
         case .bullet(let indent, let text):
@@ -64,10 +75,13 @@ struct NotesMarkdownView: View {
             let action = checked ? "Mark task incomplete" : "Mark task complete"
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Button {
-                    onToggleTask(lineIndex)
+                    withAnimation(ListenMotion.animation(ListenMotion.micro, reduceMotion: reduceMotion)) {
+                        onToggleTask(lineIndex)
+                    }
                 } label: {
                     Image(systemName: checked ? "checkmark.square.fill" : "square")
-                        .foregroundStyle(checked ? Color.accentColor : Color.secondary)
+                        .foregroundStyle(checked ? ListenTokens.statusSuccess : ListenTokens.inkSecondary)
+                        .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
                 }
                 .buttonStyle(.plain)
                 .disabled(!canEdit)
@@ -85,16 +99,16 @@ struct NotesMarkdownView: View {
                 }
         case .codeBlock(_, let code):
             ScrollView(.horizontal) {
-                Text(verbatim: code)
+                editableProse(Text(verbatim: code)
                     .font(.system(.callout, design: .monospaced))
-                    .fixedSize(horizontal: true, vertical: false)
+                    .fixedSize(horizontal: true, vertical: false))
                     .padding(10)
             }
-            .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 6))
+            .background(ListenTokens.well, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
         case .divider:
             Divider().padding(.vertical, 4)
         case .paragraph(let text):
-            attributedText(text, key: key).lineSpacing(3)
+            attributedText(text, key: key)
         }
     }
 
@@ -102,14 +116,19 @@ struct NotesMarkdownView: View {
         let extracted = NotesMarkdown.extractCitations(from: text, maxIndex: paragraphs.count)
         let sources = extracted.citationIDs.map { paragraphs[$0 - 1] }
         return HStack(alignment: .firstTextBaseline, spacing: 6) {
-            if checked {
-                inlineText(extracted.displayText)
-                    .strikethrough()
-                    .foregroundStyle(.secondary)
-            } else {
-                inlineText(extracted.displayText)
-            }
+            editableProse(inlineText(extracted.displayText)
+                .strikethrough(checked)
+                .foregroundStyle(checked ? ListenTokens.inkSecondary : ListenTokens.inkPrimary))
             if !sources.isEmpty { citationChip(sources: sources, key: key) }
+        }
+    }
+
+    @ViewBuilder
+    private func editableProse<Content: View>(_ content: Content) -> some View {
+        if canEdit {
+            content.contentShape(Rectangle()).onTapGesture(perform: onStartEditing)
+        } else {
+            content.textSelection(.enabled)
         }
     }
 
@@ -127,7 +146,7 @@ struct NotesMarkdownView: View {
                 .foregroundStyle(.secondary)
                 .padding(.horizontal, 6)
                 .padding(.vertical, 3)
-                .background(.quaternary.opacity(0.6), in: Capsule())
+                .background(ListenTokens.well, in: Capsule(style: .continuous))
         }
         .buttonStyle(.plain)
         .accessibilityLabel("Sources: \(speakers.joined(separator: ", "))")
@@ -138,6 +157,12 @@ struct NotesMarkdownView: View {
         )) {
             citationPopover(sources: sources, speakers: speakers)
                 .onHover { document.setCitationPopoverHover(key: key, hovering: $0) }
+                .transaction {
+                    if reduceMotion {
+                        $0.animation = nil
+                        $0.disablesAnimations = true
+                    }
+                }
         }
         .onDisappear {
             if document.activeCitationKey == key { document.dismissCitationPopover() }
@@ -197,5 +222,110 @@ struct NotesMarkdownView: View {
             return Text(formatted)
         }
         return Text(text)
+    }
+}
+
+struct NotesTextEditor: NSViewRepresentable {
+    @Binding var text: String
+    let onFinish: () -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(editor: self) }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scrollView = NSScrollView()
+        scrollView.drawsBackground = false
+        scrollView.hasVerticalScroller = true
+
+        let textView = NSTextView(frame: .zero)
+        textView.delegate = context.coordinator
+        textView.drawsBackground = false
+        textView.isRichText = false
+        textView.isAutomaticQuoteSubstitutionEnabled = false
+        textView.isAutomaticDashSubstitutionEnabled = false
+        textView.allowsUndo = true
+        textView.isVerticallyResizable = true
+        textView.isHorizontallyResizable = false
+        textView.autoresizingMask = [.width]
+        textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        textView.textContainerInset = .zero
+        textView.textContainer?.lineFragmentPadding = 0
+        textView.textContainer?.widthTracksTextView = true
+
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = ListenTokens.notesLineSpacing
+        textView.defaultParagraphStyle = paragraph
+        textView.font = .systemFont(ofSize: ListenTokens.notesFontSize)
+        textView.textColor = NSColor(ListenTokens.inkPrimary)
+        textView.string = text
+        textView.typingAttributes = [
+            .font: NSFont.systemFont(ofSize: ListenTokens.notesFontSize),
+            .foregroundColor: NSColor(ListenTokens.inkPrimary),
+            .paragraphStyle: paragraph,
+        ]
+        textView.setAccessibilityLabel("Meeting notes")
+        scrollView.documentView = textView
+
+        context.coordinator.watchOutsideClicks(in: scrollView)
+        DispatchQueue.main.async { [weak textView] in
+            guard let textView, textView.delegate != nil else { return }
+            textView.window?.makeFirstResponder(textView)
+        }
+        return scrollView
+    }
+
+    func updateNSView(_ scrollView: NSScrollView, context: Context) {
+        context.coordinator.editor = self
+        guard let textView = scrollView.documentView as? NSTextView, textView.string != text else { return }
+        let selection = textView.selectedRange()
+        textView.string = text
+        let length = text.utf16.count
+        let location = min(selection.location, length)
+        textView.setSelectedRange(NSRange(location: location, length: min(selection.length, length - location)))
+    }
+
+    static func dismantleNSView(_ scrollView: NSScrollView, coordinator: Coordinator) {
+        (scrollView.documentView as? NSTextView)?.delegate = nil
+        coordinator.stopWatchingOutsideClicks()
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        var editor: NotesTextEditor
+        private var clickMonitor: Any?
+
+        init(editor: NotesTextEditor) { self.editor = editor }
+
+        func watchOutsideClicks(in scrollView: NSScrollView) {
+            clickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) {
+                [weak self, weak scrollView] event in
+                MainActor.assumeIsolated {
+                    if let scrollView, let window = scrollView.window,
+                       event.window !== window || !scrollView.bounds.contains(
+                           scrollView.convert(event.locationInWindow, from: nil)
+                       ) {
+                        self?.editor.onFinish()
+                    }
+                }
+                return event
+            }
+        }
+
+        func stopWatchingOutsideClicks() {
+            if let clickMonitor { NSEvent.removeMonitor(clickMonitor) }
+            clickMonitor = nil
+        }
+
+        func textDidChange(_ notification: Notification) {
+            guard let textView = notification.object as? NSTextView else { return }
+            editor.text = textView.string
+        }
+
+        func textDidEndEditing(_ notification: Notification) { editor.onFinish() }
+
+        func textView(_ textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {
+            guard commandSelector == #selector(NSResponder.cancelOperation(_:)) else { return false }
+            editor.onFinish()
+            return true
+        }
     }
 }

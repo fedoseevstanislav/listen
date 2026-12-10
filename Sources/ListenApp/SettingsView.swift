@@ -3,7 +3,6 @@ import Carbon.HIToolbox
 import ListenCore
 import Observation
 import SwiftUI
-import UniformTypeIdentifiers
 
 struct SettingsView: View {
     let model: AppModel
@@ -13,8 +12,15 @@ struct SettingsView: View {
         @Bindable var draft = model.settingsDraft
         TabView(selection: $draft.selectedTab) {
             Form {
-                Toggle("Default to Privacy Mode", isOn: $settings.defaultPrivacy)
-                    .help("Turn on Privacy Mode automatically when Listen launches")
+                Section {
+                    Toggle("Default to Privacy Mode", isOn: $settings.defaultPrivacy)
+                        .help("Turn on Privacy Mode automatically when Listen launches")
+                    Button("Manage People…", systemImage: "person.2") {
+                        draft.showingPeopleSheet = true
+                    }
+                    .help("Manage voice profiles and samples")
+                }
+                .listRowBackground(ListenTokens.card)
                 Section("Recording") {
                     Toggle("Multiple people share this Mac’s microphone", isOn: $settings.sharedMicrophoneRoom)
                     Text("Off (recommended): your microphone is always labeled Me. Turn on only when two or more people share the same Mac microphone in one room.")
@@ -32,6 +38,7 @@ struct SettingsView: View {
                     Text("Detects when Zoom, Google Meet, Teams, FaceTime, Webex, or Slack calls end and stops recording after a short countdown.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
+                .listRowBackground(ListenTokens.card)
                 Section("Meetings Folder") {
                     Text(model.meetingsFolder.path)
                         .font(.callout.monospaced())
@@ -53,6 +60,7 @@ struct SettingsView: View {
                     Text("Standard meetings save here; private meetings and meeting audio stay in Listen's internal storage.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
+                .listRowBackground(ListenTokens.card)
                 Section("Audio Retention") {
                     Picker("Keep Meeting Audio", selection: $settings.retention) {
                         ForEach(AudioTTL.allCases) { Text($0.rawValue).tag($0) }
@@ -62,7 +70,9 @@ struct SettingsView: View {
                     Text("Notes and transcripts stay saved when audio expires. Playback and speaker re-identification require saved audio.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
+                .listRowBackground(ListenTokens.card)
             }
+            .modifier(SettingsFormSurface())
             .tabItem { Label("General", systemImage: "gearshape") }
             .tag(SettingsTab.general)
 
@@ -86,6 +96,7 @@ struct SettingsView: View {
                                         saved: settings.hasSavedAssemblyAIKey)
                     }
                 }
+                .listRowBackground(ListenTokens.card)
                 Section("Notes & Chat") {
                     Picker("Engine", selection: $settings.notesEngine) {
                         ForEach(NotesEngine.allCases) { Text($0.displayName).tag($0) }
@@ -107,6 +118,7 @@ struct SettingsView: View {
                             .help("Use the local AI engine for private notes and chat")
                     }
                 }
+                .listRowBackground(ListenTokens.card)
                 if settings.notesEngine == .codex {
                     Section("Codex CLI") {
                         TextField("Codex Executable", text: $settings.codexPath, prompt: Text("Automatically discover"))
@@ -122,6 +134,7 @@ struct SettingsView: View {
                         }
                         .help("Set how much reasoning Codex uses for notes and chat")
                     }
+                    .listRowBackground(ListenTokens.card)
                 }
                 if settings.notesEngine == .localLLM || settings.privacyModeUsesLocalLLM {
                     localLLMSettings
@@ -130,6 +143,7 @@ struct SettingsView: View {
                 if let message = draft.credentialMessage { Text(message).foregroundStyle(.secondary) }
             }
             .onDisappear { draft.credentialMessage = nil }
+            .modifier(SettingsFormSurface())
             .tabItem { Label("Engines", systemImage: "cpu") }
             .tag(SettingsTab.engines)
 
@@ -148,11 +162,13 @@ struct SettingsView: View {
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
+                .listRowBackground(ListenTokens.card)
                 Section("1. Enable Dictation") {
                     Toggle("Enable Global Shortcut", isOn: $settings.dictationHotkeyEnabled)
                         .onChange(of: settings.dictationHotkeyEnabled) { model.configureDictationHotkey() }
                         .help("Use the dictation shortcut while other apps are focused")
                 }
+                .listRowBackground(ListenTokens.card)
                 Section("2. Choose a Shortcut and Behavior") {
                     ShortcutRecorderRow(model: model)
                     Picker("Behavior", selection: $settings.dictationMode) {
@@ -169,6 +185,7 @@ struct SettingsView: View {
                             .foregroundStyle(.orange)
                     }
                 }
+                .listRowBackground(ListenTokens.card)
                 .disabled(!settings.dictationHotkeyEnabled)
                 Section("Cleanup & Learning") {
                     Toggle("Remove Filler Words", isOn: $settings.dictationCleanFillers)
@@ -178,6 +195,7 @@ struct SettingsView: View {
                     Toggle("Learn from Dictation Edits", isOn: $settings.dictationLearnFromEdits)
                         .help("Briefly watch the text Listen inserted to suggest dictionary entries when you correct a word; paused in Privacy Mode")
                 }
+                .listRowBackground(ListenTokens.card)
                 Section("3. Allow Accessibility Access") {
                     LabeledContent("Accessibility") {
                         Text(model.dictationAccessibility ? "Allowed" : "Permission needed")
@@ -204,7 +222,9 @@ struct SettingsView: View {
                         }
                     }
                 }
+                .listRowBackground(ListenTokens.card)
             }
+            .modifier(SettingsFormSurface())
             .tabItem { Label("Dictation", systemImage: "mic") }
             .tag(SettingsTab.dictation)
             .onAppear { model.refreshDictationAccessibility() }
@@ -213,19 +233,16 @@ struct SettingsView: View {
                 .tabItem { Label("Calendars", systemImage: "calendar") }
                 .tag(SettingsTab.calendars)
 
-            peopleSettings
-                .tabItem { Label("People", systemImage: "person.wave.2") }
-                .tag(SettingsTab.people)
-
             DictionarySettings(model: model, draft: draft)
                 .tabItem { Label("Dictionary", systemImage: "book.closed") }
                 .tag(SettingsTab.dictionary)
         }
-        .formStyle(.grouped)
         .toggleStyle(.switch)
-        .tint(.accentColor)
+        .tint(ListenTokens.recordCoral)
         .padding(12)
         .frame(minWidth: 520, idealWidth: 540, minHeight: 540, idealHeight: 580, maxHeight: 680)
+        .background(ListenTokens.canvas)
+        .sheet(isPresented: $draft.showingPeopleSheet) { PeopleLibrarySheet(model: model) }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             model.refreshDictationAccessibility()
         }
@@ -252,6 +269,7 @@ struct SettingsView: View {
                     .controlSize(.small)
                     .help("Manage accounts used by Apple Calendar in macOS")
             }
+            .listRowBackground(ListenTokens.card)
             Section {
                 DisclosureGroup("Advanced: Direct Google Calendar (OAuth)", isExpanded: $draft.showAdvancedGoogleOAuth) {
                     TextField("Account Label", text: $draft.googleLabel, prompt: Text("Work"))
@@ -331,9 +349,11 @@ struct SettingsView: View {
                 }
                 .help("Configure a direct Google Calendar connection")
             }
+            .listRowBackground(ListenTokens.card)
             if calendar.busy || calendar.refreshing { ProgressView().controlSize(.small) }
             if let message = calendar.error { Text(message).foregroundStyle(.secondary) }
         }
+        .modifier(SettingsFormSurface())
     }
 
     private func openInternetAccounts() {
@@ -352,144 +372,6 @@ struct SettingsView: View {
         } catch {
             model.calendar.error = "Keychain could not update the Google Client Secret."
             return false
-        }
-    }
-
-    private var peopleSettings: some View {
-        @Bindable var settings = model.settings
-        @Bindable var draft = model.settingsDraft
-
-        return Form {
-            Section {
-                Text("Add 2–3 voice samples per person (across mics or meetings) for best speaker recognition. You can also assign speakers directly in any transcript.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                HStack {
-                    Button { editPersonName() } label: {
-                        Label("Add Person…", systemImage: "plus").labelStyle(.titleAndIcon)
-                    }
-                    .help("Create a People profile for another speaker")
-                    if !model.people.contains(where: \.isSelf) {
-                        Button("Create \"Me\" Profile") {
-                            Task { await model.addPersonProfile(named: "Me", isSelf: true) }
-                        }
-                        .help("Create a profile for your own voice")
-                    }
-                }
-                .disabled(model.enrollingProfileID != nil)
-                if let message = model.settingsDraft.voiceprintMessage {
-                    Text(message).foregroundStyle(.secondary)
-                }
-            }
-            LabeledContent("Speaker Match Strictness") {
-                HStack {
-                    Text("Looser").font(.caption)
-                    Slider(value: $settings.voiceprintMatchThreshold, in: VoiceprintStore.thresholdRange, step: 0.01) {
-                        Text("Speaker Match Strictness")
-                    }
-                    .labelsHidden()
-                    .help("Require a closer voice match before assigning a speaker name")
-                    Text("Stricter").font(.caption)
-                    Text(settings.voiceprintMatchThreshold.formatted(.number.precision(.fractionLength(2))))
-                        .monospacedDigit()
-                }
-            }
-            ForEach(model.people) { person in
-                personSection(person)
-            }
-        }
-        .alert(draft.editingPerson == nil ? "Add Person" : "Rename Profile", isPresented: $draft.showingPersonName) {
-            TextField("Name", text: $draft.personName)
-                .help("Enter the speaker’s display name")
-            Button(draft.editingPerson == nil ? "Add" : "Save") {
-                let name = draft.personName
-                let person = draft.editingPerson
-                Task {
-                    if let person { await model.renamePersonProfile(person, to: name) }
-                    else { await model.addPersonProfile(named: name) }
-                }
-            }
-            .disabled(draft.personName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            .help("Save the name of this profile")
-            Button("Cancel", role: .cancel) {}
-                .help("Close without saving")
-        }
-        .alert("Delete Profile?", isPresented: Binding(
-            get: { draft.pendingDeleteProfile != nil },
-            set: { if !$0 { draft.pendingDeleteProfile = nil } }
-        ), presenting: draft.pendingDeleteProfile) { profile in
-            Button("Cancel", role: .cancel) {}
-                .help("Keep this profile and its voice samples")
-            Button("Delete Profile", role: .destructive) {
-                Task { await model.deleteProfile(profile) }
-            }
-            .help("Permanently delete this profile and its voice samples")
-        } message: { profile in
-            Text("Delete “\(profile.displayName)” and all its saved voice samples?")
-        }
-    }
-
-    private func personSection(_ person: SpeakerProfile) -> some View {
-        let active = model.enrollingProfileID == person.id
-        let countdown = model.enrollmentCountdown
-        let recordTitle = active ? (countdown > 0 ? "Recording \(countdown)s…" : "Adding Sample…") : "Record 5s Sample"
-        let sampleLabel = person.sampleCount == 1 ? "sample" : "samples"
-
-        return Section {
-            HStack {
-                Button(recordTitle) {
-                    Task { await model.recordVoiceSample(for: person) }
-                }
-                .help(active ? "Listen is adding a voice sample" : "Record five seconds of speech from the microphone")
-                Button("Import Audio…") { chooseVoiceSample(for: person) }
-                    .help("Choose an audio file to use as a voice sample")
-                Menu {
-                    Button("Rename…") { editPersonName(person) }
-                        .help("Edit this speaker’s display name")
-                    Button("Delete Profile", role: .destructive) {
-                        model.settingsDraft.pendingDeleteProfile = person
-                    }
-                    .help("Review deletion of this profile and its samples")
-                } label: {
-                    Label("More profile actions", systemImage: "ellipsis.circle")
-                        .labelStyle(.iconOnly)
-                }
-                .menuStyle(.borderlessButton)
-                .menuIndicator(.hidden)
-                .controlSize(.small)
-                .fixedSize()
-                .help("More profile actions")
-            }
-            ForEach(model.voiceSamples[person.id] ?? []) { sample in
-                HStack {
-                    Text(sample.createdAt, format: .dateTime.month().day().hour().minute())
-                    Text(sample.durationSec.formatted(.number.precision(.fractionLength(1))) + " s")
-                        .foregroundStyle(.secondary)
-                    Spacer()
-                    Button("Delete Sample", role: .destructive) {
-                        Task { await model.deleteSample(sample) }
-                    }
-                    .help("Remove this voice sample from the profile")
-                }
-            }
-        } header: {
-            Text("\(person.displayName) (\(person.sampleCount) \(sampleLabel))")
-        }
-        .disabled(model.enrollingProfileID != nil)
-    }
-
-    private func editPersonName(_ person: SpeakerProfile? = nil) {
-        model.settingsDraft.editingPerson = person
-        model.settingsDraft.personName = person?.displayName ?? ""
-        model.settingsDraft.showingPersonName = true
-    }
-
-    private func chooseVoiceSample(for person: SpeakerProfile) {
-        let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.wav, .mpeg4Audio, .mp3, .aiff]
-        panel.allowsMultipleSelection = false
-        if panel.runModal() == .OK, let url = panel.url {
-            Task { await model.importVoiceSample(for: person, from: url) }
         }
     }
 
@@ -541,6 +423,7 @@ struct SettingsView: View {
                 Text(status).font(.caption).foregroundStyle(.secondary)
             }
         }
+        .listRowBackground(ListenTokens.card)
         .onAppear {
             if model.availableLocalModels.isEmpty {
                 Task { await model.refreshLocalModels() }
@@ -599,6 +482,15 @@ struct SettingsView: View {
             }
             .controlSize(.small)
         }
+    }
+}
+
+private struct SettingsFormSurface: ViewModifier {
+    func body(content: Content) -> some View {
+        content
+            .formStyle(.grouped)
+            .scrollContentBackground(.hidden)
+            .background(ListenTokens.canvas)
     }
 }
 
@@ -768,6 +660,7 @@ private struct DictionarySettings: View {
                         .buttonStyle(.borderless)
                     }
                 }
+                .listRowBackground(ListenTokens.card)
             }
             Section("Vocabulary Terms") {
                 Text("Boosts spelling of names and acronyms in transcription and AI notes.")
@@ -789,6 +682,7 @@ private struct DictionarySettings: View {
                     }
                 }
             }
+            .listRowBackground(ListenTokens.card)
             Section("Text Replacements") {
                 Text("Automatically replaces misheard phrases in transcripts and dictation.")
                     .font(.caption)
@@ -809,10 +703,12 @@ private struct DictionarySettings: View {
                     }
                 }
             }
+            .listRowBackground(ListenTokens.card)
             if let message = draft.dictionaryMessage {
                 Text(message).foregroundStyle(.secondary)
             }
         }
+        .modifier(SettingsFormSurface())
         .disabled(!model.storageReady)
     }
 
@@ -872,6 +768,7 @@ private struct ChatRecipeSettings: View {
                 }
             }
         }
+        .listRowBackground(ListenTokens.card)
         .disabled(!model.storageReady)
         if let message = draft.recipeMessage {
             Text(message).foregroundStyle(.secondary)
