@@ -64,6 +64,7 @@ final class AppSettings {
     var defaultEnhanceTemplate: EnhanceTemplate {
         didSet { defaults.set(defaultEnhanceTemplate.rawValue, forKey: "defaultEnhanceTemplate") }
     }
+    // Startup preference. AppModel owns the live capture mode.
     var defaultPrivacy: Bool { didSet { defaults.set(defaultPrivacy, forKey: "defaultPrivacy") } }
     var sharedMicrophoneRoom: Bool {
         didSet { defaults.set(sharedMicrophoneRoom, forKey: "sharedMicrophoneRoom") }
@@ -88,6 +89,8 @@ final class AppSettings {
             onOverlayPreferenceChanged?()
         }
     }
+    var callPromptSurface: CaptureSurface { CaptureSurface(floatingEnabled: showFloatingCallPrompt) }
+    var callEndCountdownSurface: CaptureSurface { CaptureSurface(floatingEnabled: showFloatingRecordingWidget) }
     @ObservationIgnored var onAutoStartEnabled: (@MainActor () -> Void)?
     var autoStartOnCall: Bool {
         didSet {

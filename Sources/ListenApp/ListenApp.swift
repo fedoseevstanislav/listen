@@ -22,7 +22,6 @@ struct ListenApp: App {
         }
         .defaultSize(width: 1_040, height: 680)
         .windowResizability(.contentMinSize)
-        .defaultLaunchBehavior(.presented)
         .commands {
             CommandMenu("Meeting") {
                 Button(model.isRecording ? "Stop Recording" : "Start Recording") {
@@ -36,6 +35,10 @@ struct ListenApp: App {
                 }
                 .keyboardShortcut("p", modifiers: [.command, .shift])
                 .disabled(!model.canToggleRecordingPause)
+
+                Button("Toggle Privacy Mode", action: model.togglePrivacyMode)
+                    .keyboardShortcut("l", modifiers: [.command, .shift])
+                    .disabled(!model.canTogglePrivacyMode)
 
                 Divider()
                 Button("Enhance Notes") {
@@ -59,15 +62,11 @@ struct ListenApp: App {
                 .disabled(model.currentDocument.map { $0.paragraphs.isEmpty || $0.copiedTranscript } ?? true)
             }
             CommandGroup(after: .toolbar) {
-                Button(model.isShowingTranscript ? "Hide Transcript" : "Show Transcript") {
-                    model.toggleInspector(.transcript)
-                }
+                Button(model.showInspector ? "Hide Inspector" : "Show Inspector", action: model.toggleInspector)
                 .keyboardShortcut("\\")
                 .disabled(model.currentDocument == nil)
 
-                Button(model.isShowingChat ? "Hide Chat" : "Show Chat") {
-                    model.toggleInspector(.chat)
-                }
+                Button("Show Chat", action: model.showChatInspector)
                 .keyboardShortcut("j")
                 .disabled(model.currentDocument == nil)
             }
@@ -88,23 +87,29 @@ struct ListenApp: App {
     private var menuLabel: some View {
         let activelyRecording = model.recordingMeetingID != nil && !model.isPaused
         let elapsed = elapsedTimestamp(model.recordingElapsedSec)
+        let privateRecording = model.recordingPrivacyMode
         let accessibilityLabel = activelyRecording
-            ? "Listen is recording, \(elapsed)"
+            ? (privateRecording ? "Listen is recording privately, \(elapsed)" : "Listen is recording, \(elapsed)")
             : model.dictationStatus ?? (model.isPaused ? "Listen recording paused" : "Listen")
-        return (activelyRecording ? recordingMenuIcon(elapsed: elapsed) : Image(systemName: menuIcon))
+        let icon = activelyRecording || (model.isPaused && privateRecording && model.dictationStatus == nil)
+            ? recordingMenuIcon(elapsed: activelyRecording ? elapsed : nil, isPrivate: privateRecording)
+            : Image(systemName: menuIcon)
+        return icon
             .accessibilityLabel(accessibilityLabel)
     }
 
-    private func recordingMenuIcon(elapsed: String) -> Image {
+    private func recordingMenuIcon(elapsed: String?, isPrivate: Bool) -> Image {
         // Use a single image so the native status item displays both the symbol and the timer.
+        let symbol = elapsed == nil ? "pause.circle.fill" : "record.circle.fill"
         let renderer = ImageRenderer(content: HStack(spacing: 4) {
-            Image(systemName: "record.circle.fill")
-            Text(elapsed).monospacedDigit()
+            Image(systemName: symbol)
+            if isPrivate { Image(systemName: "lock.fill").font(.system(size: 10)) }
+            if let elapsed { Text(elapsed).monospacedDigit() }
         }
         .font(.system(size: 13))
         .foregroundStyle(.black))
         renderer.scale = 2
-        guard let image = renderer.nsImage else { return Image(systemName: "record.circle.fill") }
+        guard let image = renderer.nsImage else { return Image(systemName: symbol) }
         image.isTemplate = true
         return Image(nsImage: image)
     }
@@ -165,6 +170,7 @@ private final class ListenAppDelegate: NSObject, NSApplicationDelegate {
 
 private struct ListenMenu: View {
     @Bindable var model: AppModel
+    @Environment(\.openSettings) private var openSettings
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
@@ -192,8 +198,11 @@ private struct ListenMenu: View {
         .help(dictationHelp)
         if !model.dictionarySuggestions.isEmpty {
             let count = model.dictionarySuggestions.count
-            Text("Dictionary: \(count) suggested edit\(count == 1 ? "" : "s") in Settings")
-                .foregroundStyle(.secondary)
+            Button("Dictionary: \(count) suggested edit\(count == 1 ? "" : "s")") {
+                model.settingsDraft.selectedTab = .dictionary
+                NSApp.activate()
+                openSettings()
+            }
         }
         if model.isRecording {
             Button("Open Current Meeting") {
@@ -221,7 +230,7 @@ private struct ListenMenu: View {
         } else {
             Button("Start Recording") {
                 Task {
-                    await model.start(privacy: model.privacyMode)
+                    await model.start()
                     if model.error != nil { openWorkspace() }
                 }
             }
@@ -229,7 +238,7 @@ private struct ListenMenu: View {
             .help(model.startRecordingHelp)
         }
         Toggle("Privacy Mode", isOn: $model.privacyMode)
-            .disabled(model.isRecording || model.changingRecording)
+            .disabled(!model.canTogglePrivacyMode)
             .help(model.privacyModeHelp)
         Toggle("Floating Recording Widget", isOn: $settings.showFloatingRecordingWidget)
             .help("Show or hide the floating recording widget on screen")

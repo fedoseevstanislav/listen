@@ -8,20 +8,20 @@ enum MeetingOverlayMode: Equatable {
     init(model: AppModel) {
         if model.isQuitting {
             self = .hidden
-        } else if model.isRecording, model.settings.showFloatingRecordingWidget {
+        } else if model.isRecording, model.settings.callEndCountdownSurface == .floating {
             self = model.callEndCountdown == nil ? .recording : .recordingCountdown
-        } else if !model.isRecording, model.prompt != nil, model.settings.showFloatingCallPrompt {
+        } else if !model.isRecording, model.prompt != nil, model.settings.callPromptSurface == .floating {
             self = .callPrompt
         } else {
             self = .hidden
         }
     }
 
-    var size: NSSize {
+    func size(privacyMode: Bool) -> NSSize {
         switch self {
         case .hidden: .zero
         case .callPrompt: NSSize(width: 304, height: 58)
-        case .recording: NSSize(width: 92, height: 30)
+        case .recording: NSSize(width: privacyMode ? 112 : 92, height: 30)
         case .recordingCountdown: NSSize(width: 268, height: 64)
         }
     }
@@ -49,14 +49,16 @@ final class MeetingOverlayController: NSObject, NSWindowDelegate {
             return
         }
 
-        let panel = self.panel ?? makePanel(size: next.size)
+        let privacyMode = model.recordingPrivacyMode
+        let size = next.size(privacyMode: privacyMode)
+        let panel = self.panel ?? makePanel(size: size)
         self.panel = panel
         mode = next
-        let hostingView = NSHostingView(rootView: MeetingOverlayView(model: model, mode: next))
+        let hostingView = NSHostingView(rootView: MeetingOverlayView(model: model, mode: next, privacyMode: privacyMode))
         hostingView.sizingOptions = []
         panel.contentView = hostingView
 
-        position(panel, size: next.size)
+        position(panel, size: size)
         if !panel.isVisible { panel.orderFrontRegardless() }
     }
 
@@ -147,9 +149,19 @@ final class MeetingOverlayController: NSObject, NSWindowDelegate {
 struct MeetingOverlayView: View {
     @ObservedObject var model: AppModel
     let mode: MeetingOverlayMode
+    let privacyMode: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    @ViewBuilder
     var body: some View {
+        if #available(macOS 15, *) {
+            overlayContent.allowsWindowActivationEvents()
+        } else {
+            overlayContent
+        }
+    }
+
+    private var overlayContent: some View {
         Group {
             switch mode {
             case .hidden:
@@ -162,8 +174,7 @@ struct MeetingOverlayView: View {
                 recordingCountdown
             }
         }
-        .frame(width: mode.size.width, height: mode.size.height)
-        .allowsWindowActivationEvents()
+        .frame(width: mode.size(privacyMode: privacyMode).width, height: mode.size(privacyMode: privacyMode).height)
     }
 
     private var callPrompt: some View {
@@ -183,8 +194,15 @@ struct MeetingOverlayView: View {
                     .lineLimit(1)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            Button("Record") {
+            Button {
                 Task { await model.startMeeting(from: model.prompt?.event) }
+            } label: {
+                if model.privacyMode {
+                    Label("Record", systemImage: "lock.fill")
+                        .accessibilityLabel("Record Private Meeting")
+                } else {
+                    Text("Record")
+                }
             }
             .buttonStyle(.bordered)
             .buttonBorderShape(.capsule)
@@ -206,8 +224,15 @@ struct MeetingOverlayView: View {
             .disabled(model.changingRecording)
         }
         .padding(.horizontal, 12)
-        .frame(height: mode.size.height)
-        .background { surface(RoundedRectangle(cornerRadius: 14)).gesture(WindowDragGesture()) }
+        .frame(height: mode.size(privacyMode: privacyMode).height)
+        .background {
+            let shape = RoundedRectangle(cornerRadius: 14)
+            if #available(macOS 15, *) {
+                surface(shape).gesture(WindowDragGesture())
+            } else {
+                surface(shape)
+            }
+        }
     }
 
     private var recordingCapsule: some View {
@@ -229,20 +254,25 @@ struct MeetingOverlayView: View {
                 }
             }
             .frame(width: 18)
+            if privacyMode {
+                Image(systemName: "lock.fill")
+                    .font(.caption)
+                    .foregroundStyle(ListenTokens.privacyIndigo)
+            }
             Text(elapsed)
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.secondary)
                 .fixedSize()
         }
         .frame(maxWidth: .infinity)
-        .frame(height: MeetingOverlayMode.recording.size.height)
+        .frame(height: MeetingOverlayMode.recording.size(privacyMode: privacyMode).height)
         .overlay {
             DragOrClickSurface(onClick: model.openActiveRecordingInWorkspace)
                 .accessibilityHidden(true)
         }
         .accessibilityElement(children: .ignore)
         .accessibilityAddTraits(.isButton)
-        .accessibilityLabel("Open Listen notes")
+        .accessibilityLabel(privacyMode ? "Open private meeting notes" : "Open Listen notes")
         .accessibilityValue(Text(model.isPaused ? "Paused, \(elapsed)" : elapsed))
         .accessibilityAction { model.openActiveRecordingInWorkspace() }
         .help("Drag to move · Click to open Listen notes")
