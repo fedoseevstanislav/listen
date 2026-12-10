@@ -23,6 +23,9 @@ enum ListenTokens {
     static let statusWarn = adaptive(0xC97A00, 0xFF9F0A)
     static let citationPulse = adaptive(0xF59E0B, 0xFBBF24, lightOpacity: 0.15, darkOpacity: 0.18)
     static let hairline = adaptive(0x000000, 0xFFFFFF, lightOpacity: 0.07, darkOpacity: 0.08)
+    static let cardHairline = adaptive(0x000000, 0xFFFFFF, lightOpacity: 0.07, darkOpacity: 0.09)
+    static let cardShadow = adaptive(0x000000, 0x000000, lightOpacity: 0.04, darkOpacity: 0.24)
+    static let filterSelection = adaptive(0xFFFFFF, 0x2C2C32)
     static let glassHairline = adaptive(0x000000, 0xFFFFFF, lightOpacity: 0.09, darkOpacity: 0.12)
     static let glassVeil = adaptive(0xFFFFFF, 0x1C1C20, lightOpacity: 0.32, darkOpacity: 0.36)
     static let ambientShadow = adaptive(0x000000, 0x000000, lightOpacity: 0.11, darkOpacity: 0.42)
@@ -31,6 +34,12 @@ enum ListenTokens {
         .init(color: adaptive(0xFFFFFF, 0xFFFFFF, lightOpacity: 0.78, darkOpacity: 0.26), location: 0),
         .init(color: adaptive(0xFFFFFF, 0xFFFFFF, lightOpacity: 0.18, darkOpacity: 0.06), location: 0.5),
         .init(color: adaptive(0x000000, 0x000000, lightOpacity: 0.06, darkOpacity: 0.35), location: 1),
+    ], startPoint: .top, endPoint: .bottom)
+    static let smokedGlass = Color(red: 24.0 / 255, green: 24.0 / 255, blue: 27.0 / 255)
+    static let smokedRim = LinearGradient(stops: [
+        .init(color: .white.opacity(0.22), location: 0),
+        .init(color: .white.opacity(0.06), location: 0.5),
+        .init(color: .black.opacity(0.35), location: 1),
     ], startPoint: .top, endPoint: .bottom)
 
     static let capturePillRadius: CGFloat = 22
@@ -82,6 +91,8 @@ enum ListenMotion {
     static let popover = Animation.spring(duration: 0.34, bounce: 0.06)
     static let press = Animation.spring(duration: 0.14, bounce: 0)
     static let release = Animation.spring(duration: 0.28, bounce: 0.20)
+    static let meter = Animation.spring(duration: 0.12, bounce: 0)
+    static let timer = Animation.snappy(duration: 0.22)
 
     static func animation(_ animation: Animation, reduceMotion: Bool, opacityOnly: Bool = false) -> Animation? {
         if !reduceMotion { return animation }
@@ -93,26 +104,75 @@ struct ListenGlassSurface<SurfaceShape: InsettableShape>: ViewModifier {
     let shape: SurfaceShape
     var isPrivate = false
     var material: Material = .regular
+    var smoked = false
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
     func body(content: Content) -> some View {
         content.background {
             ZStack {
                 if reduceTransparency {
-                    shape.fill(ListenTokens.card)
+                    shape.fill(smoked ? ListenTokens.smokedGlass : ListenTokens.card)
                 } else {
-                    shape.fill(material)
-                    shape.fill(ListenTokens.glassVeil)
+                    shape.fill(smoked ? .thick : material)
+                    shape.fill(smoked ? ListenTokens.smokedGlass.opacity(0.72) : ListenTokens.glassVeil)
                 }
-                if isPrivate { shape.fill(ListenTokens.privacyFill) }
-                shape.inset(by: 0.5).strokeBorder(ListenTokens.specularRim, lineWidth: 1)
-                shape.strokeBorder(isPrivate ? ListenTokens.privacyRim : ListenTokens.glassHairline, lineWidth: 0.5)
+                shape.fill(ListenTokens.privacyFill).opacity(isPrivate ? 1 : 0)
+                shape.inset(by: 0.5)
+                    .strokeBorder(smoked ? ListenTokens.smokedRim : ListenTokens.specularRim, lineWidth: 1)
+                shape.strokeBorder(ListenTokens.glassHairline, lineWidth: 0.5)
+                shape.strokeBorder(ListenTokens.privacyRim, lineWidth: 0.5).opacity(isPrivate ? 1 : 0)
             }
             .compositingGroup()
             .shadow(color: ListenTokens.ambientShadow, radius: 18, y: 8)
             .shadow(color: ListenTokens.contactShadow, radius: 2, y: 1)
+            .shadow(color: ListenTokens.privacyIndigo.opacity(isPrivate ? 0.14 : 0), radius: 14)
             .allowsHitTesting(false)
         }
+    }
+}
+
+struct BreathingRecordingDot: View {
+    let diameter: CGFloat
+    var paused = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: paused || reduceMotion)) { context in
+            let phase = context.date.timeIntervalSinceReferenceDate * 2.2
+            let opacity = paused || reduceMotion ? 1 : 0.775 + 0.225 * sin(phase)
+            Circle()
+                .fill(paused ? ListenTokens.inkSecondary : ListenTokens.recordDot)
+                .frame(width: diameter, height: diameter)
+                .shadow(color: paused ? .clear : ListenTokens.recordDot.opacity(0.45), radius: 4)
+                .opacity(opacity)
+        }
+    }
+}
+
+struct RecordingWaveform: View {
+    let model: AppModel
+    var compact = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let count = compact ? 5 : 7
+        let offset = compact ? 1 : 0
+        let color = model.recordingPrivacyMode ? ListenTokens.privacyIndigo : ListenTokens.recordCoral
+        let levels = model.recordingWaveformLevels
+        return HStack(spacing: compact ? 2 : 2.5) {
+            ForEach(0..<count, id: \.self) { index in
+                let distance = abs(index - count / 2)
+                let envelope = 1 - Double(distance) * 0.18
+                let sample = model.isPaused ? 0
+                    : reduceMotion ? model.recordingWaveLevel * envelope : levels[index + offset]
+                Capsule(style: .continuous)
+                    .fill(color.opacity(sample >= 0.02 ? 0.88 : 0.28))
+                    .frame(width: compact ? 2 : 2.5, height: 3 + 12 * sample)
+            }
+        }
+        .frame(height: 15)
+        .animation(ListenMotion.animation(ListenMotion.meter, reduceMotion: reduceMotion), value: levels)
+        .accessibilityHidden(true)
     }
 }
 

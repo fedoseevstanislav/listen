@@ -1,5 +1,6 @@
 import AppKit
 import ListenCore
+import Observation
 import SwiftUI
 
 @MainActor
@@ -8,12 +9,12 @@ private final class NonActivatingHUDPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
-@MainActor
-private final class DictationHUDState: ObservableObject {
-    @Published var state: DictationController.State = .idle
-    @Published var currentLevel = 0.0
-    @Published var waveformLevels: [Double] = Array(repeating: 0, count: 9)
-    @Published var privacyMode = false
+@MainActor @Observable
+private final class DictationHUDState {
+    var state: DictationController.State = .idle
+    var currentLevel = 0.0
+    var waveformLevels: [Double] = Array(repeating: 0, count: 9)
+    var privacyMode = false
 }
 
 @MainActor
@@ -113,11 +114,12 @@ final class DictationHUDController {
 }
 
 private struct DictationHUDView: View {
-    @ObservedObject var model: DictationHUDState
+    let model: DictationHUDState
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private static let edgeTaper = [0.65, 0.88, 1.0, 1.0, 1.0, 1.0, 1.0, 0.88, 0.65]
     private static let staticWeights = [0.35, 0.55, 0.78, 0.92, 1.0, 0.92, 0.78, 0.55, 0.35]
+    private static let ivory = Color(red: 0.99, green: 0.97, blue: 0.92)
 
     var body: some View {
         if model.state != .idle {
@@ -126,55 +128,64 @@ private struct DictationHUDView: View {
                 case .idle:
                     EmptyView()
                 case .listening:
-                    waveform.accessibilityHidden(true)
-                    Text("Listening")
-                    if model.privacyMode {
-                        Image(systemName: "lock.fill")
-                            .font(.caption2)
-                            .foregroundStyle(.white.opacity(0.75))
-                            .accessibilityLabel("Privacy Mode")
+                    HStack(spacing: 8) {
+                        BreathingRecordingDot(diameter: 6)
+                            .accessibilityHidden(true)
+                        waveform.accessibilityHidden(true)
+                        Text("Listening")
                     }
+                    .transition(.opacity)
                 case .transcribing:
-                    ProgressView().controlSize(.small)
-                        .accessibilityHidden(true)
-                    Text("Transcribing…")
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                            .accessibilityHidden(true)
+                        Text("Transcribing…")
+                    }
+                    .transition(.opacity)
                 case .error(let message):
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.yellow)
-                        .accessibilityHidden(true)
-                    Text(message)
-                        .lineLimit(2)
-                        .frame(maxWidth: 340, alignment: .leading)
+                    HStack(spacing: 8) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(ListenTokens.statusWarn)
+                            .accessibilityHidden(true)
+                        Text(message)
+                            .lineLimit(2)
+                    }
+                    .transition(.opacity)
+                }
+                if model.privacyMode {
+                    Image(systemName: "lock.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(ListenTokens.privacyIndigo)
+                        .accessibilityLabel("Privacy Mode")
+                        .transition(.opacity)
                 }
             }
-            .font(.callout.weight(.medium))
-            .foregroundStyle(.white)
+            .font(.system(size: 13.5, weight: .medium))
+            .foregroundStyle(Self.ivory)
             .padding(.horizontal, 14)
-            .padding(.vertical, 9)
-            .background(Color.black.opacity(0.84), in: Capsule())
-            .overlay(Capsule().strokeBorder(.white.opacity(0.16), lineWidth: 1))
+            .padding(.vertical, 8)
+            .frame(minHeight: 38)
+            .modifier(ListenGlassSurface(shape: Capsule(style: .continuous), isPrivate: model.privacyMode,
+                                         smoked: true))
+            .padding(.horizontal, 8)
+            .animation(ListenMotion.animation(ListenMotion.popover, reduceMotion: reduceMotion), value: model.state)
+            .animation(ListenMotion.animation(ListenMotion.glide, reduceMotion: reduceMotion), value: model.privacyMode)
             .environment(\.colorScheme, .dark)
             .accessibilityElement(children: .combine)
         }
     }
 
     private var waveform: some View {
-        HStack(spacing: 6) {
-            Circle()
-                .fill(.red)
-                .frame(width: 6, height: 6)
-            HStack(spacing: 2.5) {
-                ForEach(model.waveformLevels.indices, id: \.self) { index in
-                    let rawSample = reduceMotion ? model.currentLevel * Self.staticWeights[index]
-                        : model.waveformLevels[index] * Self.edgeTaper[index]
-                    let active = rawSample >= 0.02
-                    Capsule()
-                        .fill(.white.opacity(active ? 0.92 : 0.40))
-                        .frame(width: 2.5, height: active ? 3 + 14 * rawSample : 3)
-                }
+        HStack(spacing: 2.5) {
+            ForEach(model.waveformLevels.indices, id: \.self) { index in
+                let sample = reduceMotion ? model.currentLevel * Self.staticWeights[index]
+                    : model.waveformLevels[index] * Self.edgeTaper[index]
+                Capsule(style: .continuous)
+                    .fill(Self.ivory.opacity(sample >= 0.02 ? 0.92 : 0.40))
+                    .frame(width: 2.5, height: 3 + 14 * sample)
             }
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.085), value: model.waveformLevels)
-            .frame(height: 17)
         }
+        .animation(ListenMotion.animation(ListenMotion.meter, reduceMotion: reduceMotion), value: model.waveformLevels)
+        .frame(height: 17)
     }
 }

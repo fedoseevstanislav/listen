@@ -88,9 +88,10 @@ struct ListenApp: App {
         let activelyRecording = model.recordingMeetingID != nil && !model.isPaused
         let elapsed = elapsedTimestamp(model.recordingElapsedSec)
         let privateRecording = model.recordingPrivacyMode
+        let pausedStatus = privateRecording ? "Listen private recording paused" : "Listen recording paused"
         let accessibilityLabel = activelyRecording
             ? (privateRecording ? "Listen is recording privately, \(elapsed)" : "Listen is recording, \(elapsed)")
-            : model.dictationStatus ?? (model.isPaused ? "Listen recording paused" : "Listen")
+            : model.dictationStatus ?? (model.isPaused ? pausedStatus : "Listen")
         let icon = activelyRecording || (model.isPaused && privateRecording && model.dictationStatus == nil)
             ? recordingMenuIcon(elapsed: activelyRecording ? elapsed : nil, isPrivate: privateRecording)
             : Image(systemName: menuIcon)
@@ -103,13 +104,13 @@ struct ListenApp: App {
         let symbol = elapsed == nil ? "pause.circle.fill" : "record.circle.fill"
         let renderer = ImageRenderer(content: HStack(spacing: 4) {
             Image(systemName: symbol)
-            if isPrivate { Image(systemName: "lock.fill").font(.system(size: 10)) }
+            if isPrivate { Image(systemName: "lock.fill").font(.system(size: 9, weight: .medium)) }
             if let elapsed { Text(elapsed).monospacedDigit() }
         }
         .font(.system(size: 13))
         .foregroundStyle(.black))
         renderer.scale = 2
-        guard let image = renderer.nsImage else { return Image(systemName: symbol) }
+        guard let image = renderer.nsImage else { return Image(systemName: isPrivate ? "lock.fill" : symbol) }
         image.isTemplate = true
         return Image(nsImage: image)
     }

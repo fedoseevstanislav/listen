@@ -9,8 +9,12 @@ func writeIcon(pixels: Int, to url: URL) throws {
                                   bytesPerRow: 0, space: colorSpace,
                                   bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
           let gradient = CGGradient(colorsSpace: colorSpace, colors: [
-              CGColor(red: 0.26, green: 0.46, blue: 0.86, alpha: 1),
-              CGColor(red: 0.12, green: 0.20, blue: 0.50, alpha: 1),
+              CGColor(red: 0.95, green: 0.28, blue: 0.24, alpha: 1),
+              CGColor(red: 0.72, green: 0.14, blue: 0.11, alpha: 1),
+          ] as CFArray, locations: nil),
+          let highlight = CGGradient(colorsSpace: colorSpace, colors: [
+              CGColor(red: 1, green: 0.82, blue: 0.69, alpha: 0.16),
+              CGColor(red: 1, green: 0.82, blue: 0.69, alpha: 0),
           ] as CFArray, locations: nil) else {
         throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: url.path])
     }
@@ -39,6 +43,8 @@ func writeIcon(pixels: Int, to url: URL) throws {
     context.clip()
     context.drawLinearGradient(gradient, start: CGPoint(x: 2, y: 15), end: CGPoint(x: 14, y: 1),
                                options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
+    context.drawLinearGradient(highlight, start: CGPoint(x: 8, y: 14.5), end: CGPoint(x: 8, y: 9),
+                               options: [.drawsBeforeStartLocation])
 
     context.setFillColor(CGColor(red: 0.96, green: 0.98, blue: 1, alpha: 1))
     let barHeights: [CGFloat] = [2.4, 4.7, 7.8, 5.3, 2.9]
