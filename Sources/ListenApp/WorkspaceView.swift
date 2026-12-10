@@ -198,7 +198,7 @@ struct WorkspaceView: View {
                     .frame(width: 24, height: 24)
                     .contentShape(Circle())
             }
-            .buttonStyle(TactileButtonStyle(scale: 0.94))
+            .buttonStyle(TactileButtonStyle(compact: true))
             .accessibilityLabel("Search")
             .help("Search meetings (⌘F)")
             .keyboardShortcut("f")
@@ -215,7 +215,7 @@ struct WorkspaceView: View {
                         .labelStyle(.iconOnly)
                         .foregroundStyle(ListenTokens.inkTertiary)
                 }
-                .buttonStyle(TactileButtonStyle(scale: 0.92))
+                .buttonStyle(TactileButtonStyle(compact: true))
                 .help("Clear and close search")
                 .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.75)))
             }

@@ -266,7 +266,7 @@ struct NotesTextEditor: NSViewRepresentable {
         scrollView.documentView = textView
 
         context.coordinator.watchOutsideClicks(in: scrollView)
-        DispatchQueue.main.async { [weak textView] in
+        Task { @MainActor [weak textView] in
             guard let textView, textView.delegate != nil else { return }
             textView.window?.makeFirstResponder(textView)
         }
@@ -300,7 +300,7 @@ struct NotesTextEditor: NSViewRepresentable {
                 [weak self, weak scrollView] event in
                 MainActor.assumeIsolated {
                     if let scrollView, let window = scrollView.window,
-                       event.window !== window || !scrollView.bounds.contains(
+                       event.window === window, !scrollView.bounds.contains(
                            scrollView.convert(event.locationInWindow, from: nil)
                        ) {
                         self?.editor.onFinish()
