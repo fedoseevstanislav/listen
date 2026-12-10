@@ -8,6 +8,8 @@ struct WorkspaceView: View {
     @Bindable var model: AppModel
     @FocusState private var focusedTitle: MeetingID?
     @FocusState private var searchFocused: Bool
+    @Namespace private var captureGeometry
+    @Namespace private var filterGeometry
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.openSettings) private var openSettings
     @Environment(\.openWindow) private var openWindow
@@ -116,17 +118,19 @@ struct WorkspaceView: View {
             inspectorContent
         }
         .safeAreaInset(edge: .bottom, alignment: .center, spacing: 0) {
-            VStack(spacing: 0) {
+            VStack(spacing: 8) {
                 if model.isRecording {
-                    recordingTransportDock
-                        .transition(.opacity)
-                } else if model.currentDocument == nil {
-                    capturePill
-                        .transition(.opacity)
+                    recordingNotices
+                }
+                if model.isRecording || model.currentDocument == nil {
+                    heroPill
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 16)
+                        .transition(reduceMotion ? .identity : .opacity.combined(with: .offset(y: 12)))
                 }
             }
-            .animation(ListenMotion.animation(.easeInOut(duration: 0.2), reduceMotion: reduceMotion),
-                       value: model.isRecording)
+            .animation(ListenMotion.animation(ListenMotion.popover, reduceMotion: reduceMotion),
+                       value: model.isRecording || model.currentDocument == nil)
         }
         .background(ListenTokens.canvas)
         .navigationTitle("")
@@ -219,16 +223,40 @@ struct WorkspaceView: View {
         searchFocused = false
     }
 
-    private var capturePill: some View {
+    private var heroPill: some View {
+        GlassPillContainer(isPrivate: model.isRecording ? model.recordingPrivacyMode : model.privacyMode) {
+            if !model.isRecording {
+                captureControls.transition(heroTransition)
+            } else if model.captureState == .finalizing {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small).accessibilityHidden(true)
+                    Text("Finishing recording…").font(.callout.weight(.medium))
+                }
+                .padding(.horizontal, 10)
+                .transition(heroTransition)
+            } else {
+                recordingControls.transition(heroTransition)
+            }
+        }
+        .animation(ListenMotion.animation(ListenMotion.hero, reduceMotion: reduceMotion), value: model.isRecording)
+        .animation(ListenMotion.animation(ListenMotion.hero, reduceMotion: reduceMotion), value: model.captureState)
+        .animation(ListenMotion.animation(ListenMotion.glide, reduceMotion: reduceMotion), value: model.privacyMode)
+    }
+
+    private var heroTransition: AnyTransition {
+        reduceMotion ? .identity : .opacity.combined(with: .scale(scale: 0.92))
+    }
+
+    private var captureControls: some View {
         HStack(spacing: 5) {
             Button(action: model.togglePrivacyMode) {
-                Label("Private", systemImage: model.privacyMode ? "lock.fill" : "lock.open")
-                    .font(.callout.weight(.medium))
+                Label(title: { Text("Private") }, icon: { privacyToggleIcon })
+                    .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(model.privacyMode ? ListenTokens.privacyIndigo : ListenTokens.inkSecondary)
                     .padding(.horizontal, 12)
                     .frame(height: ListenTokens.captureButtonHeight)
-                    .background(model.privacyMode ? ListenTokens.privacyFill : .clear, in: Capsule())
-                    .contentShape(Capsule())
+                    .background(model.privacyMode ? ListenTokens.privacyFill : .clear, in: Capsule(style: .continuous))
+                    .contentShape(Capsule(style: .continuous))
             }
             .buttonStyle(TactileButtonStyle(compact: true))
             .disabled(!model.canTogglePrivacyMode)
@@ -240,33 +268,40 @@ struct WorkspaceView: View {
             Button {
                 Task { await model.start() }
             } label: {
-                captureActionLabel("Record", systemImage: "record.circle.fill")
+                captureActionLabel("Record") {
+                    heroDot(Circle().fill(.white).frame(width: 8, height: 8))
+                }
             }
             .buttonStyle(TactileButtonStyle(compact: true))
             .disabled(!model.canStartRecording)
             .accessibilityLabel(model.privacyMode ? "Record Private Meeting" : "Record")
             .help(model.startRecordingHelp)
         }
-        .padding(ListenTokens.capturePillInset)
-        .modifier(ListenGlassSurface(shape: Capsule(), isPrivate: model.privacyMode))
-        .padding(.horizontal, 16)
-        .padding(.bottom, 16)
+    }
+
+    @ViewBuilder
+    private var privacyToggleIcon: some View {
+        let lock = Image(systemName: model.privacyMode ? "lock.fill" : "lock.open")
+        if reduceMotion {
+            lock
+        } else {
+            lock.contentTransition(.symbolEffect(.replace))
+                .symbolEffect(.bounce, value: model.ui.privacyBounceToken)
+        }
+    }
+
+    @ViewBuilder
+    private func heroDot<Dot: View>(_ dot: Dot) -> some View {
+        if reduceMotion {
+            dot
+        } else {
+            dot.matchedGeometryEffect(id: "liveDot", in: captureGeometry, properties: .position)
+        }
     }
 
     private var pillDivider: some View {
         Rectangle().fill(ListenTokens.hairline).frame(width: 1, height: 18)
             .accessibilityHidden(true)
-    }
-
-    private func captureActionLabel(_ title: String, systemImage: String) -> some View {
-        Label(title, systemImage: systemImage)
-            .font(.callout.weight(.semibold))
-            .foregroundStyle(.white)
-            .fixedSize()
-            .padding(.horizontal, 14)
-            .frame(height: ListenTokens.captureButtonHeight)
-            .background(ListenTokens.recordCoral, in: Capsule())
-            .contentShape(Capsule())
     }
 
     private func meetingsCanvas(searchRequest: MeetingSearchRequest?) -> some View {
@@ -281,8 +316,8 @@ struct WorkspaceView: View {
                     .tracking(-0.45)
                     .foregroundStyle(ListenTokens.inkPrimary)
                     .accessibilityAddTraits(.isHeader)
-                Text(now.formatted(date: .complete, time: .omitted))
-                    .font(.callout)
+                Text(now.formatted(.dateTime.weekday(.wide).month(.wide).day()))
+                    .font(.system(size: 13))
                     .foregroundStyle(ListenTokens.inkSecondary)
             }
             .frame(maxWidth: ListenTokens.homeMeasure, alignment: .leading)
@@ -302,34 +337,39 @@ struct WorkspaceView: View {
                     }
 
                     historyHeader
-                    if sections.isEmpty {
-                        historyEmptyState(searchRequest: searchRequest)
-                            .padding(.top, 8)
-                    } else {
-                        meetingHistory(sections)
-                    }
+                    meetingHistory(sections, searchRequest: searchRequest)
+                        .padding(.top, 6)
                 }
                 .frame(maxWidth: ListenTokens.homeMeasure, alignment: .leading)
                 .padding(.horizontal, ListenTokens.homePadding)
                 .padding(.bottom, 24)
                 .frame(maxWidth: .infinity)
+                .animation(ListenMotion.animation(ListenMotion.glide, reduceMotion: reduceMotion),
+                           value: model.historyFilter)
+                .animation(ListenMotion.animation(ListenMotion.popover, reduceMotion: reduceMotion),
+                           value: model.setupNeedsAttention)
             }
         }
     }
 
     private var historyHeader: some View {
         HStack {
-            Text("History")
-                .font(.headline)
-                .accessibilityAddTraits(.isHeader)
+            homeSectionTitle("History")
             Spacer()
             if model.showsHistoryFilter {
                 HStack(spacing: 0) {
                     historyFilterButton(.all) { Text("All") }
                     historyFilterButton(.privateOnly) { Label("Private", systemImage: "lock.fill") }
                 }
+                .background {
+                    if !reduceMotion {
+                        historyFilterHighlight
+                            .matchedGeometryEffect(id: "historyFilter", in: filterGeometry, isSource: false)
+                            .allowsHitTesting(false)
+                    }
+                }
                 .padding(ListenTokens.filterInset)
-                .background(ListenTokens.well, in: Capsule())
+                .background(ListenTokens.well, in: Capsule(style: .continuous))
                 .accessibilityElement(children: .contain)
                 .accessibilityLabel("History Filter")
             }
@@ -345,69 +385,146 @@ struct WorkspaceView: View {
                 .fixedSize()
                 .padding(.horizontal, 9)
                 .frame(height: 2 * (ListenTokens.filterRadius - ListenTokens.filterInset))
-                .background(selected ? ListenTokens.card : .clear, in: Capsule())
-                .contentShape(Capsule())
+                .foregroundStyle(selected && filter == .privateOnly ? ListenTokens.privacyIndigo : ListenTokens.inkPrimary)
+                .background {
+                    if selected {
+                        if reduceMotion {
+                            historyFilterHighlight
+                        } else {
+                            Color.clear.matchedGeometryEffect(id: "historyFilter", in: filterGeometry)
+                        }
+                    }
+                }
+                .contentShape(Capsule(style: .continuous))
         }
         .buttonStyle(.plain)
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
+    private var historyFilterHighlight: some View {
+        Capsule(style: .continuous)
+            .fill(ListenTokens.filterSelection)
+            .shadow(color: ListenTokens.cardShadow, radius: 2, y: 1)
+    }
+
     private func upcomingMeetings(_ upcoming: [CalendarEvent], calendarCount: Int) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Upcoming").font(.headline)
-            canvasCard {
-                if upcoming.isEmpty {
-                    HStack {
-                        if calendarCount > 0 {
-                            Text("No upcoming meetings on your connected calendars.")
-                                .foregroundStyle(.secondary)
-                        } else {
-                            Text("Connect a calendar to see upcoming meetings here.")
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Button("Connect…", action: openCalendarSettings)
-                                .controlSize(.small)
-                        }
+        let visibleEvents = upcoming.prefix(8)
+        return VStack(alignment: .leading, spacing: 8) {
+            Button {
+                model.ui.upcomingExpanded.toggle()
+                if !model.ui.upcomingExpanded { model.ui.hoveredUpcomingID = nil }
+            } label: {
+                HStack(spacing: 7) {
+                    homeSectionTitle("Upcoming")
+                    if !visibleEvents.isEmpty {
+                        Text(visibleEvents.count.formatted())
+                            .font(.caption.monospacedDigit())
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(ListenTokens.well, in: Capsule(style: .continuous))
+                            .accessibilityHidden(true)
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
-                } else {
-                    ForEach(upcoming.prefix(8)) { event in
-                        if event.id != upcoming.first?.id {
-                            Divider().padding(.horizontal, 14)
-                        }
-                        let start = event.startsAt.formatted(date: .abbreviated, time: .shortened)
-                        let attendees = event.attendeeNames.prefix(3).joined(separator: ", ")
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(event.title).font(.body.weight(.medium)).lineLimit(1)
-                                Text(attendees.isEmpty ? start : "\(start) · \(attendees)")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            }
-                            Spacer()
-                            Button {
-                                Task { await model.startMeeting(from: event) }
-                            } label: {
-                                if model.privacyMode {
-                                    Label("Record", systemImage: "lock.fill")
-                                        .accessibilityLabel("Record Private Meeting")
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9, weight: .semibold))
+                        .rotationEffect(.degrees(model.ui.upcomingExpanded ? 90 : 0))
+                }
+                .foregroundStyle(ListenTokens.inkSecondary)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(TactileButtonStyle())
+            .accessibilityValue(model.ui.upcomingExpanded ? "Expanded" : "Collapsed")
+            .help(model.ui.upcomingExpanded ? "Collapse Upcoming" : "Expand Upcoming")
+            VStack(spacing: 0) {
+                if model.ui.upcomingExpanded {
+                    canvasCard {
+                        if visibleEvents.isEmpty {
+                            HStack {
+                                if calendarCount > 0 {
+                                    Text("No upcoming meetings on your connected calendars.")
                                 } else {
-                                    Text("Record")
+                                    Text("Connect a calendar to see upcoming meetings here.")
+                                    Spacer()
+                                    Button("Connect…", action: openCalendarSettings)
+                                        .controlSize(.small)
                                 }
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .disabled(!model.canStartRecording)
-                            .help(!model.canStartRecording ? model.startRecordingHelp
-                                  : "Start recording this calendar meeting")
+                            .font(.callout)
+                            .foregroundStyle(ListenTokens.inkSecondary)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 10)
+                        } else {
+                            ForEach(visibleEvents) { event in
+                                upcomingRow(event)
+                            }
                         }
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 10)
                     }
+                    .transition(reduceMotion ? .identity : .opacity.combined(with: .offset(y: -6)))
                 }
             }
+        }
+        .animation(ListenMotion.animation(ListenMotion.popover, reduceMotion: reduceMotion),
+                   value: model.ui.upcomingExpanded)
+    }
+
+    private func upcomingRow(_ event: CalendarEvent) -> some View {
+        let hovered = model.ui.hoveredUpcomingID == event.id
+        let start = event.startsAt.formatted(date: .abbreviated, time: .shortened)
+        let attendees = event.attendeeNames.prefix(3).joined(separator: ", ")
+
+        return HStack(spacing: 10) {
+            Capsule(style: .continuous)
+                .fill(ListenTokens.inkTertiary.opacity(0.45))
+                .frame(width: 3, height: 24)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(event.title)
+                    .font(.system(size: 14, weight: .medium))
+                    .tracking(-0.1)
+                    .foregroundStyle(ListenTokens.inkPrimary)
+                    .lineLimit(1)
+                Text(attendees.isEmpty ? start : "\(start) · \(attendees)")
+                    .font(.system(size: 12).monospacedDigit())
+                    .foregroundStyle(ListenTokens.inkSecondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 8)
+            Button {
+                Task { await model.startMeeting(from: event) }
+            } label: {
+                Group {
+                    if model.privacyMode {
+                        Label("Record", systemImage: "lock.fill")
+                    } else {
+                        Text("Record")
+                    }
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(model.privacyMode ? ListenTokens.privacyIndigo
+                    : hovered ? ListenTokens.recordCoral : ListenTokens.inkSecondary)
+                .fixedSize()
+                .padding(.horizontal, 10)
+                .frame(height: 24)
+                .background(hovered ? ListenTokens.recordCoralSoft : .clear, in: Capsule(style: .continuous))
+                .overlay {
+                    Capsule(style: .continuous).strokeBorder(ListenTokens.hairline, lineWidth: 0.5)
+                }
+                .contentShape(Capsule(style: .continuous))
+            }
+            .buttonStyle(TactileButtonStyle())
+            .disabled(!model.canStartRecording)
+            .accessibilityLabel(model.privacyMode ? "Record Private Meeting" : "Record")
+            .help(!model.canStartRecording ? model.startRecordingHelp : "Start recording this calendar meeting")
+        }
+        .padding(.horizontal, 8)
+        .frame(minHeight: 52)
+        .modifier(HomeRowHover(isHovered: hovered))
+        .onHover { isHovering in
+            if isHovering { model.ui.hoveredUpcomingID = event.id }
+            else if model.ui.hoveredUpcomingID == event.id { model.ui.hoveredUpcomingID = nil }
+        }
+        .onDisappear {
+            if model.ui.hoveredUpcomingID == event.id { model.ui.hoveredUpcomingID = nil }
         }
     }
 
@@ -428,58 +545,84 @@ struct WorkspaceView: View {
         }
     }
 
-    private func meetingHistory(_ sections: [HistorySection]) -> some View {
-        ForEach(sections) { section in
-            Section {
-                ForEach(section.meetings, id: \.meetingID) { meeting in
-                    meetingRow(meeting)
-                    Divider()
+    @ViewBuilder
+    private func meetingHistory(_ sections: [HistorySection], searchRequest: MeetingSearchRequest?) -> some View {
+        if sections.isEmpty, searchRequest != nil || model.storageReady {
+            canvasCard {
+                historyEmptyState(searchRequest: searchRequest)
+                    .padding(8)
+            }
+        } else if !sections.isEmpty {
+            historyCard(sections)
+        }
+    }
+
+    private func historyCard(_ sections: [HistorySection]) -> some View {
+        canvasCard {
+            LazyVStack(alignment: .leading, spacing: 0) {
+                ForEach(sections) { section in
+                    Section {
+                        ForEach(section.meetings, id: \.meetingID) { meeting in
+                            meetingRow(meeting)
+                        }
+                    } header: {
+                        homeSectionTitle(section.group.title())
+                            .padding(.horizontal, 8)
+                            .padding(.top, 10)
+                            .padding(.bottom, 4)
+                    }
                 }
-            } header: {
-                Text(section.group.title())
-                    .font(.headline)
-                    .accessibilityAddTraits(.isHeader)
-                    .padding(.top, 12)
-                    .padding(.bottom, 4)
             }
         }
     }
 
     private func meetingRow(_ meeting: MeetingManifest) -> some View {
-        Button { model.selectedID = meeting.meetingID } label: {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(meeting.title)
-                    .font(.body.weight(.medium))
-                    .lineLimit(1)
-                HStack(spacing: 7) {
+        let id = meeting.meetingID
+        let hovered = model.ui.hoveredMeetingID == id
+        return Button { model.selectedID = id } label: {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(meeting.title)
+                        .font(.system(size: 14, weight: .medium))
+                        .tracking(-0.1)
+                        .foregroundStyle(ListenTokens.inkPrimary)
+                        .lineLimit(1)
                     Text(meeting.startedAt.formatted(date: .abbreviated, time: .shortened))
-                    if meeting.privacyMode {
-                        Image(systemName: "lock.fill")
-                            .accessibilityLabel("Private meeting")
-                    }
-                    if meeting.status == .failed {
-                        transcriptionIncompleteBadge
-                    }
-                    if model.isFinalizing(meeting.meetingID) {
-                        ProgressView()
-                            .controlSize(.mini)
-                            .accessibilityLabel("Finishing transcript")
-                            .help("Finishing transcript in the background")
-                    } else if meeting.meetingID == model.recordingMeetingID {
-                        Circle()
-                            .fill(model.isPaused ? Color.secondary : .red)
-                            .frame(width: 7, height: 7)
-                            .accessibilityLabel(model.isPaused ? "Paused" : "Recording")
-                    }
+                        .font(.system(size: 12).monospacedDigit())
+                        .foregroundStyle(ListenTokens.inkSecondary)
                 }
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                Spacer(minLength: 8)
+                if meeting.privacyMode {
+                    Image(systemName: "lock.fill")
+                        .font(.caption)
+                        .foregroundStyle(ListenTokens.privacyIndigo)
+                        .accessibilityLabel("Private meeting")
+                }
+                if meeting.status == .failed {
+                    transcriptionIncompleteBadge
+                }
+                if model.isFinalizing(id) {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .accessibilityLabel("Finishing transcript")
+                        .help("Finishing transcript in the background")
+                } else if id == model.recordingMeetingID {
+                    BreathingRecordingDot(diameter: 7, paused: model.isPaused)
+                        .accessibilityLabel(model.isPaused ? "Paused" : "Recording")
+                }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.vertical, 9)
-            .contentShape(Rectangle())
+            .padding(.horizontal, 8)
+            .frame(minHeight: 54)
+            .modifier(HomeRowHover(isHovered: hovered))
         }
-        .buttonStyle(.plain)
+        .buttonStyle(TactileButtonStyle())
+        .onHover { isHovering in
+            if isHovering { model.ui.hoveredMeetingID = id }
+            else if model.ui.hoveredMeetingID == id { model.ui.hoveredMeetingID = nil }
+        }
+        .onDisappear {
+            if model.ui.hoveredMeetingID == id { model.ui.hoveredMeetingID = nil }
+        }
         .help("Open this meeting")
         .contextMenu {
             revealInFinderButton(for: meeting)
@@ -492,15 +635,34 @@ struct WorkspaceView: View {
         }
     }
 
+    private func homeSectionTitle(_ title: String) -> some View {
+        Text(title)
+            .font(.system(size: 12.5, weight: .semibold))
+            .tracking(-0.05)
+            .foregroundStyle(ListenTokens.inkSecondary)
+            .accessibilityAddTraits(.isHeader)
+    }
+
     private func canvasCard<Content: View>(@ViewBuilder content: () -> Content) -> some View {
-        VStack(alignment: .leading, spacing: 0, content: content)
+        let shape = RoundedRectangle(cornerRadius: ListenTokens.cardRadius, style: .continuous)
+        return VStack(alignment: .leading, spacing: 0, content: content)
+            .padding(ListenTokens.cardInset)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.quaternary.opacity(0.28), in: RoundedRectangle(cornerRadius: 12))
+            .background {
+                shape.fill(ListenTokens.card)
+                    .shadow(color: ListenTokens.cardShadow, radius: 4, y: 1)
+            }
             .overlay {
-                RoundedRectangle(cornerRadius: 12)
-                    .strokeBorder(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 0.5)
+                shape.strokeBorder(ListenTokens.cardHairline, lineWidth: 0.5)
                     .allowsHitTesting(false)
             }
+    }
+
+    private var cardHairline: some View {
+        Rectangle().fill(ListenTokens.hairline)
+            .frame(height: 0.5)
+            .padding(.horizontal, 8)
+            .accessibilityHidden(true)
     }
 
     private func openCalendarSettings() {
@@ -517,8 +679,9 @@ struct WorkspaceView: View {
 
         return canvasCard {
             VStack(alignment: .leading, spacing: 0) {
-                Text("Setup")
-                    .font(.headline)
+                homeSectionTitle("Setup")
+                    .padding(.horizontal, 8)
+                    .padding(.top, 6)
                     .padding(.bottom, 4)
                 setupRow("Meeting Transcription", configured: transcriptionReady, required: true) {
                     Text(transcriptionReady ? transcriptionStatus : "Add an AssemblyAI key or use on-device mode")
@@ -530,7 +693,7 @@ struct WorkspaceView: View {
                             .help("Use Parakeet Ultra for on-device transcription")
                     }
                 }
-                Divider()
+                cardHairline
                 setupRow("Dictation", configured: model.dictationReady, warning: dictationWarning != nil) {
                     Text(dictationWarning ?? (model.dictationReady
                         ? settings.dictationShortcut.displayName : "Optional · Global shortcut off"))
@@ -543,7 +706,7 @@ struct WorkspaceView: View {
                         .help("Open Listen Settings to configure dictation")
                     }
                 }
-                Divider()
+                cardHairline
                 setupRow("Calendars", configured: calendarCount > 0) {
                     if calendarCount > 0 { Text("\(calendarCount) connected") }
                     else { Text("Optional · Auto-detect meetings") }
@@ -553,7 +716,7 @@ struct WorkspaceView: View {
                             .help("Open Listen Settings to connect a calendar")
                     }
                 }
-                Divider()
+                cardHairline
                 setupRow("AI Notes & Chat", configured: notesEngineConfigured) {
                     Text(settings.notesEngine.displayName)
                 } actions: {
@@ -568,8 +731,6 @@ struct WorkspaceView: View {
             }
             .font(.callout)
             .controlSize(.small)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
         }
     }
 
@@ -579,10 +740,12 @@ struct WorkspaceView: View {
     ) -> some View {
         let icon = configured ? "checkmark.circle.fill" : warning ? "exclamationmark.triangle.fill"
             : required ? "exclamationmark.circle.fill" : "circle"
-        let color: Color = configured ? .green : (required || warning ? .orange : .secondary)
+        let color: Color = configured ? ListenTokens.statusSuccess
+            : required || warning ? ListenTokens.statusWarn : ListenTokens.inkTertiary
 
         return HStack(spacing: 8) {
             Image(systemName: icon)
+                .font(.system(size: 16))
                 .foregroundStyle(color)
                 .frame(width: 18)
                 .accessibilityHidden(true)
@@ -590,13 +753,14 @@ struct WorkspaceView: View {
                 Text(title)
                 subtitle()
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(ListenTokens.inkSecondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 12)
             HStack(spacing: 6, content: actions)
                 .fixedSize(horizontal: true, vertical: false)
         }
+        .padding(.horizontal, 8)
         .padding(.vertical, 8)
     }
 
@@ -644,7 +808,7 @@ struct WorkspaceView: View {
         return URL(string: securityPane)
     }
 
-    private var recordingTransportDock: some View {
+    private var recordingNotices: some View {
         VStack(spacing: 8) {
             if let warning = recordingWarning {
                 Label(warning.title, systemImage: "exclamationmark.triangle.fill")
@@ -676,69 +840,95 @@ struct WorkspaceView: View {
                 .padding(.vertical, 5)
                 .background(.regularMaterial, in: Capsule())
             }
-            Group {
-                if model.captureState == .finalizing {
-                    HStack(spacing: 8) {
-                        ProgressView().controlSize(.small)
-                        Text("Finishing recording…").font(.callout.weight(.medium))
-                    }
-                    .padding(.horizontal, 10)
-                    .frame(height: ListenTokens.captureButtonHeight)
-                } else {
-                    HStack(spacing: 8) {
-                        RecordingHUD(model: model)
-                        if let recording = model.recordingMeeting {
-                            if recording.privacyMode {
-                                Image(systemName: "lock.fill")
-                                    .font(.caption)
-                                    .foregroundStyle(ListenTokens.privacyIndigo)
-                                    .accessibilityLabel("Private recording")
-                                    .help("Private recording")
-                            }
-                            let recID = recording.meetingID
-                            if model.selectedID != recID {
-                                Button { model.selectedID = recID } label: {
-                                    Label(recording.title, systemImage: "arrow.up.right.circle")
-                                        .lineLimit(1)
-                                        .frame(maxWidth: 160)
-                                }
-                                .buttonStyle(.bordered)
-                                .buttonBorderShape(.capsule)
-                                .controlSize(.small)
-                                .help("Go to recording: \(recording.title)")
-                            }
-                        }
-                        pillDivider
-                        Button {
-                            Task { await model.toggleRecordingPause() }
-                        } label: {
-                            Label(model.isPaused ? "Resume" : "Pause",
-                                  systemImage: model.isPaused ? "play.fill" : "pause.fill")
-                                .fixedSize()
-                        }
-                        .buttonStyle(.bordered)
-                        .buttonBorderShape(.capsule)
-                        .disabled(!model.canToggleRecordingPause)
-                        .help(model.changingRecording ? "Wait for the recording change to finish"
-                              : model.isPaused ? "Resume recording in this meeting" : "Pause capture without ending the meeting")
-
-                        Button {
-                            Task { await model.toggleRecording() }
-                        } label: {
-                            captureActionLabel("Stop", systemImage: "stop.fill")
-                        }
-                        .buttonStyle(TactileButtonStyle(compact: true))
-                        .disabled(!model.canToggleRecording)
-                        .help(model.stopRecordingHelp)
-                    }
-                    .padding(.leading, 8)
-                }
-            }
-            .padding(ListenTokens.capturePillInset)
-            .modifier(ListenGlassSurface(shape: Capsule(), isPrivate: model.recordingPrivacyMode))
         }
-        .padding(.horizontal, 16)
-        .padding(.bottom, 16)
+    }
+
+    private var recordingControls: some View {
+        let paused = model.isPaused
+        let pauseLabel = paused ? "Resume" : "Pause"
+        let timer = elapsedTimestamp(model.recordingElapsedSec)
+
+        return HStack(spacing: 8) {
+            HStack(spacing: 8) {
+                heroDot(BreathingRecordingDot(diameter: 8, paused: paused))
+                Text(timer)
+                    .font(.system(size: 13, weight: .semibold).monospacedDigit())
+                    .foregroundStyle(ListenTokens.inkPrimary)
+                    .fixedSize()
+                    .contentTransition(reduceMotion ? .identity : .numericText())
+                    .animation(ListenMotion.animation(ListenMotion.timer, reduceMotion: reduceMotion), value: timer)
+                RecordingWaveform(model: model)
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(paused ? "Paused" : "Recording")
+            .accessibilityValue(Text(timer))
+
+            if model.recordingPrivacyMode {
+                Image(systemName: "lock.fill")
+                    .font(.caption)
+                    .foregroundStyle(ListenTokens.privacyIndigo)
+                    .frame(width: 26, height: 24)
+                    .background(ListenTokens.privacyFill, in: Capsule(style: .continuous))
+                    .accessibilityLabel("Private recording")
+                    .help("Private recording")
+                    .transition(heroTransition)
+            }
+            if let recording = model.recordingMeeting, model.selectedID != recording.meetingID {
+                Button { model.selectedID = recording.meetingID } label: {
+                    Label(recording.title, systemImage: "arrow.up.right")
+                        .font(.system(size: 13, weight: .medium))
+                        .lineLimit(1)
+                        .padding(.horizontal, 10)
+                        .frame(maxWidth: 150)
+                        .frame(height: ListenTokens.captureButtonHeight)
+                        .background(ListenTokens.well, in: Capsule(style: .continuous))
+                        .contentShape(Capsule(style: .continuous))
+                }
+                .buttonStyle(TactileButtonStyle(compact: true))
+                .accessibilityLabel("Open active meeting: \(recording.title)")
+                .help("Go to recording: \(recording.title)")
+                .transition(heroTransition)
+            }
+            pillDivider
+            Button {
+                Task { await model.toggleRecordingPause() }
+            } label: {
+                Image(systemName: paused ? "play.fill" : "pause.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                    .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
+                    .animation(ListenMotion.animation(ListenMotion.hero, reduceMotion: reduceMotion), value: paused)
+                    .frame(width: ListenTokens.captureButtonHeight, height: ListenTokens.captureButtonHeight)
+                    .background(ListenTokens.well, in: Capsule(style: .continuous))
+                    .contentShape(Capsule(style: .continuous))
+            }
+            .buttonStyle(TactileButtonStyle(compact: true))
+            .disabled(!model.canToggleRecordingPause)
+            .accessibilityLabel(pauseLabel)
+            .help(model.changingRecording ? "Wait for the recording change to finish"
+                  : paused ? "Resume recording in this meeting" : "Pause capture without ending the meeting")
+
+            Button {
+                Task { await model.toggleRecording() }
+            } label: {
+                captureActionLabel("Stop") { Image(systemName: "stop.fill") }
+            }
+            .buttonStyle(TactileButtonStyle(compact: true))
+            .disabled(!model.canToggleRecording)
+            .help(model.stopRecordingHelp)
+        }
+        .padding(.leading, 8)
+        .animation(ListenMotion.animation(ListenMotion.hero, reduceMotion: reduceMotion), value: model.selectedID)
+    }
+
+    private func captureActionLabel<Icon: View>(_ title: LocalizedStringKey, @ViewBuilder icon: () -> Icon) -> some View {
+        Label(title: { Text(title) }, icon: icon)
+            .font(.system(size: 13.5, weight: .semibold))
+            .foregroundStyle(.white)
+            .fixedSize()
+            .padding(.horizontal, 14)
+            .frame(height: ListenTokens.captureButtonHeight)
+            .background(ListenTokens.recordCoral, in: Capsule(style: .continuous))
+            .contentShape(Capsule(style: .continuous))
     }
 
     private var recordingWarning: (title: String, help: String)? {
@@ -1514,48 +1704,29 @@ private struct ParticipantFlowLayout: Layout {
     }
 }
 
-private struct RecordingHUD: View {
-    let model: AppModel
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    private static let edgeTaper = [0.70, 0.90, 1.0, 1.0, 1.0, 0.90, 0.70]
-    private static let staticWeights = [0.45, 0.70, 0.90, 1.0, 0.90, 0.70, 0.45]
+private struct GlassPillContainer<Content: View>: View {
+    let isPrivate: Bool
+    @ViewBuilder let content: () -> Content
 
     var body: some View {
-        let elapsed = model.recordingElapsedSec
-        let timer = elapsedTimestamp(elapsed)
-        let paused = model.isPaused
-        HStack(spacing: 8) {
-            Circle().fill(paused ? Color.secondary : .red)
-                .frame(width: 8, height: 8)
-                .opacity(paused || reduceMotion ? 1 : 0.80 + 0.20 * cos(elapsed * .pi))
-                .animation(paused || reduceMotion ? nil : .easeInOut(duration: 0.45), value: elapsed)
-            Text(timer).font(.system(.callout, design: .monospaced).weight(.semibold))
-                .frame(minWidth: 42)
-                .fixedSize()
-            Group {
-                if paused {
-                    Text("Paused").font(.caption.weight(.medium)).foregroundStyle(.secondary)
-                } else {
-                    HStack(spacing: 2) {
-                        ForEach(model.recordingWaveformLevels.indices, id: \.self) { index in
-                            let sample = reduceMotion ? model.recordingWaveLevel * Self.staticWeights[index]
-                                : model.recordingWaveformLevels[index] * Self.edgeTaper[index]
-                            let active = sample >= 0.02
-                            Capsule()
-                                .fill(.red.opacity(active ? 0.92 : 0.35))
-                                .frame(width: 3, height: active ? 3 + 13 * sample : 3)
-                        }
-                    }
-                    .animation(reduceMotion ? nil : .easeOut(duration: 0.09), value: model.recordingWaveformLevels)
-                }
-            }
-            .frame(width: 42, height: 16)
-        }
-        .fixedSize()
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(paused ? "Paused" : "Recording")
-        .accessibilityValue(Text(timer))
+        content()
+            .frame(height: ListenTokens.captureButtonHeight)
+            .padding(ListenTokens.capturePillInset)
+            .modifier(ListenGlassSurface(shape: Capsule(style: .continuous), isPrivate: isPrivate))
+    }
+}
+
+private struct HomeRowHover: ViewModifier {
+    let isHovered: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: ListenTokens.cardRowRadius, style: .continuous)
+        return content
+            .background(ListenTokens.well.opacity(isHovered ? 1 : 0), in: shape)
+            .contentShape(shape)
+            .animation(ListenMotion.animation(ListenMotion.micro, reduceMotion: reduceMotion,
+                                              opacityOnly: true), value: isHovered)
     }
 }
 
