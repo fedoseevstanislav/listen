@@ -178,6 +178,7 @@ struct ScreenShareCaptureTests {
             ("com.microsoft.teams2", "Microsoft Teams — Sharing your screen"),
             ("com.microsoft.teams", "Screen share - Microsoft Teams"),
             ("com.tinyspeck.slackmacgap", "Sharing your screen"),
+            ("ru.yandex.desktop.telemost", "Yandex Telemost — Screen Share"),
             ("com.apple.iWork.Keynote", "Presenter Display"),
             ("com.microsoft.Powerpoint", "PowerPoint Slide Show - [Deck]"),
         ]
@@ -187,6 +188,7 @@ struct ScreenShareCaptureTests {
             ("com.google.Chrome", "Weekly sync — meet.google.com"),
             ("com.microsoft.teams2", "Microsoft Teams — Chat"),
             ("com.tinyspeck.slackmacgap", "General"),
+            ("ru.yandex.desktop.telemost", "Yandex Telemost"),
             ("com.apple.iWork.Keynote", "Quarterly slide show.key"),
             ("com.microsoft.Powerpoint", "Deck.pptx - PowerPoint"),
             ("org.listen.app", "Presenting"),
