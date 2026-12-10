@@ -14,10 +14,7 @@ struct SettingsView: View {
         TabView(selection: $draft.selectedTab) {
             Form {
                 Toggle("Default to Privacy Mode", isOn: $settings.defaultPrivacy)
-                    .onChange(of: settings.defaultPrivacy) { _, value in
-                        if !model.isRecording { model.privacyMode = value }
-                    }
-                    .help("Start Listen with Privacy Mode enabled for the next recording")
+                    .help("Turn on Privacy Mode automatically when Listen launches")
                 Section("Recording") {
                     Toggle("Multiple people share this Mac’s microphone", isOn: $settings.sharedMicrophoneRoom)
                     Text("Off (recommended): your microphone is always labeled Me. Turn on only when two or more people share the same Mac microphone in one room.")
@@ -129,6 +126,7 @@ struct SettingsView: View {
                 if settings.notesEngine == .localLLM || settings.privacyModeUsesLocalLLM {
                     localLLMSettings
                 }
+                ChatRecipeSettings(model: model, draft: draft)
                 if let message = draft.credentialMessage { Text(message).foregroundStyle(.secondary) }
             }
             .onDisappear { draft.credentialMessage = nil }
@@ -811,40 +809,11 @@ private struct DictionarySettings: View {
                     }
                 }
             }
-            Section("Chat Recipes") {
-                HStack {
-                    TextField("/shortcut", text: $draft.recipeSlash)
-                    TextField("Title", text: $draft.recipeTitle)
-                }
-                HStack {
-                    TextField("Prompt", text: $draft.recipePrompt, axis: .vertical)
-                        .lineLimit(1...3)
-                    Button("Add Recipe", action: addRecipe)
-                        .disabled(newRecipe == nil)
-                }
-                ForEach(model.chatRecipes.filter { !$0.isBuiltIn }) { recipe in
-                    removableRow("\(recipe.slash) · \(recipe.title)", removalLabel: "Remove recipe \(recipe.slash)") {
-                        _ = model.saveChatRecipes(model.chatRecipes.filter { $0.id != recipe.id })
-                    }
-                }
-            }
-            if let message = draft.languageSettingsMessage {
+            if let message = draft.dictionaryMessage {
                 Text(message).foregroundStyle(.secondary)
             }
         }
         .disabled(!model.storageReady)
-    }
-
-    private func removableRow(_ title: String, removalLabel: String, remove: @escaping () -> Void) -> some View {
-        HStack {
-            Text(title)
-            Spacer()
-            Button(action: remove) {
-                Label(removalLabel, systemImage: "minus.circle").labelStyle(.iconOnly)
-            }
-            .buttonStyle(.borderless)
-            .help(removalLabel)
-        }
     }
 
     private var canAddTerm: Bool {
@@ -878,6 +847,36 @@ private struct DictionarySettings: View {
             draft.replacementWritten = ""
         }
     }
+}
+
+
+private struct ChatRecipeSettings: View {
+    let model: AppModel
+    @Bindable var draft: SettingsDraft
+
+    var body: some View {
+        Section("Chat Recipes") {
+            HStack {
+                TextField("/shortcut", text: $draft.recipeSlash)
+                TextField("Title", text: $draft.recipeTitle)
+            }
+            HStack {
+                TextField("Prompt", text: $draft.recipePrompt, axis: .vertical)
+                    .lineLimit(1...3)
+                Button("Add Recipe", action: addRecipe)
+                    .disabled(newRecipe == nil)
+            }
+            ForEach(model.chatRecipes.filter { !$0.isBuiltIn }) { recipe in
+                removableRow("\(recipe.slash) · \(recipe.title)", removalLabel: "Remove recipe \(recipe.slash)") {
+                    _ = model.saveChatRecipes(model.chatRecipes.filter { $0.id != recipe.id })
+                }
+            }
+        }
+        .disabled(!model.storageReady)
+        if let message = draft.recipeMessage {
+            Text(message).foregroundStyle(.secondary)
+        }
+    }
 
     private var newRecipe: ChatRecipe? {
         let slug = draft.recipeSlash.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -894,5 +893,17 @@ private struct DictionarySettings: View {
         draft.recipeSlash = ""
         draft.recipeTitle = ""
         draft.recipePrompt = ""
+    }
+}
+
+private func removableRow(_ title: String, removalLabel: String, remove: @escaping () -> Void) -> some View {
+    HStack {
+        Text(title)
+        Spacer()
+        Button(action: remove) {
+            Label(removalLabel, systemImage: "minus.circle").labelStyle(.iconOnly)
+        }
+        .buttonStyle(.borderless)
+        .help(removalLabel)
     }
 }

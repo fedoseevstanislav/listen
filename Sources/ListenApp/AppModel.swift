@@ -14,11 +14,6 @@ enum InspectorTab: Hashable {
     case transcript, chat
 }
 
-enum MeetingCategory: Hashable, Sendable {
-    case meetings
-    case privateMeetings
-}
-
 @MainActor @Observable
 final class SettingsDraft {
     var selectedTab: SettingsTab = .general
@@ -39,7 +34,8 @@ final class SettingsDraft {
     var recipeSlash = ""
     var recipeTitle = ""
     var recipePrompt = ""
-    var languageSettingsMessage: String?
+    var dictionaryMessage: String?
+    var recipeMessage: String?
 
     init(showAdvancedGoogleOAuth: Bool) {
         self.showAdvancedGoogleOAuth = showAdvancedGoogleOAuth
@@ -53,6 +49,8 @@ enum NewMeetingPersonAction {
 
 @MainActor @Observable
 final class MeetingDocument {
+    let ui = MeetingUIState()
+
     struct ChatActionFeedback: Equatable {
         let index: Int
         let id = UUID()
@@ -91,7 +89,6 @@ final class MeetingDocument {
     var suggestingTitle = false
     var previousNotesBeforeEnhance: String?
     var previousBrief: PreviousMeetingBrief?
-    var showPreviousBrief = false
     var editingSpeaker = false
     var availableAudioTracks: Set<AudioTrack> = []
     var hasAudioArchive: Bool { !availableAudioTracks.isEmpty }
@@ -220,18 +217,23 @@ struct MeetingSearchRequest: Equatable {
 final class AppModel: ObservableObject {
     let settings: AppSettings
     let settingsDraft: SettingsDraft
+    let ui = WorkspaceUIState()
     let calendar: CalendarController
     let audioPlayer = MeetingAudioPlayer()
     let screenshotThumbnails = ScreenshotThumbnailCache()
     var showInspector = false
     var inspectorTab: InspectorTab = .transcript
-    private(set) var meetings: [MeetingManifest] = []
+    private(set) var meetings: [MeetingManifest] = [] {
+        didSet {
+            if historyFilter == .privateOnly, !showsHistoryFilter { historyFilter = .all }
+        }
+    }
+    var historyFilter: HistoryFilter = .all
     var meetingSearchQuery = ""
     private var searchedMeetings: (request: MeetingSearchRequest, ids: Set<MeetingID>)?
     var pendingDeleteMeeting: MeetingManifest?
     private(set) var prompt: MeetingPrompt? { didSet { syncMeetingOverlay() } }
     private(set) var captureState: CaptureStateMachine.State = .idle { didSet { syncMeetingOverlay() } }
-    var activeCategory: MeetingCategory = .meetings
     var selectedID: MeetingID? {
         didSet {
             guard oldValue != selectedID else { return }
@@ -245,6 +247,7 @@ final class AppModel: ObservableObject {
     var captureMode: CaptureMode { settings.sharedMicrophoneRoom ? .onlineSharedMic : .onlineSolo }
     var privacyMode: Bool {
         didSet {
+            if privacyMode != oldValue { ui.privacyBounceToken &+= 1 }
             if privacyMode, !oldValue {
                 cancelDictationLearning()
                 dictationPolishTask?.cancel()
@@ -377,10 +380,10 @@ final class AppModel: ObservableObject {
     var isRecording: Bool { activeID != nil }
     var recordingMeetingID: MeetingID? { captureState == .finalizing ? nil : activeID }
     var recordingMeeting: MeetingManifest? { recordingMeetingID.flatMap { documents[$0]?.manifest } }
+    var recordingPrivacyMode: Bool { activeID.flatMap { documents[$0]?.manifest.privacyMode } ?? false }
     var canToggleRecording: Bool { isRecording ? !changingRecording : canStartRecording }
     var canToggleRecordingPause: Bool { recordingMeetingID != nil && !changingRecording }
-    var isShowingTranscript: Bool { showInspector && inspectorTab == .transcript }
-    var isShowingChat: Bool { showInspector && inspectorTab == .chat }
+    var canTogglePrivacyMode: Bool { !isRecording && !changingRecording && !isQuitting }
     var hasAssemblyAIKey: Bool { settings.hasAssemblyAIKey }
     var transcriptionReady: Bool { settings.speechEngine == .parakeet || hasAssemblyAIKey }
     var setupNeedsAttention: Bool { !transcriptionReady || dictationHotkeyWarning != nil }
@@ -399,13 +402,15 @@ final class AppModel: ObservableObject {
 
     func isFinalizing(_ id: MeetingID) -> Bool { finalizingMeetingIDs.contains(id) }
 
-    func toggleInspector(_ tab: InspectorTab) {
-        if showInspector && inspectorTab == tab {
-            showInspector = false
-        } else {
-            inspectorTab = tab
-            showInspector = true
-        }
+    func toggleInspector() {
+        showInspector.toggle()
+    }
+
+    func showChatInspector() {
+        guard let document = currentDocument else { return }
+        inspectorTab = .chat
+        showInspector = true
+        document.ui.chatFocusRequest &+= 1
     }
 
     func showTranscriptInspector() {
@@ -413,7 +418,12 @@ final class AppModel: ObservableObject {
         showInspector = true
     }
 
-    static let privacyModeHelp = "Applies to the next recording: on-device transcription, local-only storage, blocks cloud AI"
+    func togglePrivacyMode() {
+        guard canTogglePrivacyMode else { return }
+        privacyMode.toggle()
+    }
+
+    static let privacyModeHelp = "Use on-device transcription and local-only storage for new recordings and dictation"
 
     var privacyModeHelp: String {
         if changingRecording { return "Wait for the recording change to finish" }
@@ -817,18 +827,19 @@ final class AppModel: ObservableObject {
         cancelDictationLearning()
         await dictionarySuggestionUpdate?.value
         dictionarySuggestionUpdate = nil
-        settingsDraft.languageSettingsMessage = nil
+        settingsDraft.dictionaryMessage = nil
         do { dictionary = try PersonalDictionaryStore(paths: paths).load() }
-        catch { settingsDraft.languageSettingsMessage = "The personal dictionary could not be opened." }
+        catch { settingsDraft.dictionaryMessage = "The personal dictionary could not be opened." }
         let suggestions = DictionarySuggestionStore(paths: paths)
         dictionarySuggestionStore = suggestions
         do { dictionarySuggestions = try await suggestions.load() }
         catch {
             dictionarySuggestions = []
-            settingsDraft.languageSettingsMessage = "Dictionary suggestions could not be opened."
+            settingsDraft.dictionaryMessage = "Dictionary suggestions could not be opened."
         }
+        settingsDraft.recipeMessage = nil
         do { chatRecipes = try ChatRecipeStore(paths: paths).load() }
-        catch { settingsDraft.languageSettingsMessage = "Chat recipes could not be opened." }
+        catch { settingsDraft.recipeMessage = "Chat recipes could not be opened." }
     }
 
     func saveDictionary(_ updated: PersonalDictionary) -> Bool {
@@ -838,10 +849,10 @@ final class AppModel: ObservableObject {
             _ = try store.load()
             try store.save(updated)
             dictionary = updated
-            settingsDraft.languageSettingsMessage = nil
+            settingsDraft.dictionaryMessage = nil
             return true
         } catch {
-            settingsDraft.languageSettingsMessage = "The personal dictionary could not be saved."
+            settingsDraft.dictionaryMessage = "The personal dictionary could not be saved."
             return false
         }
     }
@@ -890,7 +901,7 @@ final class AppModel: ObservableObject {
             } catch is CancellationError {
                 return
             } catch {
-                self?.settingsDraft.languageSettingsMessage = "Dictionary suggestions could not be saved."
+                self?.settingsDraft.dictionaryMessage = "Dictionary suggestions could not be saved."
             }
         }
         dictionarySuggestionUpdate = task
@@ -904,20 +915,15 @@ final class AppModel: ObservableObject {
             _ = try store.load()
             try store.save(updated)
             chatRecipes = updated
-            settingsDraft.languageSettingsMessage = nil
+            settingsDraft.recipeMessage = nil
             return true
         } catch {
-            settingsDraft.languageSettingsMessage = "Chat recipes could not be saved."
+            settingsDraft.recipeMessage = "Chat recipes could not be saved."
             return false
         }
     }
 
-    func showCategory(_ category: MeetingCategory) {
-        activeCategory = category
-        returnToCategoryList()
-    }
-
-    func returnToCategoryList() {
+    func returnToMeetings() {
         selectedID = nil
     }
 
@@ -930,7 +936,7 @@ final class AppModel: ObservableObject {
         }
         guard let store,
               let manifest = meetings.first(where: { $0.meetingID == id }) else {
-            returnToCategoryList()
+            returnToMeetings()
             return
         }
         do {
@@ -938,7 +944,7 @@ final class AppModel: ObservableObject {
             guard selectedID == id, !Task.isCancelled, self.store === store, !deletingMeetingIDs.contains(id),
                   meetings.contains(where: { $0.meetingID == id }) else { return }
             guard let details else {
-                returnToCategoryList()
+                returnToMeetings()
                 return
             }
             let document = documents[id] ?? MeetingDocument(manifest: details.manifest, notes: details.notes,
@@ -948,7 +954,7 @@ final class AppModel: ObservableObject {
             await refreshPreviousBrief(for: document, store: store)
         } catch {
             guard selectedID == id, !Task.isCancelled, self.store === store, !deletingMeetingIDs.contains(id) else { return }
-            returnToCategoryList()
+            returnToMeetings()
             self.error = "The meeting could not be opened."
         }
     }
@@ -1022,12 +1028,8 @@ final class AppModel: ObservableObject {
         }
     }
 
-    var categoryMeetings: [MeetingManifest] {
-        switch activeCategory {
-        case .meetings: visibleMeetings
-        case .privateMeetings: visibleMeetings.filter(\.privacyMode)
-        }
-    }
+    var showsHistoryFilter: Bool { HistoryFilter.isVisible(for: meetings) }
+    var historyMeetings: [MeetingManifest] { historyFilter.apply(to: visibleMeetings) }
 
     func searchMeetingContent(_ request: MeetingSearchRequest?) async {
         guard let request, let store else { return }
@@ -1075,21 +1077,21 @@ final class AppModel: ObservableObject {
             for document in documents.values where document.previousBrief?.meetingID == id {
                 document.previousBrief = nil
             }
-            if selectedID == id { returnToCategoryList() }
+            if selectedID == id { returnToMeetings() }
             await refreshMeetings()
         }
         do { try await voiceprints?.removeArchiveRecord(for: id) }
         catch { self.error = "The meeting was deleted. Its audio retention record could not be removed." }
     }
 
-    func start(privacy: Bool) async {
-        await beginRecording(privacy: privacy)
+    func start() async {
+        await startMeeting(from: nil)
     }
 
     func toggleRecording() async {
         guard canToggleRecording else { return }
         if isRecording { await stop() }
-        else { await start(privacy: privacyMode) }
+        else { await start() }
     }
 
     func toggleRecordingPause() async {
@@ -1175,9 +1177,9 @@ final class AppModel: ObservableObject {
 
             let document = existing ?? MeetingDocument(manifest: manifest)
             if existing == nil { document.recordingGeneration += 1 }
+            documents[id] = document
             activeID = id
             startCallEndMonitoring(for: id)
-            documents[id] = document
             if let previous {
                 updateTranscript(previous, in: document)
                 document.screenshotURLs = previous.screenshotURLs
@@ -1188,7 +1190,6 @@ final class AppModel: ObservableObject {
             showTranscriptInspector()
             document.followLiveTranscript = true
             prompt = nil
-            privacyMode = manifest.privacyMode
             captureState = await engine.machine.state
             let initialOffsets = capture.initialOffsets
             let priorAudioSec = Double(initialOffsets[.mic, default: 0]) / Double(WavChunkWriter.sampleRate * 2)
@@ -2543,7 +2544,7 @@ final class AppModel: ObservableObject {
             // A different calendar occurrence can prompt during a call we've already handled.
             if settings.autoStartOnCall, detector?.isActive == true, !handledCall, let newPrompt,
                canStartRecording, !isDictating {
-                await beginRecording(privacy: privacyMode, calendarEvent: newPrompt.event)
+                await startMeeting(from: newPrompt.event)
             }
         }
     }
