@@ -23,6 +23,14 @@ public struct VoiceEmbeddingSample: Identifiable, Equatable, Sendable {
     public let id: String
     public let durationSec: Double
     public let createdAt: Date
+    public let sourceMeetingID: String?
+
+    public init(id: String, durationSec: Double, createdAt: Date, sourceMeetingID: String? = nil) {
+        self.id = id
+        self.durationSec = durationSec
+        self.createdAt = createdAt
+        self.sourceMeetingID = sourceMeetingID
+    }
 }
 
 public actor VoiceprintStore {
@@ -137,11 +145,12 @@ public actor VoiceprintStore {
 
     public func listSamples(profileID: String) throws -> [VoiceEmbeddingSample] {
         try db.query("""
-            SELECT id, duration_sec, created_at FROM voice_embeddings
+            SELECT id, duration_sec, created_at, source_meeting_id FROM voice_embeddings
             WHERE profile_id = ? ORDER BY created_at DESC, id
             """, [.text(profileID)]) { row in
-            VoiceEmbeddingSample(id: Self.text(row, 0), durationSec: sqlite3_column_double(row, 1),
-                                 createdAt: try Self.date(Self.text(row, 2)))
+            let sourceMeetingID = sqlite3_column_text(row, 3).map { String(cString: $0) }
+            return VoiceEmbeddingSample(id: Self.text(row, 0), durationSec: sqlite3_column_double(row, 1),
+                                        createdAt: try Self.date(Self.text(row, 2)), sourceMeetingID: sourceMeetingID)
         }
     }
 
@@ -225,7 +234,7 @@ public actor VoiceprintStore {
         return name
     }
 
-    static func nameKey(_ name: String) -> String {
+    public static func nameKey(_ name: String) -> String {
         name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     }
 

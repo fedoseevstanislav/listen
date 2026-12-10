@@ -112,6 +112,13 @@ final class MeetingDocument {
         transcriptRevision = manifest.revision
     }
 
+    func sampleClips(from paragraphs: [TranscriptParagraph]) -> [TranscriptParagraph] {
+        paragraphs.filter {
+            availableAudioTracks.contains($0.track) && $0.startSec.isFinite && $0.endSec.isFinite
+                && $0.endSec - max(0, $0.startSec) >= VoiceprintStore.minSpeechDuration
+        }
+    }
+
     var transcript: String {
         turns.filter(\.isFinal).sorted { $0.startSec < $1.startSec }
             .map { "\($0.speaker): \($0.text)" }.joined(separator: "\n")
@@ -233,6 +240,10 @@ final class AppModel: ObservableObject {
     var selectedID: MeetingID? {
         didSet {
             guard oldValue != selectedID else { return }
+            cancelPeopleNavigation()
+            pendingAfterAudioDismiss = nil
+            selectedMeetingLoad?.cancel()
+            selectedMeetingLoad = nil
             if let id = oldValue, let document = documents[id] {
                 closeAudioSamples(in: document)
                 document.editingNotes = false
@@ -329,6 +340,9 @@ final class AppModel: ObservableObject {
     private var store: MeetingStore?
     private var engine: AudioCaptureEngine?
     private var documents: [MeetingID: MeetingDocument] = [:]
+    @ObservationIgnored private var selectedMeetingLoad: Task<Void, Never>?
+    @ObservationIgnored private var peopleNavigationTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingAfterAudioDismiss: (meetingID: MeetingID, intent: PeopleNavigationIntent?)?
     private var deletingMeetingIDs: Set<MeetingID> = []
     private var activeID: MeetingID? { didSet { syncMeetingOverlay() } }
     @ObservationIgnored private var detector: CallDetector?
@@ -775,6 +789,8 @@ final class AppModel: ObservableObject {
 
     private func configureStorage(_ paths: StoragePaths) async {
         guard activeID == nil else { return }
+        cancelPeopleNavigation()
+        pendingAfterAudioDismiss = nil
         closeAudioSamples(in: currentDocument)
         for document in documents.values { cancelEnhancement(in: document) }
         searchedMeetings = nil
@@ -929,8 +945,23 @@ final class AppModel: ObservableObject {
 
     func loadSelectedMeeting(_ id: MeetingID?) async {
         guard let id, selectedID == id, !Task.isCancelled, !deletingMeetingIDs.contains(id) else { return }
+        if let selectedMeetingLoad {
+            await selectedMeetingLoad.value
+            return
+        }
+        // Workspace and People can request the same selection before its document is ready.
+        let load = Task { @MainActor [weak self] in
+            guard let self, !Task.isCancelled else { return }
+            defer { if !Task.isCancelled { selectedMeetingLoad = nil } }
+            await loadMeetingDocument(for: id)
+        }
+        selectedMeetingLoad = load
+        await load.value
+    }
+
+    private func loadMeetingDocument(for id: MeetingID) async {
         if let document = documents[id] {
-            refreshAudioArchive(for: document)
+            await refreshAudioArchive(for: document)
             if let store { await refreshPreviousBrief(for: document, store: store) }
             return
         }
@@ -950,7 +981,7 @@ final class AppModel: ObservableObject {
             let document = documents[id] ?? MeetingDocument(manifest: details.manifest, notes: details.notes,
                 turns: details.turns, screenshotURLs: details.screenshotURLs)
             documents[id] = document
-            refreshAudioArchive(for: document)
+            await refreshAudioArchive(for: document)
             await refreshPreviousBrief(for: document, store: store)
         } catch {
             guard selectedID == id, !Task.isCancelled, self.store === store, !deletingMeetingIDs.contains(id) else { return }
@@ -973,6 +1004,101 @@ final class AppModel: ObservableObject {
         guard meetings.contains(where: { $0.meetingID == id }), !deletingMeetingIDs.contains(id) else { return }
         if !visibleMeetings.contains(where: { $0.meetingID == id }) { meetingSearchQuery = "" }
         selectedID = id
+    }
+
+    func meetings(for person: SpeakerProfile?, isSelf: Bool) -> [MeetingManifest] {
+        let samples = person.flatMap { voiceSamples[$0.id] } ?? []
+        return PeopleMeetings.meetingsForPerson(profile: person, isSelf: isSelf, samples: samples, meetings: meetings)
+    }
+
+    func queuePeopleNavigation(_ intent: PeopleNavigationIntent, from source: PeopleLibrarySource) {
+        if case .audio(let id) = source {
+            guard selectedID == id, currentDocument?.audioSampleDraft != nil else { return }
+        }
+        cancelPeopleNavigation()
+        peopleDraft.pendingNavigation = (source, intent)
+    }
+
+    func navigateAfterPeopleDismissal(from source: PeopleLibrarySource, showWorkspace: (() -> Void)? = nil) {
+        guard let pending = peopleDraft.pendingNavigation, pending.source == source else { return }
+        peopleDraft.pendingNavigation = nil
+        if case .audio(let id) = source {
+            guard selectedID == id, currentDocument?.audioSampleDraft != nil else { return }
+        }
+        showWorkspace?()
+        if pendingAfterAudioDismiss != nil {
+            pendingAfterAudioDismiss?.intent = pending.intent
+            return
+        }
+        if let document = currentDocument, document.audioSampleDraft != nil {
+            // The People sheet has closed, but AppKit is still presenting its parent audio sheet.
+            pendingAfterAudioDismiss = (document.manifest.meetingID, pending.intent)
+            closeAudioSamples(in: document)
+            return
+        }
+        startPeopleNavigation(pending.intent)
+    }
+
+    func navigateAfterAudioDismissal(from id: MeetingID) {
+        guard let pending = pendingAfterAudioDismiss, pending.meetingID == id else { return }
+        pendingAfterAudioDismiss = nil
+        if let intent = pending.intent { startPeopleNavigation(intent) }
+    }
+
+    private func cancelPeopleNavigation() {
+        peopleNavigationTask?.cancel()
+        peopleNavigationTask = nil
+        peopleDraft.pendingNavigation = nil
+        pendingAfterAudioDismiss?.intent = nil
+    }
+
+    private func startPeopleNavigation(_ intent: PeopleNavigationIntent) {
+        cancelPeopleNavigation()
+        let manifest = intent.manifest
+        let id = manifest.meetingID
+        guard storageReady, meetings.first(where: { $0.meetingID == id })?.privacyMode == manifest.privacyMode,
+              !deletingMeetingIDs.contains(id) else { return }
+
+        // Changing the selection cancels older work; register this task once the selection is set.
+        openPreviousMeeting(id)
+        peopleNavigationTask = Task { @MainActor [weak self] in
+            guard let self, !Task.isCancelled else { return }
+            defer { if !Task.isCancelled { self.peopleNavigationTask = nil } }
+            switch intent {
+            case .openMeeting:
+                await self.loadSelectedMeeting(id)
+            case .addSamples(let manifest, let profileID, let isSelf):
+                await self.openMeetingForSamples(manifest, profileID: profileID, isSelf: isSelf)
+            }
+        }
+    }
+
+    private func openMeetingForSamples(_ manifest: MeetingManifest, profileID: String?, isSelf: Bool) async {
+        let id = manifest.meetingID
+        guard !deletingMeetingIDs.contains(id) else { return }
+        await loadSelectedMeeting(id)
+        guard !Task.isCancelled, selectedID == id, let document = documents[id],
+              document.manifest.privacyMode == manifest.privacyMode,
+              canUseMeetingAudio(in: document) else { return }
+
+        let person: SpeakerProfile?
+        let target: VoiceSampleTarget
+        if isSelf {
+            person = people.first(where: \.isSelf)
+            target = .me
+        } else {
+            guard let profileID, let profile = people.first(where: { $0.id == profileID && !$0.isSelf }) else { return }
+            person = profile
+            target = .person(profileID)
+        }
+        let names = PeopleMeetings.participantNameKeys(profile: person, isSelf: isSelf)
+        let paragraphs = document.paragraphs.filter { names.contains(VoiceprintStore.nameKey($0.speaker)) }
+        let clips = document.sampleClips(from: paragraphs)
+        if !clips.isEmpty { openParticipantAudioSamples(clips, target: target, in: document) }
+        if document.audioSampleDraft == nil {
+            document.speakerStatusMessage = nil
+            openAudioSamples(in: document, initialTarget: target)
+        }
     }
 
     func carryForward(_ item: String, in document: MeetingDocument) {
@@ -1520,7 +1646,7 @@ final class AppModel: ObservableObject {
                 document.hasUnsavedNotes = false
                 didFinalize = true
                 await refreshTranscript(document, store: store)
-                refreshAudioArchive(for: document)
+                await refreshAudioArchive(for: document)
                 if stoppedContinuationStartSec == nil { await applyAutomaticTitle(to: document, store: store) }
             } catch {
                 self.error = "The meeting could not be finalized."
@@ -1908,16 +2034,20 @@ final class AppModel: ObservableObject {
         guard let sweeper else { return }
         do {
             try await sweeper.sweepExpired()
-            if let currentDocument { refreshAudioArchive(for: currentDocument) }
+            if let currentDocument { await refreshAudioArchive(for: currentDocument) }
         }
         catch { self.error = "Listen could not remove an expired audio archive." }
     }
 
-    private func refreshAudioArchive(for document: MeetingDocument) {
+    private func refreshAudioArchive(for document: MeetingDocument) async {
+        guard let store else { return }
+        let manifest = document.manifest
+        let tracks = await store.availableAudioTracks(for: manifest)
+        guard !Task.isCancelled, self.store === store, documents[manifest.meetingID] === document,
+              document.manifest.endedAt == manifest.endedAt else { return }
         let previous = document.availableAudioTracks
-        let tracks = (try? archivedTracks(for: document)) ?? [:]
-        document.availableAudioTracks = Set(tracks.keys)
-        if currentDocument === document, !previous.isSubset(of: document.availableAudioTracks) {
+        document.availableAudioTracks = tracks
+        if currentDocument === document, !previous.isSubset(of: tracks) {
             closeAudioSamples(in: document)
         }
     }
@@ -1927,18 +2057,44 @@ final class AppModel: ObservableObject {
         return try paths.archiveTracks(for: document.manifest.meetingID)
     }
 
-    func canUseMeetingAudio(in document: MeetingDocument) -> Bool {
-        currentDocument === document && document.manifest.endedAt != nil && document.hasAudioArchive
-            && !isRecording && !changingRecording && !document.reanalyzing
-            && !isFinalizing(document.manifest.meetingID)
-            && !deletingMeetingIDs.contains(document.manifest.meetingID)
+    func canOpenMeetingAudio(for manifest: MeetingManifest) -> Bool {
+        let id = manifest.meetingID
+        return manifest.endedAt != nil && (manifest.status == .final || manifest.status == .failed)
+            && !isRecording && !changingRecording && documents[id]?.reanalyzing != true
+            && !isFinalizing(id) && !deletingMeetingIDs.contains(id)
     }
 
-    func openAudioSamples(in document: MeetingDocument, selection: MeetingAudioSelection? = nil) {
+    func canUseMeetingAudio(in document: MeetingDocument) -> Bool {
+        currentDocument === document && document.hasAudioArchive && canOpenMeetingAudio(for: document.manifest)
+    }
+
+    func availableAudioArchives(for manifests: [MeetingManifest]) async -> Set<MeetingID> {
+        guard let store, !Task.isCancelled else { return [] }
+        let candidates = manifests.filter { canOpenMeetingAudio(for: $0) }
+        let available = await store.availableAudioArchives(for: candidates)
+        guard !Task.isCancelled, self.store === store else { return [] }
+        return Set(candidates.compactMap { manifest in
+            canOpenMeetingAudio(for: manifest) && available.contains(manifest.meetingID) ? manifest.meetingID : nil
+        })
+    }
+
+    func openAudioSamples(in document: MeetingDocument, selection: MeetingAudioSelection? = nil,
+                          initialTarget: VoiceSampleTarget = .me) {
         guard canUseMeetingAudio(in: document),
               let track = selection?.track ?? AudioTrack.allCases.first(where: { document.availableAudioTracks.contains($0) }),
               document.availableAudioTracks.contains(track) else { return }
-        let draft = AudioSampleDraft(track: track)
+        if selection == nil, let tracks = try? archivedTracks(for: document) {
+            for candidate in AudioTrack.allCases where document.availableAudioTracks.contains(candidate) {
+                guard let url = tracks[candidate] else { continue }
+                do { try audioPlayer.load(url: url) }
+                catch { continue }
+                guard audioPlayer.duration > 0 else { continue }
+                audioPlayer.stop()
+                document.audioSampleDraft = AudioSampleDraft(track: candidate, target: initialTarget)
+                return
+            }
+        }
+        let draft = AudioSampleDraft(track: track, target: initialTarget)
         document.audioSampleDraft = draft
         loadSampleTrack(track, in: document)
         if let selection, audioPlayer.duration > 0 {
@@ -1964,10 +2120,9 @@ final class AppModel: ObservableObject {
                                                   totalDurationSec: audioPlayer.duration) else { continue }
             audioPlayer.stop()
             audioPlayer.seek(to: range.startSec)
-            let draft = AudioSampleDraft(track: paragraph.track)
+            let draft = AudioSampleDraft(track: paragraph.track, target: target)
             draft.startSec = range.startSec
             draft.endSec = range.embeddingEndSec
-            draft.target = target
             document.audioSampleDraft = draft
             return
         }
@@ -1992,7 +2147,7 @@ final class AppModel: ObservableObject {
             try audioPlayer.load(url: url)
         } catch {
             document.speakerStatusMessage = "This audio track could not be opened."
-            refreshAudioArchive(for: document)
+            Task { await refreshAudioArchive(for: document) }
         }
     }
 
@@ -2008,7 +2163,7 @@ final class AppModel: ObservableObject {
                                      paragraphID: paragraphID)
         } catch {
             document.speakerStatusMessage = "This audio clip could not be played."
-            refreshAudioArchive(for: document)
+            Task { await refreshAudioArchive(for: document) }
         }
     }
 
@@ -2035,12 +2190,10 @@ final class AppModel: ObservableObject {
         audioPlayer.stop()
         document.speakerStatusOffersReidentify = false
         document.reanalyzing = true
-        defer {
-            document.reanalyzing = false
-            refreshAudioArchive(for: document)
-        }
+        defer { document.reanalyzing = false }
         await resolveSpeakers(in: document, zoomHints: [], paths: paths, threshold: settings.voiceprintMatchThreshold,
                               resolver: speakerResolverForMeeting(document), requiresArchive: true)
+        await refreshAudioArchive(for: document)
     }
 
     private func resolveSpeakers(in document: MeetingDocument, zoomHints: [String], paths: StoragePaths,
@@ -2337,7 +2490,7 @@ final class AppModel: ObservableObject {
             do { try await reloadPeople() }
             catch { self.error = "The sample was saved. Listen could not refresh People." }
         } catch {
-            refreshAudioArchive(for: document)
+            await refreshAudioArchive(for: document)
             let fallback = manifest.privacyMode
                 ? "The voice sample could not be saved. Check the audio and the installed speaker model."
                 : "The voice sample could not be saved. Check the audio and try again."

@@ -10,6 +10,26 @@ struct VoiceprintStoreTests {
     }
 
     @Test
+    func sampleProvenanceRoundTripsThroughSQLite() async throws {
+        let fixture = TestPaths()
+        defer { fixture.remove() }
+        let paths = try fixture.make()
+        let store = try VoiceprintStore(paths: paths)
+        let profile = try await store.createProfile(displayName: "Guest")
+        let meetingID = MeetingID()
+        let linkedID = try await store.enrollSample(profileID: profile.id, vector: vector(1),
+                                                    sourceMeetingID: meetingID, durationSec: 3)
+        let savedID = try await store.enrollSample(profileID: profile.id, vector: vector(0, 1), durationSec: 4)
+
+        let reopened = try VoiceprintStore(paths: paths)
+        let samples = try await reopened.listSamples(profileID: profile.id)
+        let linked = try #require(samples.first { $0.id == linkedID })
+        let saved = try #require(samples.first { $0.id == savedID })
+        #expect(linked.sourceMeetingID == meetingID.description)
+        #expect(saved.sourceMeetingID == nil)
+    }
+
+    @Test
     func secureWALDatabaseStoresNormalizedFloat32AndEnforcesForeignKeys() async throws {
         let fixture = TestPaths()
         defer { fixture.remove() }

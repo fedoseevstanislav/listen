@@ -19,10 +19,13 @@ final class AudioSampleDraft {
     var track: AudioTrack
     var startSec = 0.0
     var endSec = 0.0
-    var target: VoiceSampleTarget = .me
+    var target: VoiceSampleTarget
     var name = ""
 
-    init(track: AudioTrack) { self.track = track }
+    init(track: AudioTrack, target: VoiceSampleTarget = .me) {
+        self.track = track
+        self.target = target
+    }
 
     var selection: MeetingAudioSelection { .init(track: track, startSec: startSec, endSec: endSec) }
 }
