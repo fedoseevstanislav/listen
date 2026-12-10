@@ -26,9 +26,11 @@ public struct WindowListScreenShareDetector: ScreenShareDetector {
     private static let browsers: Set<String> = [
         "com.google.chrome", "com.apple.safari", "company.thebrowser.browser",
         "com.brave.browser", "org.mozilla.firefox", "com.microsoft.edgemac",
+        "ru.yandex.desktop.yandex-browser", "company.thebrowser.dia",
     ]
     private static let meetingApps: Set<String> = [
         "us.zoom.xos", "com.microsoft.teams2", "com.microsoft.teams", "com.tinyspeck.slackmacgap",
+        "ru.yandex.desktop.telemost",
     ]
 
     public init() {}

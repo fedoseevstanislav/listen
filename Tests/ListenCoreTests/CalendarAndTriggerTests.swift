@@ -343,6 +343,7 @@ struct CalendarAndTriggerTests {
             ("net.whatsapp.whatsapp", "WhatsApp"),
             ("com.loom.desktop", "Loom"),
             ("com.skype.skype", "Skype"),
+            ("ru.yandex.desktop.Telemost", "Yandex Telemost"),
         ]
         for (bundleID, appName) in apps {
             #expect(ConferenceCallCatalog.match(bundleID: bundleID)
@@ -373,6 +374,18 @@ struct CalendarAndTriggerTests {
     }
 
     @Test
+    func catalogMatchesTelemostAcrossBrowsersAndTitleFormats() {
+        let browsers = ["com.google.Chrome", "ru.yandex.desktop.yandex-browser", "company.thebrowser.dia"]
+        let titles = ["Яндекс Телемост", "telemost.yandex.ru", "Yandex Telemost"]
+        for bundleID in browsers {
+            for title in titles {
+                #expect(ConferenceCallCatalog.match(bundleID: bundleID, windowTitles: [title])
+                        == ActiveConferenceCall(appName: "Yandex Telemost", bundleID: bundleID))
+            }
+        }
+    }
+
+    @Test
     func browserInputHasAGenericFallbackAndOtherMicrophoneUsersAreExcluded() {
         let chrome = "com.google.chrome"
         let genericCall = ActiveConferenceCall(appName: "Browser Call", bundleID: chrome)
@@ -388,6 +401,10 @@ struct CalendarAndTriggerTests {
         #expect(ConferenceCallCatalog.browserBundleID(forHelper: "com.google.Chrome.helper") == "com.google.Chrome")
         #expect(ConferenceCallCatalog.browserBundleID(forHelper: "com.brave.browser.HELPER.renderer")
                 == "com.brave.browser")
+        #expect(ConferenceCallCatalog.browserBundleID(forHelper: "ru.yandex.desktop.yandex-browser.helper")
+                == "ru.yandex.desktop.yandex-browser")
+        #expect(ConferenceCallCatalog.browserBundleID(forHelper: "company.thebrowser.dia.helper")
+                == "company.thebrowser.dia")
         #expect(ConferenceCallCatalog.browserBundleID(forHelper: "com.google.chrome.helperish") == nil)
         #expect(ConferenceCallCatalog.browserBundleID(forHelper: "org.example.app.helper") == nil)
         #expect(ConferenceCallCatalog.match(bundleID: "com.google.Chrome.helper") == nil)
@@ -481,6 +498,25 @@ struct CalendarAndTriggerTests {
                 == .countdown(appName: "Zoom", secondsRemaining: 1))
         #expect(monitor.update(activeCall: nil, at: firstAbsence.addingTimeInterval(20))
                 == .shouldStop(appName: "Zoom"))
+    }
+
+    @Test
+    func nativeTelemostArmsCallEndMonitorImmediately() throws {
+        let bundleID = "ru.yandex.desktop.telemost"
+        let call = try #require(ConferenceCallCatalog.match(bundleID: bundleID))
+        var monitor = CallEndMonitor()
+        #expect(monitor.update(activeCall: call, at: now) == .none)
+        #expect(monitor.observedCallApp == "Yandex Telemost")
+
+        let firstAbsence = now.addingTimeInterval(1)
+        #expect(monitor.update(activeCall: nil, at: firstAbsence) == .none)
+        #expect(monitor.update(activeCall: nil, at: firstAbsence.addingTimeInterval(9.99)) == .none)
+        #expect(monitor.update(activeCall: nil, at: firstAbsence.addingTimeInterval(10))
+                == .countdown(appName: "Yandex Telemost", secondsRemaining: 10))
+        #expect(monitor.update(activeCall: nil, at: firstAbsence.addingTimeInterval(19.99))
+                == .countdown(appName: "Yandex Telemost", secondsRemaining: 1))
+        #expect(monitor.update(activeCall: nil, at: firstAbsence.addingTimeInterval(20))
+                == .shouldStop(appName: "Yandex Telemost"))
     }
 
     @Test

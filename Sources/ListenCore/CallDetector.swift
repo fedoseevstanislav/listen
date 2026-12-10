@@ -35,11 +35,13 @@ public enum ConferenceCallCatalog {
         "net.whatsapp.whatsapp": "WhatsApp",
         "com.loom.desktop": "Loom",
         "com.skype.skype": "Skype",
+        "ru.yandex.desktop.telemost": "Yandex Telemost",
     ]
     private static let browsers: Set<String> = [
         "com.google.chrome", "com.apple.safari", "company.thebrowser.browser",
         "com.brave.browser", "org.mozilla.firefox", "com.microsoft.edgemac",
         "com.operasoftware.opera", "com.vivaldi.vivaldi", "ai.perplexity.comet", "com.openai.atlas",
+        "ru.yandex.desktop.yandex-browser", "company.thebrowser.dia",
     ]
     private static let zoomMeetingTerms = ["zoom meeting", "zoom webinar"]
 
@@ -71,6 +73,7 @@ public enum ConferenceCallCatalog {
         if title.contains("huddle") || title.contains("slack") { return "Slack" }
         if title.contains("whereby") { return "Whereby" }
         if title.contains("riverside") { return "Riverside" }
+        if title.contains("telemost") || title.contains("телемост") { return "Yandex Telemost" }
         return nil
     }
 
