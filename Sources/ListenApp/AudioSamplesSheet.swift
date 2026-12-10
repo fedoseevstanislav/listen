@@ -154,7 +154,11 @@ struct AudioSamplesSheet: View {
         .frame(width: 480)
         .foregroundStyle(ListenTokens.inkPrimary)
         .background(ListenTokens.canvas)
-        .sheet(isPresented: $ui.showingPeopleFromAudio) { PeopleLibrarySheet(model: model) }
+        .sheet(isPresented: $ui.showingPeopleFromAudio, onDismiss: {
+            model.navigateAfterPeopleDismissal(from: .audio(document.manifest.meetingID))
+        }) {
+            PeopleLibrarySheet(model: model, source: .audio(document.manifest.meetingID))
+        }
         .onChange(of: model.people.map(\.id)) { _, ids in
             if case .person(let id) = draft.target, !ids.contains(id) {
                 draft.target = .newPerson

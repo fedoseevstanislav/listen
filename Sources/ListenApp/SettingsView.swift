@@ -6,6 +6,7 @@ import SwiftUI
 
 struct SettingsView: View {
     let model: AppModel
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         @Bindable var settings = model.settings
@@ -242,7 +243,11 @@ struct SettingsView: View {
         .padding(12)
         .frame(minWidth: 560, idealWidth: 580, minHeight: 540, idealHeight: 580, maxHeight: 680)
         .background(ListenTokens.canvas)
-        .sheet(isPresented: $draft.showingPeopleSheet) { PeopleLibrarySheet(model: model) }
+        .sheet(isPresented: $draft.showingPeopleSheet, onDismiss: {
+            model.navigateAfterPeopleDismissal(from: .settings) { openWindow(id: "workspace") }
+        }) {
+            PeopleLibrarySheet(model: model, source: .settings)
+        }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             model.refreshDictationAccessibility()
         }

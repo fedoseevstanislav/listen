@@ -123,8 +123,10 @@ struct WorkspaceView: View {
                        value: model.isRecording || model.currentDocument == nil)
         }
         .background(ListenTokens.canvas)
-        .sheet(isPresented: $ui.showingPeopleSheet) {
-            PeopleLibrarySheet(model: model, focusedProfileID: model.ui.peopleProfileID)
+        .sheet(isPresented: $ui.showingPeopleSheet, onDismiss: {
+            model.navigateAfterPeopleDismissal(from: .workspace)
+        }) {
+            PeopleLibrarySheet(model: model, source: .workspace, focusedProfileID: model.ui.peopleProfileID)
         }
         .navigationTitle("")
         .modifier(WorkspaceToolbarBackground())
@@ -1014,7 +1016,9 @@ struct WorkspaceView: View {
         .sheet(isPresented: Binding(
             get: { document.audioSampleDraft != nil },
             set: { if !$0 { model.closeAudioSamples(in: document) } }
-        )) {
+        ), onDismiss: {
+            model.navigateAfterAudioDismissal(from: document.manifest.meetingID)
+        }) {
             if let draft = document.audioSampleDraft {
                 AudioSamplesSheet(model: model, document: document, draft: draft)
             }
@@ -1230,14 +1234,11 @@ struct WorkspaceView: View {
 
     private func participantPopover(_ participant: MeetingParticipant, in document: MeetingDocument) -> some View {
         let paragraphs = document.paragraphs.filter {
-            $0.speaker.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == participant.id
+            VoiceprintStore.nameKey($0.speaker) == participant.id
         }
         var seenGroups: Set<String> = []
         let groups = paragraphs.filter { seenGroups.insert($0.speakerGroup).inserted }
-        let clips = paragraphs.filter {
-            document.availableAudioTracks.contains($0.track) && $0.startSec.isFinite && $0.endSec.isFinite
-                && $0.endSec - max(0, $0.startSec) >= VoiceprintStore.minSpeechDuration
-        }
+        let clips = document.sampleClips(from: paragraphs)
         let profile = model.people.first {
             (participant.isSelf && $0.isSelf) || $0.displayName.caseInsensitiveCompare(participant.name) == .orderedSame
         }

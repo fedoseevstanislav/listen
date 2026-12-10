@@ -55,6 +55,38 @@ struct MeetingStoreTests {
     }
 
     @Test(arguments: [false, true])
+    func batchesArchiveAvailabilityForFinishedMeetingsInTheirOwnScope(privacyMode: Bool) async throws {
+        let temp = TestPaths()
+        defer { temp.remove() }
+        let paths = try temp.make()
+        let store = MeetingStore(paths: paths)
+        let started = try await store.startMeeting(title: "With audio", captureMode: .offlineRoom,
+                                                   sttEngine: "local", privacyMode: privacyMode)
+        let silent = try await store.startMeeting(title: "Without audio", captureMode: .offlineRoom,
+                                                  sttEngine: "local", privacyMode: privacyMode)
+        let mic = try WavChunkWriter(paths: paths, id: started.meetingID, track: .mic)
+        let samples: [Int16] = [8_000, -8_000]
+        try samples.withUnsafeBufferPointer { try mic.append($0) }
+        try mic.close()
+
+        #expect(await store.availableAudioArchives(for: [started, silent]).isEmpty)
+        var staleFinished = started
+        staleFinished.endedAt = started.startedAt
+        staleFinished.status = .final
+        #expect(await store.availableAudioArchives(for: [staleFinished]).isEmpty)
+        let finished = try await store.finalizeMeeting(started.meetingID)
+        let noArchive = try await store.finalizeMeeting(silent.meetingID)
+        var wrongScope = MeetingManifest(id: finished.meetingID, title: finished.title, startedAt: finished.startedAt,
+            privacyMode: !privacyMode, captureMode: finished.captureMode, sttEngine: finished.sttEngine, participants: [])
+        wrongScope.endedAt = finished.endedAt
+        wrongScope.status = finished.status
+
+        #expect(await store.availableAudioArchives(for: [finished, noArchive]) == [finished.meetingID])
+        #expect(await store.availableAudioArchives(for: [wrongScope]).isEmpty)
+        #expect(await store.availableAudioTracks(for: finished) == [.mic])
+    }
+
+    @Test(arguments: [false, true])
     func testSymlinkedParentAllowsMeetingsAndRejectsInternalLinks(privacyMode: Bool) async throws {
         let temp = TestPaths(parent: URL(fileURLWithPath: "/tmp", isDirectory: true))
         defer { temp.remove() }

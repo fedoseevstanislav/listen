@@ -473,6 +473,27 @@ public actor MeetingStore {
         }
     }
 
+    public func availableAudioArchives(for manifests: [MeetingManifest]) -> Set<MeetingID> {
+        Set(manifests.compactMap { manifest in
+            availableAudioTracks(for: manifest).isEmpty ? nil : manifest.meetingID
+        })
+    }
+
+    public func availableAudioTracks(for manifest: MeetingManifest) -> Set<AudioTrack> {
+        guard !Task.isCancelled, manifest.endedAt != nil else { return [] }
+        let id = manifest.meetingID
+        let privacyMode = manifest.privacyMode
+        do {
+            let directory = try paths.validatedDirectory(paths.meetingDirectory(id: id, privacyMode: privacyMode))
+            guard let saved = try readManifest(directory, id: id, privacyMode: privacyMode),
+                  saved.endedAt != nil, saved.status == .final || saved.status == .failed else { return [] }
+            // Both meeting scopes use the same local-only audio root.
+            return Set(try paths.archiveTracks(for: id).keys)
+        } catch {
+            return []
+        }
+    }
+
     public func previousBrief(for current: MeetingManifest, among candidates: [MeetingManifest]) throws
         -> PreviousMeetingBrief? {
         let completed = candidates.filter { $0.endedAt != nil }
