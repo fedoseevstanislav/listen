@@ -246,8 +246,6 @@ final class MeetingUIState {
     var transcriptSpeakerMode: TranscriptSpeakerMode = .highlight
     var focusedSpeakerParagraphID: TranscriptParagraph.ID?
     var speakerScrollRequest: UUID?
-    var transcriptScrollPosition = ScrollPosition()
-    var transcriptScrollToken = 0
     var screenshotsExpanded = false
     var previousMeetingExpanded = false
     var showingPeopleFromAudio = false
