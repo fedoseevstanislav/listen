@@ -115,16 +115,41 @@ final class AudioArchiveDrain: @unchecked Sendable {
 
     func setMicrophoneFeed(_ feed: CaptureFeed?) throws {
         try queue.sync {
-            try mic.drain(samples: &samples, pcm: &pcm, now: .now, untilEmpty: true)
+            let now = ContinuousClock.now
+            try mic.drain(samples: &samples, pcm: &pcm, now: now)
+            if let feed, system != nil {
+                try system?.drain(samples: &samples, pcm: &pcm, now: now)
+                if let peerBytes = system?.writer.writtenDataBytes {
+                    let target = max(0, peerBytes - Self.bufferedOutputBytes(for: feed))
+                    if target > mic.writer.writtenDataBytes {
+                        try mic.writer.padWithSilence(to: target)
+                    }
+                }
+            }
             mic.select(feed)
         }
     }
 
     func setSystemFeed(_ feed: CaptureFeed?) throws {
         try queue.sync {
-            try system?.drain(samples: &samples, pcm: &pcm, now: .now)
+            let now = ContinuousClock.now
+            try system?.drain(samples: &samples, pcm: &pcm, now: now)
+            if let feed, let system {
+                try mic.drain(samples: &samples, pcm: &pcm, now: now)
+                let target = max(0, mic.writer.writtenDataBytes - Self.bufferedOutputBytes(for: feed))
+                if target > system.writer.writtenDataBytes {
+                    try system.writer.padWithSilence(to: target)
+                }
+            }
             system?.select(feed)
         }
+    }
+
+    private static func bufferedOutputBytes(for feed: CaptureFeed) -> Int {
+        let samples = feed.ring.availableReadCount
+        guard samples > 0, feed.rate > 0 else { return 0 }
+        let outSamples = Int((Double(samples) * Double(WavChunkWriter.sampleRate) / feed.rate).rounded(.down))
+        return max(0, outSamples) * 2
     }
 
     func checkFailure() throws {

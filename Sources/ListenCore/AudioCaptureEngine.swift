@@ -16,6 +16,73 @@ public enum AudioCaptureError: Error, Equatable, Sendable {
 
 private final class MicrophoneConfiguration: Sendable {
     let changed = Atomic<Bool>(false)
+    let callbacks = Atomic<UInt64>(0)
+}
+
+struct MicrophoneStallWatchdog: Sendable {
+    let stallTimeout: Duration
+    private var lastCallbacks: UInt64 = 0
+    private var lastProgressAt: ContinuousClock.Instant?
+
+    init(stallTimeout: Duration = .seconds(3)) {
+        self.stallTimeout = stallTimeout
+    }
+
+    mutating func reset(callbacks: UInt64 = 0, now: ContinuousClock.Instant) {
+        lastCallbacks = callbacks
+        lastProgressAt = now
+    }
+
+    mutating func isStalled(callbacks: UInt64, paused: Bool, now: ContinuousClock.Instant) -> Bool {
+        if paused {
+            reset(callbacks: callbacks, now: now)
+            return false
+        }
+        guard let lastProgressAt else {
+            reset(callbacks: callbacks, now: now)
+            return false
+        }
+        if callbacks != lastCallbacks {
+            reset(callbacks: callbacks, now: now)
+            return false
+        }
+        return now - lastProgressAt >= stallTimeout
+    }
+}
+
+struct MicrophoneRecoveryPolicy: Sendable {
+    static let initialRetryInterval: Duration = .milliseconds(500)
+    static let steadyRetryInterval: Duration = .seconds(2)
+    static let fastRetryAttempts = 10
+
+    private(set) var isRecovering = false
+    private(set) var attempts = 0
+    private(set) var nextRetryAt: ContinuousClock.Instant?
+
+    mutating func beginRecovery() {
+        isRecovering = true
+        attempts = 0
+        nextRetryAt = nil
+    }
+
+    func shouldAttempt(at now: ContinuousClock.Instant) -> Bool {
+        guard isRecovering else { return false }
+        guard let nextRetryAt else { return true }
+        return now >= nextRetryAt
+    }
+
+    mutating func recordFailure(at now: ContinuousClock.Instant) {
+        isRecovering = true
+        attempts += 1
+        let delay = attempts <= Self.fastRetryAttempts ? Self.initialRetryInterval : Self.steadyRetryInterval
+        nextRetryAt = now.advanced(by: delay)
+    }
+
+    mutating func reset() {
+        isRecovering = false
+        attempts = 0
+        nextRetryAt = nil
+    }
 }
 
 final class MicrophoneSource {
@@ -33,13 +100,15 @@ final class MicrophoneSource {
         }
         let feed = CaptureFeed(rate: format.sampleRate, pause: pause)
         self.feed = feed
-        input.installTap(onBus: 0, bufferSize: 1_024, format: nil) { buffer, _ in
+        input.installTap(onBus: 0, bufferSize: 1_024, format: nil) { [configuration] buffer, _ in
+            configuration.callbacks.wrappingAdd(1, ordering: .relaxed)
             guard let channels = buffer.floatChannelData else { return }
             feed.write(from: channels[0], count: Int(buffer.frameLength))
         }
     }
 
     var needsRestart: Bool { configuration.changed.load(ordering: .acquiring) || !engine.isRunning }
+    var callbackCount: UInt64 { configuration.callbacks.load(ordering: .acquiring) }
 
     func start() throws {
         try engine.start()
@@ -145,7 +214,8 @@ public actor AudioCaptureEngine {
     private var mic: MicrophoneSource?
     private var tap: ProcessTap?
     private var screen: ScreenAudioSource?
-    private var outputMonitor: OutputDeviceMonitor?
+    private var outputMonitor: AudioDeviceMonitor?
+    private var inputMonitor: AudioDeviceMonitor?
     private var drain: AudioArchiveDrain?
     private var polling: Task<Void, Never>?
     private var captureFailure: (any Error)?
@@ -153,8 +223,8 @@ public actor AudioCaptureEngine {
     private var expectsSystemAudio = false
     private var systemEnabled = false
     private var starting = false
-    private var micRecoveryDeadline: ContinuousClock.Instant?
-    private var micRetryAt: ContinuousClock.Instant?
+    private var micWatchdog = MicrophoneStallWatchdog()
+    private var micRecovery = MicrophoneRecoveryPolicy()
     private var triggers = MeetingTriggerCoordinator()
 
     public init(paths: StoragePaths) {
@@ -192,7 +262,9 @@ public actor AudioCaptureEngine {
             return transition
         }
         pause.set(false)
-        return .now
+        let resumedAt = ContinuousClock.now
+        micWatchdog.reset(callbacks: mic?.callbackCount ?? 0, now: resumedAt)
+        return resumedAt
     }
 
     public func updateTriggers(events: [CalendarEvent], callActive: Bool, at date: Date = Date()) -> MeetingPrompt? {
@@ -224,6 +296,9 @@ public actor AudioCaptureEngine {
                                            minimumStartSec: minimumStartSec)
         try microphone.start()
         let startedAt = ContinuousClock.now
+        micWatchdog.reset(callbacks: microphone.callbackCount, now: startedAt)
+        micRecovery.reset()
+        inputMonitor = try? AudioDeviceMonitor.defaultInput()
         self.systemEnabled = systemEnabled
         setSystemAudioExpected(systemEnabled)
         session = id
@@ -252,7 +327,7 @@ public actor AudioCaptureEngine {
 
     private func startSystemAudio(enabled: Bool, writer: AudioArchiveDrain, id: MeetingID) async throws {
         if enabled {
-            outputMonitor = try? OutputDeviceMonitor()
+            outputMonitor = try? AudioDeviceMonitor.defaultOutput()
             if let source = try? ProcessTap(pause: pause) {
                 tap = source
                 try writer.setSystemFeed(source.feed)
@@ -291,7 +366,8 @@ public actor AudioCaptureEngine {
         guard session == id else { return }
         do {
             try drain?.checkFailure()
-            try repairMicrophoneIfNeeded()
+            let inputChanged = inputMonitor?.consumeChange() ?? false
+            try repairMicrophoneIfNeeded(inputChanged: inputChanged)
             guard systemEnabled else { return }
             let outputChanged = outputMonitor?.consumeChange() ?? false
             let now = CaptureStateMachineClock.now
@@ -335,29 +411,36 @@ public actor AudioCaptureEngine {
         }
     }
 
-    private func repairMicrophoneIfNeeded() throws {
-        if let mic, !mic.needsRestart { return }
+    private func repairMicrophoneIfNeeded(inputChanged: Bool) throws {
         let now = ContinuousClock.now
-        if micRecoveryDeadline == nil {
-            micRecoveryDeadline = now.advanced(by: .seconds(5))
+        let shouldRestartMic: Bool? = mic.map { current in
+            let stalled = micWatchdog.isStalled(callbacks: current.callbackCount, paused: pause.isPaused, now: now)
+            return current.needsRestart || inputChanged || stalled
+        }
+        if let shouldRestartMic {
+            guard shouldRestartMic else { return }
             mic = nil
             try drain?.setMicrophoneFeed(nil)
+            micRecovery.beginRecovery()
+        } else if !micRecovery.isRecovering || inputChanged {
+            micRecovery.beginRecovery()
         }
-        if let deadline = micRecoveryDeadline, now >= deadline {
-            throw AudioCaptureError.microphoneStopped
+        let authorization = AVCaptureDevice.authorizationStatus(for: .audio)
+        if authorization == .denied || authorization == .restricted {
+            throw AudioCaptureError.microphoneDenied
         }
-        if let retryAt = micRetryAt, now < retryAt { return }
+        guard micRecovery.shouldAttempt(at: now) else { return }
         do {
             let replacement = try MicrophoneSource(pause: pause)
             try replacement.start()
             mic = replacement
+            micWatchdog.reset(callbacks: replacement.callbackCount, now: now)
+            micRecovery.reset()
         } catch {
-            micRetryAt = now.advanced(by: .milliseconds(500))
+            micRecovery.recordFailure(at: now)
             return
         }
         try drain?.setMicrophoneFeed(mic?.feed)
-        micRecoveryDeadline = nil
-        micRetryAt = nil
     }
 
     private func reconnect(id: MeetingID) async throws {
@@ -398,10 +481,11 @@ public actor AudioCaptureEngine {
         polling?.cancel()
         polling = nil
         outputMonitor = nil
+        inputMonitor = nil
         tap = nil
         mic = nil
-        micRecoveryDeadline = nil
-        micRetryAt = nil
+        micWatchdog = MicrophoneStallWatchdog()
+        micRecovery.reset()
         setSystemAudioExpected(false)
         let previous = screen
         screen = nil

@@ -5,14 +5,25 @@ public protocol HTTPTransport: Sendable {
 }
 
 public struct URLSessionHTTPTransport: HTTPTransport {
-    public init() {}
+    private static let defaultSession: URLSession = {
+        let configuration = URLSessionConfiguration.default
+        configuration.timeoutIntervalForRequest = 60
+        configuration.timeoutIntervalForResource = 180
+        return URLSession(configuration: configuration)
+    }()
+
+    private let session: URLSession
+
+    public init(session: URLSession? = nil) {
+        self.session = session ?? Self.defaultSession
+    }
 
     public func send(_ request: URLRequest, uploadingFile file: URL?) async throws -> (Data, HTTPURLResponse) {
         let (data, response): (Data, URLResponse)
         if let file {
-            (data, response) = try await URLSession.shared.upload(for: request, fromFile: file)
+            (data, response) = try await session.upload(for: request, fromFile: file)
         } else {
-            (data, response) = try await URLSession.shared.data(for: request)
+            (data, response) = try await session.data(for: request)
         }
         guard let http = response as? HTTPURLResponse else { throw AssemblyAIError.invalidResponse }
         return (data, http)
@@ -147,6 +158,7 @@ public struct AssemblyAIProvider: STTProvider {
     private func request(_ endpoint: String, method: String) -> URLRequest {
         var request = URLRequest(url: URL(string: "https://api.assemblyai.com/v2/\(endpoint)")!)
         request.httpMethod = method
+        request.timeoutInterval = 30
         request.setValue(apiKey, forHTTPHeaderField: "Authorization")
         return request
     }

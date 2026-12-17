@@ -15,7 +15,7 @@ private final class PropertyChangeFlag: Sendable {
     let changed = Atomic<Bool>(false)
 }
 
-private let outputPropertyChanged: AudioObjectPropertyListenerProc = { _, _, _, context in
+private let audioDevicePropertyChanged: AudioObjectPropertyListenerProc = { _, _, _, context in
     if let context {
         Unmanaged<PropertyChangeFlag>.fromOpaque(context).takeUnretainedValue()
             .changed.store(true, ordering: .releasing)
@@ -23,7 +23,7 @@ private let outputPropertyChanged: AudioObjectPropertyListenerProc = { _, _, _, 
     return noErr
 }
 
-final class OutputDeviceMonitor {
+final class AudioDeviceMonitor {
     private struct Listener {
         let object: AudioObjectID
         let selector: AudioObjectPropertySelector
@@ -32,7 +32,7 @@ final class OutputDeviceMonitor {
         init(object: AudioObjectID, selector: AudioObjectPropertySelector, flag: PropertyChangeFlag) throws {
             var address = Self.address(selector)
             context = Unmanaged.passRetained(flag).toOpaque()
-            let status = AudioObjectAddPropertyListener(object, &address, outputPropertyChanged, context)
+            let status = AudioObjectAddPropertyListener(object, &address, audioDevicePropertyChanged, context)
             if status != noErr {
                 Unmanaged<PropertyChangeFlag>.fromOpaque(context).release()
                 throw CoreAudioStatusError(status: status)
@@ -43,7 +43,8 @@ final class OutputDeviceMonitor {
 
         func remove() {
             var address = Self.address(selector)
-            let status = AudioObjectRemovePropertyListener(object, &address, outputPropertyChanged, context)
+            let status = AudioObjectRemovePropertyListener(object, &address, audioDevicePropertyChanged, context)
+            // Only release when CoreAudio confirms removal or the object is gone; releasing otherwise risks use-after-free.
             if status == noErr || status == kAudioHardwareBadObjectError {
                 Unmanaged<PropertyChangeFlag>.fromOpaque(context).release()
             }
@@ -56,18 +57,28 @@ final class OutputDeviceMonitor {
     }
 
     private let flag = PropertyChangeFlag()
-    private let defaultOutput: Listener
+    private let defaultDeviceSelector: AudioObjectPropertySelector
+    private let defaultDevice: Listener
     private var nominalRate: Listener?
 
-    init() throws {
-        defaultOutput = try Listener(object: AudioObjectID(kAudioObjectSystemObject),
-                                     selector: kAudioHardwarePropertyDefaultOutputDevice, flag: flag)
+    init(defaultDeviceSelector: AudioObjectPropertySelector) throws {
+        self.defaultDeviceSelector = defaultDeviceSelector
+        defaultDevice = try Listener(object: AudioObjectID(kAudioObjectSystemObject),
+                                     selector: defaultDeviceSelector, flag: flag)
         refresh()
+    }
+
+    static func defaultOutput() throws -> AudioDeviceMonitor {
+        try AudioDeviceMonitor(defaultDeviceSelector: kAudioHardwarePropertyDefaultOutputDevice)
+    }
+
+    static func defaultInput() throws -> AudioDeviceMonitor {
+        try AudioDeviceMonitor(defaultDeviceSelector: kAudioHardwarePropertyDefaultInputDevice)
     }
 
     deinit {
         nominalRate?.remove()
-        defaultOutput.remove()
+        defaultDevice.remove()
     }
 
     func consumeChange() -> Bool {
@@ -77,19 +88,19 @@ final class OutputDeviceMonitor {
     }
 
     private func refresh() {
-        var output = AudioObjectID(kAudioObjectUnknown)
+        var device = AudioObjectID(kAudioObjectUnknown)
         var size = UInt32(MemoryLayout<AudioObjectID>.size)
-        var address = Listener.address(kAudioHardwarePropertyDefaultOutputDevice)
+        var address = Listener.address(defaultDeviceSelector)
         let status = AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address,
-                                                0, nil, &size, &output)
-        guard status == noErr, output != kAudioObjectUnknown else {
+                                                0, nil, &size, &device)
+        guard status == noErr, device != kAudioObjectUnknown else {
             nominalRate?.remove()
             nominalRate = nil
             return
         }
-        if nominalRate?.object != output {
+        if nominalRate?.object != device {
             nominalRate?.remove()
-            nominalRate = try? Listener(object: output, selector: kAudioDevicePropertyNominalSampleRate, flag: flag)
+            nominalRate = try? Listener(object: device, selector: kAudioDevicePropertyNominalSampleRate, flag: flag)
         }
     }
 }

@@ -25,6 +25,10 @@ public final class SPSCRingBuffer<Sample: BitwiseCopyable & Sendable>: @unchecke
 
     public var droppedSampleCount: Int { dropped.load(ordering: .relaxed) }
 
+    var availableReadCount: Int {
+        distance(from: readIndex.load(ordering: .relaxed), to: writeIndex.load(ordering: .acquiring))
+    }
+
     @discardableResult
     public func write(from source: UnsafePointer<Sample>, count: Int) -> Int {
         let tail = writeIndex.load(ordering: .relaxed)

@@ -61,6 +61,7 @@ struct AssemblyAIProviderTests {
         #expect(calls[0].file == wav)
         #expect(calls.dropFirst().allSatisfy { $0.file == nil })
         #expect(calls.allSatisfy { $0.request.value(forHTTPHeaderField: "Authorization") == "fixture-token" })
+        #expect(calls.allSatisfy { $0.request.timeoutInterval == 30 })
         let body = try #require(calls[1].request.httpBody)
         let payload = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
         #expect(payload["speech_models"] as? [String] == ["assemblyai-stt-3-7"])

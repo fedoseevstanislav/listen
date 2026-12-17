@@ -516,6 +516,50 @@ struct ArchiveTranscriberTests {
         #expect(modes == [.onlineSolo, .onlineSharedMic])
     }
 
+    @Test
+    func cloudTimeoutPreservesOffsetAndRecoversOnNextPass() async throws {
+        actor FlakyCloudSpeech: STTProvider {
+            let id = "flaky-cloud"
+            let isCloud = true
+            private var attempts = 0
+            private(set) var calls = 0
+
+            func transcribe(wavURL: URL, track: AudioTrack, captureMode: CaptureMode,
+                            privacyMode: Bool) async throws -> [TranscriptTurn] {
+                calls += 1
+                attempts += 1
+                if attempts == 1 {
+                    throw AssemblyAIError.pollingTimedOut
+                }
+                return [TranscriptTurn(startSec: 0.3, endSec: 0.4, track: track, speaker: "Me",
+                                       speakerSource: .trackDefault, text: "Recovered")]
+            }
+        }
+
+        let fixture = TestPaths()
+        defer { fixture.remove() }
+        let paths = try fixture.make()
+        let store = MeetingStore(paths: paths)
+        let speech = FlakyCloudSpeech()
+        let meeting = try await store.startMeeting(title: "Timeout", captureMode: .offlineRoom, sttEngine: speech.id)
+        let clock = ContinuousClock.now
+        let writer = try WavChunkWriter(paths: paths, id: meeting.meetingID, track: .mic, now: clock)
+        try append(seconds: 0..<40, to: writer, at: clock + .seconds(2))
+
+        let worker = ArchiveTranscriber(paths: paths, meeting: meeting,
+                                        dispatcher: STTDispatcher(provider: speech), store: store)
+        await #expect(throws: AssemblyAIError.pollingTimedOut) {
+            _ = try await worker.transcribeAvailable(final: false)
+        }
+
+        // Next pass retries the exact same chunk and succeeds without losing audio.
+        let turns = try await worker.transcribeAvailable(final: false)
+        #expect(turns.map(\.text) == ["Recovered"])
+        #expect(turns.map(\.startSec) == [0.3])
+        #expect(await speech.calls == 2)
+        try writer.close()
+    }
+
     private func append(seconds: Range<Int>, to writer: WavChunkWriter, at time: ContinuousClock.Instant) throws {
         let samples = seconds.flatMap { Array(repeating: Int16(1_000 + $0), count: WavChunkWriter.sampleRate) }
         try samples.withUnsafeBufferPointer { try writer.append($0, now: time) }
