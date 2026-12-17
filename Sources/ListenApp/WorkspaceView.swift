@@ -1697,8 +1697,7 @@ struct WorkspaceView: View {
                         Button("Latest", systemImage: "arrow.down") {
                             document.followLiveTranscript = true
                             document.transcriptScrollStart = nil
-                            performScrollToBottom(in: document, proxy: proxy)
-                            document.ui.transcriptScrollToken &+= 1
+                            scrollToLatest(proxy, animated: true)
                         }
                         .buttonStyle(.borderless)
                         .controlSize(.small)
@@ -1800,7 +1799,7 @@ struct WorkspaceView: View {
                     Spacer()
                 } else {
                     ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 14) {
+                        VStack(alignment: .leading, spacing: 14) {
                             ForEach(selection.displayedParagraphs) { paragraph in
                                 let isCitationHighlight = ui.highlightedParagraphID == paragraph.id
                                 let isFocusedMatch = selection.isActive
@@ -1858,34 +1857,19 @@ struct WorkspaceView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .textSelection(.enabled)
                     }
-                    .scrollPosition(Binding(
-                        get: { ui.transcriptScrollPosition },
-                        set: { ui.transcriptScrollPosition = $0 }
-                    ))
                     .scrollIndicators(.visible)
                     .clipped()
                     .modifier(TranscriptScrollTracking(document: document))
-                    .onChange(of: TranscriptTail(paragraphs: selection.displayedParagraphs), initial: true) {
+                    .onScrollGeometryChange(for: CGFloat.self, of: { $0.contentSize.height }) { _, _ in
                         guard isActiveMeeting, document.followLiveTranscript,
                               document.transcriptScrollStart == nil else { return }
-                        document.ui.transcriptScrollToken &+= 1
+                        scrollToLatest(proxy, animated: false)
                     }
-                    .onChange(of: isActiveMeeting) {
-                        if isActiveMeeting, document.followLiveTranscript {
-                            document.ui.transcriptScrollToken &+= 1
+                    .onChange(of: isActiveMeeting, initial: true) {
+                        if isActiveMeeting, document.followLiveTranscript,
+                           document.transcriptScrollStart == nil {
+                            scrollToLatest(proxy, animated: false)
                         }
-                    }
-                    .task(id: ui.transcriptScrollToken) {
-                        guard ui.transcriptScrollToken > 0, isActiveMeeting,
-                              document.followLiveTranscript else { return }
-                        await Task.yield()
-                        guard !Task.isCancelled, document.followLiveTranscript,
-                              document.transcriptScrollStart == nil else { return }
-                        performScrollToBottom(in: document, proxy: proxy)
-                        try? await Task.sleep(for: .milliseconds(80))
-                        guard !Task.isCancelled, document.followLiveTranscript,
-                              document.transcriptScrollStart == nil else { return }
-                        performScrollToBottom(in: document, proxy: proxy, animated: false)
                     }
                     .onChange(of: selection.activeSpeakerID, initial: true) { _, activeID in
                         if activeID == nil, ui.transcriptSpeakerID != nil {
@@ -1981,30 +1965,13 @@ struct WorkspaceView: View {
         .help(copied ? "Copied to the clipboard" : "Copy \(contentName) to the clipboard")
     }
 
-    private func performScrollToBottom(in document: MeetingDocument, proxy: ScrollViewProxy,
-                                       animated: Bool = true) {
-        let scroll = {
-            document.ui.transcriptScrollPosition.scrollTo(edge: .bottom)
-            proxy.scrollTo("transcript-bottom", anchor: .bottom)
-        }
+    private func scrollToLatest(_ proxy: ScrollViewProxy, animated: Bool) {
         if animated && !reduceMotion {
-            withAnimation(.easeOut(duration: 0.22), scroll)
+            withAnimation(.easeOut(duration: 0.20)) {
+                proxy.scrollTo("transcript-bottom", anchor: .bottom)
+            }
         } else {
-            scroll()
-        }
-    }
-
-    private struct TranscriptTail: Equatable {
-        let count: Int
-        let lastID: String?
-        let lastTextCount: Int
-        let lastText: String?
-
-        init(paragraphs: [TranscriptParagraph]) {
-            count = paragraphs.count
-            lastID = paragraphs.last?.id
-            lastTextCount = paragraphs.last?.text.count ?? 0
-            lastText = paragraphs.last?.text
+            proxy.scrollTo("transcript-bottom", anchor: .bottom)
         }
     }
 
@@ -2161,10 +2128,9 @@ private struct TranscriptScrollTracking: ViewModifier {
                     document.transcriptScrollStart = geometry.contentOffset.y
                 } else if phase == .idle {
                     defer { document.transcriptScrollStart = nil }
-                    guard let start = document.transcriptScrollStart else { return }
+                    guard document.transcriptScrollStart != nil else { return }
                     let remaining = geometry.contentSize.height - geometry.visibleRect.maxY
-                    if remaining <= 12 { document.followLiveTranscript = true }
-                    else if geometry.contentOffset.y < start { document.followLiveTranscript = false }
+                    document.followLiveTranscript = remaining <= 24
                 } else if phase == .animating {
                     document.transcriptScrollStart = nil
                 }
