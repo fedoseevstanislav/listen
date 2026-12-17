@@ -1,0 +1,289 @@
+import Foundation
+
+public struct DiarizedSegment: Equatable, Sendable {
+    public let startSec: Double
+    public let endSec: Double
+    public let clusterLabel: String
+
+    public init(startSec: Double, endSec: Double, clusterLabel: String) {
+        self.startSec = startSec
+        self.endSec = endSec
+        self.clusterLabel = clusterLabel
+    }
+}
+
+public struct DiarizationResult: Sendable {
+    public typealias Embedding = (vector: [Float], durationSec: Double)
+    public let segments: [DiarizedSegment]
+    public let clusterEmbeddings: [String: Embedding]
+
+    public init(segments: [DiarizedSegment], clusterEmbeddings: [String: Embedding] = [:]) {
+        self.segments = segments
+        self.clusterEmbeddings = clusterEmbeddings
+    }
+}
+
+public protocol DiarizationProvider: Sendable {
+    func diarize(wavURL: URL, track: AudioTrack) async throws -> DiarizationResult
+}
+
+public protocol ZoomSpeakerHintProviding: Sendable {
+    func hints() async -> [String]
+}
+
+public struct HybridSpeakerResolver: Sendable {
+    public static let minAutoMatchDurationSec: TimeInterval = 4.0
+
+    private let diarizer: any DiarizationProvider
+    private let voiceprints: VoiceprintStore
+    private let meetings: MeetingStore
+    private let zoom: (any ZoomSpeakerHintProviding)?
+
+    public init(diarizer: any DiarizationProvider, voiceprints: VoiceprintStore, meetings: MeetingStore,
+                zoom: (any ZoomSpeakerHintProviding)? = nil) {
+        self.diarizer = diarizer
+        self.voiceprints = voiceprints
+        self.meetings = meetings
+        self.zoom = zoom
+    }
+
+    public struct Resolution: Sendable {
+        public let turns: [TranscriptTurn]
+        public let clusterEmbeddings: [String: DiarizationResult.Embedding]
+        public let failedTracks: Set<AudioTrack>
+        public let skippedTracks: Set<AudioTrack>
+        let replacements: [String: [TranscriptTurn]]
+    }
+
+    public func resolveAndApply(to id: MeetingID, privacyMode: Bool, tracks: [AudioTrack: URL],
+                                attendeeHints: [String] = [], zoomHints: [String],
+                                threshold: Double = VoiceprintStore.defaultMatchThreshold, startingAt: Double? = nil)
+        async throws -> (meeting: MeetingDetails, resolution: Resolution)? {
+        guard let meeting = try await meetings.details(for: id, privacyMode: privacyMode) else { return nil }
+        let turns = Self.turns(in: meeting, startingAt: startingAt)
+        guard !turns.isEmpty else { return nil }
+        return try await resolveAndApply(meeting, turns: turns, tracks: tracks, attendeeHints: attendeeHints,
+                                         zoomHints: zoomHints, threshold: threshold)
+    }
+
+    @concurrent
+    public func resolveLiveAndApply(to id: MeetingID, privacyMode: Bool, paths: StoragePaths,
+                                    attendeeHints: [String], zoomHints: [String]?,
+                                    threshold: Double, startingAt: Double? = nil) async throws
+        -> (meeting: MeetingDetails, resolution: Resolution, analyzedSequence: Int)? {
+        guard let meeting = try await meetings.details(for: id, privacyMode: privacyMode),
+              meeting.manifest.status == .recording else { return nil }
+        let turns = Self.turns(in: meeting, startingAt: startingAt)
+        guard !turns.isEmpty else { return nil }
+        let directory = try paths.validatedDirectory(paths.audioDirectory(id: id))
+        var snapshots: [AudioTrack: URL] = [:]
+        defer {
+            for url in snapshots.values { try? FileManager.default.removeItem(at: url) }
+        }
+        for (track, filename) in [(AudioTrack.mic, WavChunkWriter.Track.mic), (.system, .system)]
+            where meeting.manifest.captureMode.needsDiarization(on: track) && turns.contains(where: { $0.track == track }) {
+            try Task.checkCancellation()
+            guard let wav = try FlushedWAV(directory.appendingPathComponent(filename.rawValue)),
+                  wav.byteCount >= 2 * FlushedWAV.bytesPerSecond else { continue }
+            let url = directory.appendingPathComponent(".speakers-\(UUID().uuidString).wav")
+            try wav.writeSnapshot(to: url)
+            snapshots[track] = url
+        }
+        let result = try await resolveAndApply(meeting, turns: turns, tracks: snapshots, attendeeHints: attendeeHints,
+                                               zoomHints: zoomHints, threshold: threshold)
+        return (result.meeting, result.resolution, meeting.liveTranscriptSequence)
+    }
+
+    private static func turns(in meeting: MeetingDetails, startingAt: Double?) -> [TranscriptTurn] {
+        guard let startingAt else { return meeting.turns }
+        return meeting.turns.filter { $0.startSec >= startingAt && $0.endSec > startingAt }
+    }
+
+    private func resolveAndApply(_ meeting: MeetingDetails, turns: [TranscriptTurn], tracks: [AudioTrack: URL],
+                                 attendeeHints: [String],
+                                 zoomHints: [String]?, threshold: Double)
+        async throws -> (meeting: MeetingDetails, resolution: Resolution) {
+        let resolution = try await resolve(mode: meeting.manifest.captureMode, tracks: tracks, turns: turns,
+                                           attendeeHints: attendeeHints, zoomHints: zoomHints, threshold: threshold)
+        try Task.checkCancellation()
+        let updated = try await meetings.applyResolvedSpeakers(resolution.replacements, to: meeting.manifest.meetingID,
+            privacyMode: meeting.manifest.privacyMode, basedOn: turns)
+        return (updated, resolution)
+    }
+
+    public func resolve(mode: CaptureMode, tracks: [AudioTrack: URL], turns: [TranscriptTurn],
+                        attendeeHints: [String] = [], zoomHints: [String]? = nil,
+                        threshold: Double = VoiceprintStore.defaultMatchThreshold) async throws -> Resolution {
+        var assignments: [String: (name: String, source: SpeakerSource)] = [:]
+        var embeddings: [String: DiarizationResult.Embedding] = [:]
+        var piecesByTurnID: [String: [(TranscriptTurn, String)]] = [:]
+        var unresolvedSystemClusters: Set<String> = []
+        var failedTracks: Set<AudioTrack> = []
+        var skippedTracks: Set<AudioTrack> = []
+        for track in [AudioTrack.mic, .system] where mode.permits(track) {
+            try Task.checkCancellation()
+            let trackTurns = turns.filter { $0.track == track }
+            guard !trackTurns.isEmpty else { continue }
+            if !mode.needsDiarization(on: track) {
+                let key = "mic:me"
+                assignments[key] = ("Me", .trackDefault)
+                for turn in trackTurns { piecesByTurnID[turn.turnID] = [(turn, key)] }
+                continue
+            }
+            guard let url = tracks[track] else {
+                skippedTracks.insert(track)
+                continue
+            }
+            let result: DiarizationResult
+            do {
+                result = try await diarizer.diarize(wavURL: url, track: track)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                try Task.checkCancellation()
+                failedTracks.insert(track)
+                continue
+            }
+            try Task.checkCancellation()
+            for (label, embedding) in result.clusterEmbeddings {
+                let key = Self.clusterKey(track, label)
+                embeddings[key] = embedding
+                guard embedding.durationSec >= Self.minAutoMatchDurationSec else { continue }
+                if let match = try await voiceprints.match(vector: embedding.vector, durationSec: embedding.durationSec,
+                                                            attendeeHints: attendeeHints, threshold: threshold) {
+                    assignments[key] = (match.profile.displayName, .voiceprint)
+                }
+            }
+            let segments = result.segments.sorted { $0.startSec < $1.startSec }
+            if mode == .onlineSharedMic, track == .mic, let label = segments.first?.clusterLabel,
+               segments.allSatisfy({ $0.clusterLabel == label }) {
+                let key = Self.clusterKey(track, label)
+                if assignments[key] == nil { assignments[key] = ("Me", .trackDefault) }
+            }
+            let orderedTurns = trackTurns.sorted { $0.startSec < $1.startSec }
+            var cursor = 0
+            for turn in orderedTurns {
+                while cursor < segments.count && segments[cursor].endSec <= turn.startSec { cursor += 1 }
+                var end = cursor
+                while end < segments.count && segments[end].startSec < turn.endSec { end += 1 }
+                let overlapping = segments[cursor..<end]
+                guard let label = Self.majorityLabel(from: turn.startSec, to: turn.endSec, in: overlapping)
+                    ?? Self.nearestLabel(from: turn.startSec, to: turn.endSec, in: segments, cursor: cursor)
+                else { continue }
+                let wordLabels = turn.words?.map { Self.majorityLabel(from: $0.startSec, to: $0.endSec, in: overlapping) }
+                let split = turn.speakerSource == .manual ? [] : turn.splitByWordLabels(wordLabels ?? [])
+                let pieces = split.isEmpty ? [(turn, label)] : split
+                piecesByTurnID[turn.turnID] = pieces.map { piece, label in
+                    let key = Self.clusterKey(track, label)
+                    if assignments[key] == nil {
+                        let prefix = mode == .onlineSharedMic ? (track == .mic ? "Mic " : "System ") : ""
+                        assignments[key] = ("\(prefix)Speaker \(label)", .diarizer)
+                    }
+                    if track == .system, assignments[key]?.source == .diarizer {
+                        unresolvedSystemClusters.insert(key)
+                    }
+                    return (piece, key)
+                }
+            }
+        }
+        // A Zoom snapshot can help name a single unresolved system cluster.
+        if unresolvedSystemClusters.count == 1, let key = unresolvedSystemClusters.first {
+            let hints: [String]
+            if let zoomHints { hints = zoomHints }
+            else { hints = await zoom?.hints() ?? [] }
+            let names = Set(hints.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
+            if names.count == 1, let name = names.first,
+               !assignments.values.contains(where: {
+                   $0.source == .voiceprint && VoiceprintStore.nameKey($0.name) == VoiceprintStore.nameKey(name)
+               }) {
+                assignments[key] = (name, .zoomAX)
+            }
+        }
+        if unresolvedSystemClusters.count == 1, let key = unresolvedSystemClusters.first,
+           assignments[key]?.source == .diarizer, !attendeeHints.isEmpty,
+           !piecesByTurnID.values.contains(where: { pieces in
+               pieces.contains { turn, cluster in cluster == key && turn.speakerSource == .manual }
+           }) {
+            var excluded = Set(assignments.values.filter { $0.source == .voiceprint }
+                .map { VoiceprintStore.nameKey($0.name) })
+            excluded.formUnion(["", "me"])
+            if let owner = try await voiceprints.listProfiles().first(where: \.isSelf) {
+                excluded.insert(VoiceprintStore.nameKey(owner.displayName))
+            }
+            let names = attendeeHints.compactMap { hint -> String? in
+                let name = hint.trimmingCharacters(in: .whitespacesAndNewlines)
+                return excluded.insert(VoiceprintStore.nameKey(name)).inserted ? name : nil
+            }
+            if names.count == 1, let name = names.first {
+                assignments[key] = (name, .calendarAttendee)
+            }
+        }
+        var replacements: [String: [TranscriptTurn]] = [:]
+        let resolved = turns.flatMap { turn -> [TranscriptTurn] in
+            if let pieces = piecesByTurnID[turn.turnID] {
+                let updated = pieces.map { piece, key in
+                    guard let assignment = assignments[key] else { return piece }
+                    if piece.speakerSource == .manual {
+                        return piece.assigningSpeaker(piece.speaker, source: .manual, cluster: key)
+                    }
+                    return piece.assigningSpeaker(assignment.name, source: assignment.source, cluster: key)
+                }
+                replacements[turn.turnID] = updated
+                return updated
+            }
+            // Earlier live clients persisted Unknown even when the track was known.
+            if turn.speaker == "Unknown", turn.speakerSource == .trackDefault,
+               turn.track != .mixed, mode.permits(turn.track), tracks[turn.track] != nil {
+                let updated = turn.assigningSpeaker(ProvisionalTranscript.speaker(for: turn.track),
+                                                    source: .trackDefault, cluster: turn.speakerGroup)
+                replacements[turn.turnID] = [updated]
+                return [updated]
+            }
+            return [turn]
+        }
+        return Resolution(turns: resolved, clusterEmbeddings: embeddings, failedTracks: failedTracks,
+                          skippedTracks: skippedTracks, replacements: replacements)
+    }
+
+    private static func majorityLabel(from start: Double, to end: Double, in segments: ArraySlice<DiarizedSegment>)
+        -> String? {
+        var totals: [String: Double] = [:]
+        for segment in segments where segment.startSec < end {
+            let overlap = min(segment.endSec, end) - max(segment.startSec, start)
+            if overlap > 0 { totals[segment.clusterLabel, default: 0] += overlap }
+        }
+        return totals.keys.sorted().max { totals[$0, default: 0] < totals[$1, default: 0] }
+    }
+
+    private static func nearestLabel(from start: Double, to end: Double, in segments: [DiarizedSegment],
+                                     cursor: Int) -> String? {
+        guard cursor < segments.count else { return segments.last?.clusterLabel }
+        let next = segments[cursor]
+        guard cursor > 0 else { return next.clusterLabel }
+        let previous = segments[cursor - 1]
+        let previousGap = max(0, start - previous.endSec)
+        let nextGap = max(0, next.startSec - end)
+        return previousGap <= nextGap ? previous.clusterLabel : next.clusterLabel
+    }
+
+    public func relabelSpeaker(meetingID: MeetingID, clusterLabel: String, targetProfile: SpeakerProfile,
+                               embedding: [Float]? = nil, durationSec: Double = 0, privacyMode: Bool = false)
+        async throws -> MeetingDetails {
+        guard let current = try await meetings.details(for: meetingID, privacyMode: privacyMode),
+              current.turns.contains(where: { $0.speakerGroup == clusterLabel }) else {
+            throw MeetingStoreError.notRecording
+        }
+        let updated = try await meetings.relabelSpeaker(in: meetingID, privacyMode: privacyMode,
+                                                        clusterLabel: clusterLabel, name: targetProfile.displayName)
+        if let embedding, durationSec >= VoiceprintStore.minSpeechDuration {
+            // A correction of the same cluster replaces its enrollment, including after retry.
+            try await voiceprints.enrollSample(profileID: targetProfile.id, vector: embedding, sourceMeetingID: meetingID,
+                                              durationSec: durationSec, id: "\(meetingID):\(clusterLabel)")
+        }
+        return updated
+    }
+
+    private static func clusterKey(_ track: AudioTrack, _ label: String) -> String {
+        "\(track.rawValue):cluster:\(label)"
+    }
+}

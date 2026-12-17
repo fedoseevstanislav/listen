@@ -1,0 +1,38 @@
+# Swift & Xcode
+.build/
+.swiftpm/
+dist/
+DerivedData/
+*.xcodeproj/xcuserdata/
+*.xcworkspace/xcuserdata/
+
+# macOS
+.DS_Store
+
+# Audio, local databases & benchmark scratch
+*.wav
+*.m4a
+*.mp3
+*.ogg
+*.pcm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+
+# Secrets & local env
+.env
+.env.*
+*.pem
+*.key
+*.p12
+
+# Python scratch
+__pycache__/
+.venv/
+*.pyc
+
+# OAuth and signing credentials
+client_secret*.json
+credentials.json
+*.p8
