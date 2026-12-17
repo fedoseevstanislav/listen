@@ -19,6 +19,7 @@ public final class WavChunkWriter {
 
     public let url: URL
     public let existingDataBytes: Int
+    var writtenDataBytes: Int { Int(dataBytes) }
     private var descriptor: Int32
     private var dataBytes: UInt32 = 0
     private var flushedBytes: UInt32 = 0

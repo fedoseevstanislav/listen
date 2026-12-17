@@ -705,7 +705,8 @@ final class AppModel: ObservableObject {
             guard let key = try settings.assemblyAIKey(), !key.isEmpty else {
                 throw DictationController.ConfigurationError.missingSpeechCredential
             }
-            return STTDispatcher(provider: AssemblyAIProvider(apiKey: key, keytermsPrompt: dictionary.assemblyAIKeyterms(),
+            return STTDispatcher(provider: AssemblyAIProvider(apiKey: key, maxPollAttempts: 90,
+                                                               keytermsPrompt: dictionary.assemblyAIKeyterms(),
                                                                languageCodes: settings.resolvedSpeechLanguageCodes))
         }
     }
@@ -1344,7 +1345,8 @@ final class AppModel: ObservableObject {
             let transcriber = Task<ArchiveTranscriber, any Error> {
                 let provider: any STTProvider
                 if let key {
-                    provider = AssemblyAIProvider(apiKey: key, keytermsPrompt: dictionary.assemblyAIKeyterms(),
+                    provider = AssemblyAIProvider(apiKey: key, maxPollAttempts: 90,
+                                                  keytermsPrompt: dictionary.assemblyAIKeyterms(),
                                                   languageCodes: languageCodes)
                 } else {
                     provider = try await FluidAudioParakeetProvider(diarizeChunks: false,
@@ -2841,16 +2843,18 @@ final class AppModel: ObservableObject {
                 break
             }
             guard !isPaused else { continue }
+            let livePauseMessage = document.manifest.privacyMode
+                ? "On-device transcription is unavailable. Listen is saving the private audio."
+                : "Live transcription paused. Listen will retry from the audio archive."
             do {
                 let worker = try await transcriber.value
                 if !Task.isCancelled {
                     _ = try await worker.transcribeAvailable()
+                    if self.error == livePauseMessage { self.error = nil }
                 }
             } catch {
                 if !Task.isCancelled {
-                    self.error = document.manifest.privacyMode
-                        ? "On-device transcription is unavailable. Listen is saving the private audio."
-                        : "Live transcription paused. Listen will retry from the audio archive."
+                    self.error = livePauseMessage
                 }
             }
             if !Task.isCancelled { await refreshTranscript(document, store: store) }

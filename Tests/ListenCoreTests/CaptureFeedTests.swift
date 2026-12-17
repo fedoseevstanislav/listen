@@ -235,4 +235,143 @@ struct CaptureFeedTests {
             #expect(samples == Array(repeating: 16_384, count: 320) + Array(repeating: -16_384, count: 480))
         }
     }
+
+    @Test
+    func microphoneStallWatchdogDetectsSilentStallsAndResetsAcrossPauseAndRebuild() {
+        let start = ContinuousClock.now
+        var watchdog = MicrophoneStallWatchdog(stallTimeout: .seconds(3))
+        watchdog.reset(callbacks: 0, now: start)
+
+        // Advancing callback counts never trigger a stall even across long intervals.
+        let active1 = watchdog.isStalled(callbacks: 1, paused: false, now: start + .seconds(2))
+        let active2 = watchdog.isStalled(callbacks: 2, paused: false, now: start + .seconds(4))
+        #expect(!active1)
+        #expect(!active2)
+
+        // Pausing resets the stall timer so unpausing does not immediately trigger.
+        let whilePaused = watchdog.isStalled(callbacks: 2, paused: true, now: start + .seconds(10))
+        let rightAfterResume = watchdog.isStalled(callbacks: 2, paused: false, now: start + .seconds(12))
+        #expect(!whilePaused)
+        #expect(!rightAfterResume)
+
+        // Stalled callbacks for >= 3 seconds while unpaused trigger recovery.
+        let stalledAfterThreeSeconds = watchdog.isStalled(callbacks: 2, paused: false, now: start + .seconds(13))
+        #expect(stalledAfterThreeSeconds)
+
+        // Reset after rebuild clears the stall state.
+        watchdog.reset(callbacks: 0, now: start + .seconds(13))
+        let rebuildingBeforeTimeout = watchdog.isStalled(callbacks: 0, paused: false, now: start + .seconds(15))
+        let stalledAgain = watchdog.isStalled(callbacks: 0, paused: false, now: start + .seconds(16))
+        #expect(!rebuildingBeforeTimeout)
+        #expect(stalledAgain)
+    }
+
+    @Test
+    func microphoneRecoveryPolicyBacksOffWithoutAbortingCapture() {
+        let start = ContinuousClock.now
+        var policy = MicrophoneRecoveryPolicy()
+        #expect(!policy.isRecovering)
+        #expect(!policy.shouldAttempt(at: start))
+
+        policy.beginRecovery()
+        #expect(policy.isRecovering)
+        #expect(policy.shouldAttempt(at: start))
+
+        // First 10 failures back off by 500 ms.
+        var clock = start
+        for attempt in 1...MicrophoneRecoveryPolicy.fastRetryAttempts {
+            policy.recordFailure(at: clock)
+            #expect(policy.attempts == attempt)
+            #expect(!policy.shouldAttempt(at: clock + .milliseconds(499)))
+            #expect(policy.shouldAttempt(at: clock + .milliseconds(500)))
+            clock = clock + .milliseconds(500)
+        }
+
+        // Subsequent failures back off by 2 s and continue retrying indefinitely past 5 seconds.
+        policy.recordFailure(at: clock)
+        #expect(policy.attempts == MicrophoneRecoveryPolicy.fastRetryAttempts + 1)
+        #expect(!policy.shouldAttempt(at: clock + .milliseconds(1_999)))
+        #expect(policy.shouldAttempt(at: clock + .seconds(2)))
+        #expect(policy.shouldAttempt(at: clock + .seconds(60)))
+
+        // A new input-device change during backoff resets the retry timer for an immediate attempt.
+        policy.beginRecovery()
+        #expect(policy.attempts == 0)
+        #expect(policy.shouldAttempt(at: clock + .milliseconds(10)))
+
+        policy.reset()
+        #expect(!policy.isRecovering)
+        #expect(policy.attempts == 0)
+    }
+
+    @Test
+    func reconnectingMicOrSystemFeedPadsSilenceToStayAlignedWithPeerTrack() throws {
+        let fixture = TestPaths()
+        defer { fixture.remove() }
+        let paths = try fixture.make()
+        let id = MeetingID()
+        let mic1 = CaptureFeed(rate: 16_000)
+        let system1 = CaptureFeed(rate: 16_000)
+        let drain = try AudioArchiveDrain(paths: paths, id: id, micFeed: mic1, systemEnabled: true,
+                                          appending: false, minimumStartSec: 0)
+        try drain.setSystemFeed(system1)
+
+        let intro = [Float](repeating: 0.25, count: 160)
+        let gap = [Float](repeating: 0.5, count: 480)
+        let resumed = [Float](repeating: -0.25, count: 320)
+
+        for feed in [mic1, system1] {
+            _ = intro.withUnsafeBufferPointer { feed.write(from: $0.baseAddress!, count: $0.count) }
+        }
+        // Detach mic while system continues capturing.
+        try drain.setMicrophoneFeed(nil)
+        _ = gap.withUnsafeBufferPointer { system1.write(from: $0.baseAddress!, count: $0.count) }
+
+        // Reconnect mic with 100 samples already pre-buffered -> mic.wav must only pad 380 silent samples
+        // so that after draining those 100 pre-buffered samples, mic.wav and sys.wav stay sample-aligned.
+        let prebuffered = [Float](repeating: 0.75, count: 100)
+        let mic2 = CaptureFeed(rate: 16_000)
+        _ = prebuffered.withUnsafeBufferPointer { mic2.write(from: $0.baseAddress!, count: $0.count) }
+        try drain.setMicrophoneFeed(mic2)
+        _ = resumed.withUnsafeBufferPointer { mic2.write(from: $0.baseAddress!, count: $0.count) }
+        _ = resumed.withUnsafeBufferPointer { system1.write(from: $0.baseAddress!, count: $0.count) }
+
+        // Now detach system while mic continues capturing, then reconnect system with 100 pre-buffered samples.
+        try drain.setSystemFeed(nil)
+        _ = gap.withUnsafeBufferPointer { mic2.write(from: $0.baseAddress!, count: $0.count) }
+        let system2 = CaptureFeed(rate: 16_000)
+        _ = prebuffered.withUnsafeBufferPointer { system2.write(from: $0.baseAddress!, count: $0.count) }
+        try drain.setSystemFeed(system2)
+        _ = intro.withUnsafeBufferPointer { mic2.write(from: $0.baseAddress!, count: $0.count) }
+        _ = intro.withUnsafeBufferPointer { system2.write(from: $0.baseAddress!, count: $0.count) }
+
+        try drain.stop()
+
+        let micURL = paths.audioDirectory(id: id).appendingPathComponent(WavChunkWriter.Track.mic.rawValue)
+        let sysURL = paths.audioDirectory(id: id).appendingPathComponent(WavChunkWriter.Track.system.rawValue)
+        let micSamples = try Data(contentsOf: micURL).dropFirst(WavChunkWriter.headerByteCount).withUnsafeBytes {
+            Array($0.bindMemory(to: Int16.self))
+        }
+        let sysSamples = try Data(contentsOf: sysURL).dropFirst(WavChunkWriter.headerByteCount).withUnsafeBytes {
+            Array($0.bindMemory(to: Int16.self))
+        }
+
+        let expectedMic = Array(repeating: Int16(8_192), count: 160)
+            + Array(repeating: Int16(0), count: 380)
+            + Array(repeating: Int16(24_575), count: 100)
+            + Array(repeating: Int16(-8_192), count: 320)
+            + Array(repeating: Int16(16_384), count: 480)
+            + Array(repeating: Int16(8_192), count: 160)
+        let expectedSys = Array(repeating: Int16(8_192), count: 160)
+            + Array(repeating: Int16(16_384), count: 480)
+            + Array(repeating: Int16(-8_192), count: 320)
+            + Array(repeating: Int16(0), count: 380)
+            + Array(repeating: Int16(24_575), count: 100)
+            + Array(repeating: Int16(8_192), count: 160)
+
+        #expect(micSamples.count == 1_600)
+        #expect(sysSamples.count == 1_600)
+        #expect(micSamples == expectedMic)
+        #expect(sysSamples == expectedSys)
+    }
 }
