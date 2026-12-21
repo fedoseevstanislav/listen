@@ -459,25 +459,19 @@ private struct MeetingOverlayView: View {
     }
 
     private func restingRecordingPill(isPaused: Bool, isPrivate: Bool) -> some View {
-        let elapsed = elapsedTimestamp(model.recordingElapsedSec)
-        return statusReadout(elapsed: elapsed, isPaused: isPaused, isPrivate: isPrivate)
+        OverlayRecordingReadout(model: model, isPaused: isPaused, isPrivate: isPrivate)
             .padding(.horizontal, 10)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .overlay {
                 DragOrClickSurface(onClick: model.openActiveRecordingInWorkspace, onDragStarted: onDragStarted)
                     .accessibilityHidden(true)
             }
-            .accessibilityElement(children: .ignore)
-            .accessibilityAddTraits(.isButton)
-            .accessibilityLabel(isPrivate ? "Open private meeting notes" : "Open Listen notes")
-            .accessibilityValue(Text(isPaused ? "Paused, \(elapsed)" : elapsed))
             .accessibilityAction { model.openActiveRecordingInWorkspace() }
             .help("Drag to move · Click to open Listen notes")
     }
 
     private func expandedHeaderRow(showsCountdown: Bool, isPaused: Bool, isPrivate: Bool) -> some View {
-        let elapsed = elapsedTimestamp(model.recordingElapsedSec)
-        return HStack(spacing: 6) {
+        HStack(spacing: 6) {
             if showsCountdown, let countdown = model.callEndCountdown {
                 HStack(spacing: 0) {
                     Text(countdown.appName)
@@ -502,7 +496,7 @@ private struct MeetingOverlayView: View {
                 .fixedSize()
             }
             Spacer(minLength: 4)
-            statusReadout(elapsed: elapsed, isPaused: isPaused, isPrivate: isPrivate)
+            OverlayRecordingReadout(model: model, isPaused: isPaused, isPrivate: isPrivate)
         }
         .padding(.horizontal, 4)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -510,40 +504,8 @@ private struct MeetingOverlayView: View {
             DragOrClickSurface(onClick: model.openActiveRecordingInWorkspace, onDragStarted: onDragStarted)
                 .accessibilityHidden(true)
         }
-        .accessibilityElement(children: .ignore)
-        .accessibilityAddTraits(.isButton)
-        .accessibilityLabel(isPrivate ? "Open private meeting notes" : "Open Listen notes")
-        .accessibilityValue(Text(isPaused ? "Paused, \(elapsed)" : elapsed))
         .accessibilityAction { model.openActiveRecordingInWorkspace() }
         .help("Drag to move · Click to open Listen notes")
-    }
-
-    private func statusReadout(elapsed: String, isPaused: Bool, isPrivate: Bool) -> some View {
-        HStack(spacing: 5) {
-            Group {
-                if isPaused {
-                    Image(systemName: "pause.fill")
-                        .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(ListenTokens.statusWarn)
-                        .accessibilityHidden(true)
-                } else {
-                    RecordingWaveform(model: model, compact: true)
-                }
-            }
-            .frame(width: 18)
-            if isPrivate {
-                Image(systemName: "lock.fill")
-                    .font(.system(size: 9.5))
-                    .foregroundStyle(ListenTokens.privacyIndigo)
-            }
-            Text(elapsed)
-                .font(.system(size: 12, weight: .semibold).monospacedDigit())
-                .foregroundStyle(isPaused ? ListenTokens.inkSecondary : ListenTokens.inkPrimary)
-                .lineLimit(1)
-                .fixedSize()
-                .contentTransition(reduceMotion ? .identity : .numericText())
-                .animation(ListenMotion.animation(ListenMotion.timer, reduceMotion: reduceMotion), value: elapsed)
-        }
     }
 
     private func liveControlsRow(isPaused: Bool) -> some View {
@@ -606,6 +568,48 @@ private struct MeetingOverlayView: View {
         }
         .buttonStyle(TactileButtonStyle(compact: true))
         .disabled(model.changingRecording || model.callEndCountdown == nil)
+    }
+}
+
+/// Leaf view that isolates the 1 Hz elapsed timer from MeetingOverlayView's body.
+@MainActor
+private struct OverlayRecordingReadout: View {
+    let model: AppModel
+    let isPaused: Bool
+    let isPrivate: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let elapsed = elapsedTimestamp(model.recordingElapsedSec)
+        HStack(spacing: 5) {
+            Group {
+                if isPaused {
+                    Image(systemName: "pause.fill")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(ListenTokens.statusWarn)
+                        .accessibilityHidden(true)
+                } else {
+                    RecordingWaveform(model: model, compact: true)
+                }
+            }
+            .frame(width: 18)
+            if isPrivate {
+                Image(systemName: "lock.fill")
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(ListenTokens.privacyIndigo)
+            }
+            Text(elapsed)
+                .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                .foregroundStyle(isPaused ? ListenTokens.inkSecondary : ListenTokens.inkPrimary)
+                .lineLimit(1)
+                .fixedSize()
+                .contentTransition(reduceMotion ? .identity : .numericText())
+                .animation(ListenMotion.animation(ListenMotion.timer, reduceMotion: reduceMotion), value: elapsed)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityLabel(isPrivate ? "Open private meeting notes" : "Open Listen notes")
+        .accessibilityValue(Text(isPaused ? "Paused, \(elapsed)" : elapsed))
     }
 }
 

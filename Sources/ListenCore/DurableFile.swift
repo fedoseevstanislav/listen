@@ -35,6 +35,18 @@ enum DurableFile {
         }
     }
 
+    /// Writes an ephemeral file with 0600 permissions and O_NOFOLLOW without forcing SSD fsyncs.
+    static func writeEphemeral(_ url: URL, bytes: Data) throws {
+        let descriptor = try openExclusive(url)
+        var succeeded = false
+        defer {
+            close(descriptor)
+            if !succeeded { unlink(url.path) }
+        }
+        try bytes.withUnsafeBytes { try write($0, to: descriptor) }
+        succeeded = true
+    }
+
     static func replace(_ url: URL, with bytes: Data) throws {
         _ = try existsWithoutFollowingSymlink(url)
         let parent = url.deletingLastPathComponent()

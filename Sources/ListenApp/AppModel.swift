@@ -1458,14 +1458,28 @@ final class AppModel: ObservableObject {
                 }
                 if self.captureState != state { self.captureState = state }
                 if !self.isPaused {
-                    self.recordingWaveformLevels = self.recordingWaveMeter.push(meterLevel: max(levels.mic, levels.system))
-                    self.recordingWaveLevel = self.recordingWaveMeter.currentLevel
+                    let nextBars = self.recordingWaveMeter.push(meterLevel: max(levels.mic, levels.system))
+                    let nextLevel = self.recordingWaveMeter.currentLevel
+                    if Self.waveformChanged(self.recordingWaveformLevels, nextBars) {
+                        self.recordingWaveformLevels = nextBars
+                    }
+                    if abs(self.recordingWaveLevel - nextLevel) >= 0.005 || (nextLevel == 0 && self.recordingWaveLevel != 0) {
+                        self.recordingWaveLevel = nextLevel
+                    }
                     let elapsed = self.elapsedRecordingTime().rounded(.down)
                     if self.recordingElapsedSec != elapsed { self.recordingElapsedSec = elapsed }
                 }
-                do { try await Task.sleep(for: .milliseconds(95)) } catch { return }
+                do { try await Task.sleep(for: .milliseconds(150), tolerance: .milliseconds(25)) } catch { return }
             }
         }
+    }
+
+    private static func waveformChanged(_ old: [Double], _ new: [Double]) -> Bool {
+        guard old.count == new.count else { return true }
+        for (a, b) in zip(old, new) {
+            if abs(a - b) >= 0.005 || (b == 0 && a != 0) { return true }
+        }
+        return false
     }
 
     private func resetRecordingWaveform() {
@@ -1634,6 +1648,7 @@ final class AppModel: ObservableObject {
             }
             await stoppedPipeline?.value
             await stoppedLiveSpeakers?.value
+            await stoppedResolver?.endLiveSession(for: id)
             var status = initialStatus
             do {
                 if let stoppedTranscriber {
@@ -2303,12 +2318,7 @@ final class AppModel: ObservableObject {
     }
 
     private static func liveSpeakerPollInterval(elapsedSec: TimeInterval) -> Duration? {
-        switch elapsedSec {
-        case ...900: .seconds(20)
-        case ...2700: .seconds(60)
-        case ...7200: .seconds(120)
-        default: nil
-        }
+        elapsedSec <= 60 ? .seconds(10) : .seconds(30)
     }
 
     private func startLiveSpeakers(for document: MeetingDocument, paths: StoragePaths,

@@ -1,6 +1,7 @@
 import AppKit
 import ListenCore
 import Observation
+import QuartzCore
 import SwiftUI
 
 @MainActor
@@ -171,14 +172,51 @@ struct BreathingRecordingDot: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: paused || reduceMotion)) { context in
-            let phase = context.date.timeIntervalSinceReferenceDate * 2.2
-            let opacity = paused || reduceMotion ? 1 : 0.775 + 0.225 * sin(phase)
-            Circle()
-                .fill(paused ? ListenTokens.inkSecondary : ListenTokens.recordDot)
-                .frame(width: diameter, height: diameter)
-                .shadow(color: paused ? .clear : ListenTokens.recordDot.opacity(0.45), radius: 4)
-                .opacity(opacity)
+        BreathingDotLayerView(diameter: diameter, paused: paused, reduceMotion: reduceMotion)
+            .frame(width: diameter, height: diameter)
+    }
+}
+
+/// Animates opacity directly on a Core Animation layer so recording never ticks SwiftUI on the main thread.
+private struct BreathingDotLayerView: NSViewRepresentable {
+    let diameter: CGFloat
+    let paused: Bool
+    let reduceMotion: Bool
+
+    private static let animationKey = "listen.breathingOpacity"
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView(frame: NSRect(x: 0, y: 0, width: diameter, height: diameter))
+        view.wantsLayer = true
+        updateLayer(view)
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        updateLayer(nsView)
+    }
+
+    private func updateLayer(_ view: NSView) {
+        guard let layer = view.layer else { return }
+        let color = paused ? NSColor.secondaryLabelColor : NSColor(ListenTokens.recordDot)
+        layer.backgroundColor = color.cgColor
+        layer.cornerRadius = diameter / 2
+        let shouldPulse = !paused && !reduceMotion && !ProcessInfo.processInfo.isLowPowerModeEnabled
+        if shouldPulse {
+            if layer.animation(forKey: Self.animationKey) == nil {
+                let pulse = CABasicAnimation(keyPath: "opacity")
+                pulse.fromValue = 1.0
+                pulse.toValue = 0.55
+                pulse.duration = 1.4
+                pulse.autoreverses = true
+                pulse.repeatCount = .infinity
+                pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                pulse.isRemovedOnCompletion = false
+                layer.add(pulse, forKey: Self.animationKey)
+            }
+        } else {
+            layer.removeAnimation(forKey: Self.animationKey)
+            layer.opacity = 1.0
         }
     }
 }

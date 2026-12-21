@@ -12,11 +12,7 @@ public struct CampPlusVoiceprintMatcher: SpeakerVoiceprintMatching {
     public init(profiles: [VoiceprintProfile], threshold: Float = 0.48, cachedModelsOnly: Bool = false) async throws {
         self.profiles = profiles
         self.threshold = max(0.35, min(0.75, threshold))
-        if cachedModelsOnly {
-            embedder = try FluidAudioDiarizer.loadCachedCampPlusEmbedder()
-        } else {
-            embedder = try await CampPlusEmbedder.load()
-        }
+        embedder = try await FluidAudioDiarizer.loadCampPlusEmbedder(cachedModelsOnly: cachedModelsOnly)
     }
 
     public func extractEmbedding(from wavURL: URL, startSec: Double? = nil,

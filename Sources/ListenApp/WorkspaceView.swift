@@ -868,22 +868,11 @@ struct WorkspaceView: View {
     private var recordingControls: some View {
         let paused = model.isPaused
         let pauseLabel = paused ? "Resume" : "Pause"
-        let timer = elapsedTimestamp(model.recordingElapsedSec)
 
         return HStack(spacing: 8) {
-            HStack(spacing: 8) {
-                heroDot(BreathingRecordingDot(diameter: 8, paused: paused))
-                Text(timer)
-                    .font(.system(size: 13, weight: .semibold).monospacedDigit())
-                    .foregroundStyle(ListenTokens.inkPrimary)
-                    .fixedSize()
-                    .contentTransition(reduceMotion ? .identity : .numericText())
-                    .animation(ListenMotion.animation(ListenMotion.timer, reduceMotion: reduceMotion), value: timer)
-                RecordingWaveform(model: model)
-            }
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(paused ? "Paused" : "Recording")
-            .accessibilityValue(Text(timer))
+            WorkspaceRecordingStatus(model: model, paused: paused, heroDot: { dot in
+                heroDot(dot)
+            })
 
             if model.recordingPrivacyMode {
                 Image(systemName: "lock.fill")
@@ -2102,6 +2091,31 @@ struct WorkspaceView: View {
         .fixedSize()
         .font(.caption.weight(.semibold))
         .help("Click to filter, highlight, assign a speaker name, or save a voice sample")
+    }
+}
+
+/// Leaf view that isolates the 1 Hz elapsed timer so WorkspaceView does not re-render every second.
+private struct WorkspaceRecordingStatus<Dot: View>: View {
+    let model: AppModel
+    let paused: Bool
+    @ViewBuilder let heroDot: (BreathingRecordingDot) -> Dot
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let timer = elapsedTimestamp(model.recordingElapsedSec)
+        HStack(spacing: 8) {
+            heroDot(BreathingRecordingDot(diameter: 8, paused: paused))
+            Text(timer)
+                .font(.system(size: 13, weight: .semibold).monospacedDigit())
+                .foregroundStyle(ListenTokens.inkPrimary)
+                .fixedSize()
+                .contentTransition(reduceMotion ? .identity : .numericText())
+                .animation(ListenMotion.animation(ListenMotion.timer, reduceMotion: reduceMotion), value: timer)
+            RecordingWaveform(model: model)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(paused ? "Paused" : "Recording")
+        .accessibilityValue(Text(timer))
     }
 }
 

@@ -183,7 +183,7 @@ public actor ArchiveTranscriber {
     private func transcribe(_ pcm: Data, from offset: Int, track: AudioTrack, directory: URL) async throws -> STTResult {
         let url = directory.appendingPathComponent(".stt-\(UUID().uuidString).wav")
         defer { try? FileManager.default.removeItem(at: url) }
-        try DurableFile.replace(url, with: WavChunkWriter.header(dataBytes: UInt32(pcm.count)) + pcm)
+        try DurableFile.writeEphemeral(url, bytes: WavChunkWriter.header(dataBytes: UInt32(pcm.count)) + pcm)
         let result = try await dispatcher.transcribe(wavURL: url, track: track, captureMode: meeting.captureMode,
                                                      privacyMode: meeting.privacyMode)
         let start = Double(offset) / Double(Self.bytesPerSecond)

@@ -75,7 +75,7 @@ struct ListenApp: App {
         MenuBarExtra {
             ListenMenu(model: model)
         } label: {
-            menuLabel
+            ListenMenuBarLabel(model: model)
                 .help("Open Listen recording and dictation controls")
         }
 
@@ -83,34 +83,73 @@ struct ListenApp: App {
             SettingsView(model: model)
         }
     }
+}
 
-    private var menuLabel: some View {
+/// Leaf view that isolates the 1 Hz menu bar timer and draws the status icon directly via AppKit
+/// without spinning up a SwiftUI ImageRenderer graph every second.
+@MainActor
+private struct ListenMenuBarLabel: View {
+    let model: AppModel
+
+    var body: some View {
         let activelyRecording = model.recordingMeetingID != nil && !model.isPaused
-        let elapsed = elapsedTimestamp(model.recordingElapsedSec)
+        let elapsed = activelyRecording ? elapsedTimestamp(model.recordingElapsedSec) : nil
         let privateRecording = model.recordingPrivacyMode
         let pausedStatus = privateRecording ? "Listen private recording paused" : "Listen recording paused"
         let accessibilityLabel = activelyRecording
-            ? (privateRecording ? "Listen is recording privately, \(elapsed)" : "Listen is recording, \(elapsed)")
+            ? (privateRecording ? "Listen is recording privately, \(elapsed ?? "")"
+                                : "Listen is recording, \(elapsed ?? "")")
             : model.dictationStatus ?? (model.isPaused ? pausedStatus : "Listen")
         let icon = activelyRecording || (model.isPaused && privateRecording && model.dictationStatus == nil)
-            ? recordingMenuIcon(elapsed: activelyRecording ? elapsed : nil, isPrivate: privateRecording)
+            ? Self.recordingMenuIcon(elapsed: elapsed, isPrivate: privateRecording)
             : Image(systemName: menuIcon)
         return icon
             .accessibilityLabel(accessibilityLabel)
     }
 
-    private func recordingMenuIcon(elapsed: String?, isPrivate: Bool) -> Image {
-        // Use a single image so the native status item displays both the symbol and the timer.
-        let symbol = elapsed == nil ? "pause.circle.fill" : "record.circle.fill"
-        let renderer = ImageRenderer(content: HStack(spacing: 4) {
-            Image(systemName: symbol)
-            if isPrivate { Image(systemName: "lock.fill").font(.system(size: 9, weight: .medium)) }
-            if let elapsed { Text(elapsed).monospacedDigit() }
+    private static func recordingMenuIcon(elapsed: String?, isPrivate: Bool) -> Image {
+        let symbolName = elapsed == nil ? "pause.circle.fill" : "record.circle.fill"
+        let mainConfig = NSImage.SymbolConfiguration(pointSize: 13, weight: .regular)
+        guard let mainSymbol = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
+            .withSymbolConfiguration(mainConfig) else {
+            return Image(systemName: isPrivate ? "lock.fill" : symbolName)
         }
-        .font(.system(size: 13))
-        .foregroundStyle(.black))
-        renderer.scale = 2
-        guard let image = renderer.nsImage else { return Image(systemName: isPrivate ? "lock.fill" : symbol) }
+        let lockSymbol = isPrivate
+            ? NSImage(systemSymbolName: "lock.fill", accessibilityDescription: nil)?
+                .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 9, weight: .medium))
+            : nil
+        let textAttributes: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .regular),
+            .foregroundColor: NSColor.black,
+        ]
+        let attrText = elapsed.map { NSAttributedString(string: $0, attributes: textAttributes) }
+        let textSize = attrText?.size() ?? .zero
+        let spacing: CGFloat = 4
+        var width = mainSymbol.size.width
+        if let lockSymbol { width += spacing + lockSymbol.size.width }
+        if textSize.width > 0 { width += spacing + ceil(textSize.width) }
+        let height = max(mainSymbol.size.height, lockSymbol?.size.height ?? 0, ceil(textSize.height), 16)
+        let size = NSSize(width: ceil(width), height: ceil(height))
+
+        let image = NSImage(size: size, flipped: false) { _ in
+            var x: CGFloat = 0
+            let mainRect = NSRect(x: x, y: (size.height - mainSymbol.size.height) / 2,
+                                  width: mainSymbol.size.width, height: mainSymbol.size.height)
+            mainSymbol.draw(in: mainRect, from: .zero, operation: .sourceOver, fraction: 1)
+            x += mainSymbol.size.width
+            if let lockSymbol {
+                x += spacing
+                let lockRect = NSRect(x: x, y: (size.height - lockSymbol.size.height) / 2,
+                                      width: lockSymbol.size.width, height: lockSymbol.size.height)
+                lockSymbol.draw(in: lockRect, from: .zero, operation: .sourceOver, fraction: 1)
+                x += lockSymbol.size.width
+            }
+            if let attrText {
+                x += spacing
+                attrText.draw(at: NSPoint(x: x, y: (size.height - textSize.height) / 2))
+            }
+            return true
+        }
         image.isTemplate = true
         return Image(nsImage: image)
     }
