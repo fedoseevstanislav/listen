@@ -16,15 +16,31 @@ public struct DiarizationResult: Sendable {
     public typealias Embedding = (vector: [Float], durationSec: Double)
     public let segments: [DiarizedSegment]
     public let clusterEmbeddings: [String: Embedding]
+    /// Optional separate embeddings (e.g. WeSpeaker 256-d) used for cross-chunk stitching while
+    /// keeping `clusterEmbeddings` in the voiceprint store's embedding space (CAM++ 192-d).
+    public let stitchEmbeddings: [String: Embedding]?
+    /// When set (incremental live mode), only turns ending within this timestamp are resolved.
+    public let coveredUntilSec: Double?
 
-    public init(segments: [DiarizedSegment], clusterEmbeddings: [String: Embedding] = [:]) {
+    public init(segments: [DiarizedSegment], clusterEmbeddings: [String: Embedding] = [:],
+                stitchEmbeddings: [String: Embedding]? = nil, coveredUntilSec: Double? = nil) {
         self.segments = segments
         self.clusterEmbeddings = clusterEmbeddings
+        self.stitchEmbeddings = stitchEmbeddings
+        self.coveredUntilSec = coveredUntilSec
     }
 }
 
 public protocol DiarizationProvider: Sendable {
     func diarize(wavURL: URL, track: AudioTrack) async throws -> DiarizationResult
+}
+
+public protocol IncrementalDiarizationProvider: DiarizationProvider {
+    func diarizeLiveChunk(meetingID: MeetingID, track: AudioTrack, availableDurationSec: Double,
+                          turnRanges: [(startSec: Double, endSec: Double)], startingAt: Double?,
+                          readSamples: @Sendable (Double, Double) throws -> [Float]) async throws
+        -> LiveDiarizationUpdate
+    func endLiveSession(meetingID: MeetingID) async
 }
 
 public protocol ZoomSpeakerHintProviding: Sendable {
@@ -66,6 +82,12 @@ public struct HybridSpeakerResolver: Sendable {
                                          zoomHints: zoomHints, threshold: threshold)
     }
 
+    public func endLiveSession(for id: MeetingID) async {
+        if let incremental = diarizer as? any IncrementalDiarizationProvider {
+            await incremental.endLiveSession(meetingID: id)
+        }
+    }
+
     @concurrent
     public func resolveLiveAndApply(to id: MeetingID, privacyMode: Bool, paths: StoragePaths,
                                     attendeeHints: [String], zoomHints: [String]?,
@@ -76,6 +98,52 @@ public struct HybridSpeakerResolver: Sendable {
         let turns = Self.turns(in: meeting, startingAt: startingAt)
         guard !turns.isEmpty else { return nil }
         let directory = try paths.validatedDirectory(paths.audioDirectory(id: id))
+
+        if let incremental = diarizer as? any IncrementalDiarizationProvider {
+            var precomputed: [AudioTrack: DiarizationResult] = [:]
+            var pendingTracks: Set<AudioTrack> = []
+            var failedTracks: Set<AudioTrack> = []
+            for (track, filename) in [(AudioTrack.mic, WavChunkWriter.Track.mic), (.system, .system)]
+                where meeting.manifest.captureMode.needsDiarization(on: track) {
+                let trackTurns = turns.filter { $0.track == track }
+                guard !trackTurns.isEmpty else { continue }
+                try Task.checkCancellation()
+                guard let wav = try FlushedWAV(directory.appendingPathComponent(filename.rawValue)),
+                      wav.byteCount >= 2 * FlushedWAV.bytesPerSecond else {
+                    pendingTracks.insert(track)
+                    continue
+                }
+                let availableSec = Double(wav.byteCount) / Double(FlushedWAV.bytesPerSecond)
+                let ranges = trackTurns.map { ($0.startSec, $0.endSec) }
+                do {
+                    let update = try await incremental.diarizeLiveChunk(
+                        meetingID: id, track: track, availableDurationSec: availableSec,
+                        turnRanges: ranges, startingAt: startingAt
+                    ) { fromSec, toSec in
+                        try wav.readSamples(fromSec: fromSec, toSec: toSec)
+                    }
+                    if let result = update.result {
+                        precomputed[track] = result
+                    }
+                    if update.hasPendingAudio || update.result == nil {
+                        pendingTracks.insert(track)
+                    }
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    try Task.checkCancellation()
+                    failedTracks.insert(track)
+                }
+            }
+            let result = try await resolveAndApply(meeting, turns: turns, tracks: [:],
+                                                   precomputed: precomputed,
+                                                   precomputedSkipped: pendingTracks,
+                                                   precomputedFailed: failedTracks,
+                                                   attendeeHints: attendeeHints, zoomHints: zoomHints,
+                                                   threshold: threshold)
+            return (result.meeting, result.resolution, meeting.liveTranscriptSequence)
+        }
+
         var snapshots: [AudioTrack: URL] = [:]
         defer {
             for url in snapshots.values { try? FileManager.default.removeItem(at: url) }
@@ -100,11 +168,18 @@ public struct HybridSpeakerResolver: Sendable {
     }
 
     private func resolveAndApply(_ meeting: MeetingDetails, turns: [TranscriptTurn], tracks: [AudioTrack: URL],
+                                 precomputed: [AudioTrack: DiarizationResult] = [:],
+                                 precomputedSkipped: Set<AudioTrack> = [],
+                                 precomputedFailed: Set<AudioTrack> = [],
                                  attendeeHints: [String],
                                  zoomHints: [String]?, threshold: Double)
         async throws -> (meeting: MeetingDetails, resolution: Resolution) {
-        let resolution = try await resolve(mode: meeting.manifest.captureMode, tracks: tracks, turns: turns,
-                                           attendeeHints: attendeeHints, zoomHints: zoomHints, threshold: threshold)
+        let resolution = try await resolve(mode: meeting.manifest.captureMode, tracks: tracks,
+                                           precomputed: precomputed,
+                                           precomputedSkipped: precomputedSkipped,
+                                           precomputedFailed: precomputedFailed,
+                                           turns: turns, attendeeHints: attendeeHints,
+                                           zoomHints: zoomHints, threshold: threshold)
         try Task.checkCancellation()
         let updated = try await meetings.applyResolvedSpeakers(resolution.replacements, to: meeting.manifest.meetingID,
             privacyMode: meeting.manifest.privacyMode, basedOn: turns)
@@ -114,12 +189,23 @@ public struct HybridSpeakerResolver: Sendable {
     public func resolve(mode: CaptureMode, tracks: [AudioTrack: URL], turns: [TranscriptTurn],
                         attendeeHints: [String] = [], zoomHints: [String]? = nil,
                         threshold: Double = VoiceprintStore.defaultMatchThreshold) async throws -> Resolution {
+        try await resolve(mode: mode, tracks: tracks, precomputed: [:], precomputedSkipped: [],
+                          precomputedFailed: [], turns: turns, attendeeHints: attendeeHints,
+                          zoomHints: zoomHints, threshold: threshold)
+    }
+
+    private func resolve(mode: CaptureMode, tracks: [AudioTrack: URL],
+                         precomputed: [AudioTrack: DiarizationResult],
+                         precomputedSkipped: Set<AudioTrack>,
+                         precomputedFailed: Set<AudioTrack>,
+                         turns: [TranscriptTurn], attendeeHints: [String] = [], zoomHints: [String]? = nil,
+                         threshold: Double = VoiceprintStore.defaultMatchThreshold) async throws -> Resolution {
         var assignments: [String: (name: String, source: SpeakerSource)] = [:]
         var embeddings: [String: DiarizationResult.Embedding] = [:]
         var piecesByTurnID: [String: [(TranscriptTurn, String)]] = [:]
         var unresolvedSystemClusters: Set<String> = []
-        var failedTracks: Set<AudioTrack> = []
-        var skippedTracks: Set<AudioTrack> = []
+        var failedTracks: Set<AudioTrack> = precomputedFailed
+        var skippedTracks: Set<AudioTrack> = precomputedSkipped
         for track in [AudioTrack.mic, .system] where mode.permits(track) {
             try Task.checkCancellation()
             let trackTurns = turns.filter { $0.track == track }
@@ -130,18 +216,23 @@ public struct HybridSpeakerResolver: Sendable {
                 for turn in trackTurns { piecesByTurnID[turn.turnID] = [(turn, key)] }
                 continue
             }
-            guard let url = tracks[track] else {
-                skippedTracks.insert(track)
-                continue
-            }
             let result: DiarizationResult
-            do {
-                result = try await diarizer.diarize(wavURL: url, track: track)
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                try Task.checkCancellation()
-                failedTracks.insert(track)
+            if let existing = precomputed[track] {
+                result = existing
+            } else if precomputedFailed.contains(track) || precomputedSkipped.contains(track) {
+                continue
+            } else if let url = tracks[track] {
+                do {
+                    result = try await diarizer.diarize(wavURL: url, track: track)
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    try Task.checkCancellation()
+                    failedTracks.insert(track)
+                    continue
+                }
+            } else {
+                skippedTracks.insert(track)
                 continue
             }
             try Task.checkCancellation()
@@ -163,6 +254,9 @@ public struct HybridSpeakerResolver: Sendable {
             let orderedTurns = trackTurns.sorted { $0.startSec < $1.startSec }
             var cursor = 0
             for turn in orderedTurns {
+                if let coveredUntil = result.coveredUntilSec, turn.endSec > coveredUntil + 0.05 {
+                    continue
+                }
                 while cursor < segments.count && segments[cursor].endSec <= turn.startSec { cursor += 1 }
                 var end = cursor
                 while end < segments.count && segments[end].startSec < turn.endSec { end += 1 }

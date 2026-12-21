@@ -285,7 +285,10 @@ public final class CallDetector {
         // Window titles and muted Zoom windows can change without a CoreAudio event.
         windowRefreshTask = Task { [weak self] in
             while !Task.isCancelled {
-                do { try await Task.sleep(for: .seconds(2), tolerance: .milliseconds(250)) } catch { return }
+                let active = self?.activeCall != nil
+                let interval: Duration = active ? .seconds(2) : .seconds(6)
+                let tolerance: Duration = active ? .milliseconds(250) : .seconds(1)
+                do { try await Task.sleep(for: interval, tolerance: tolerance) } catch { return }
                 guard !Task.isCancelled, let self else { return }
                 let browserActive = self.activeCall.map { ConferenceCallCatalog.isBrowser($0.bundleID) } ?? false
                 if browserActive || self.activeCall?.appName == "Zoom" || !Self.runningZoomApplications().isEmpty {

@@ -182,6 +182,26 @@ struct FlushedWAV {
         return pcm
     }
 
+    /// Reads `[fromSec, toSec)` directly from the flushed 16 kHz mono Int16 PCM stream into `[-1, 1]` floats.
+    func readSamples(fromSec: Double, toSec: Double) throws -> [Float] {
+        let clampedStart = max(0, fromSec)
+        let clampedEnd = max(clampedStart, toSec)
+        let startByte = min(byteCount, Int((clampedStart * Double(Self.bytesPerSecond)).rounded(.down)) & ~1)
+        let endByte = min(byteCount, Int((clampedEnd * Double(Self.bytesPerSecond)).rounded(.up)) & ~1)
+        let count = endByte - startByte
+        guard count > 0 else { return [] }
+        let pcm = try read(from: startByte, count: count)
+        let sampleCount = count / 2
+        var samples = [Float](repeating: 0, count: sampleCount)
+        pcm.withUnsafeBytes { raw in
+            for i in 0..<sampleCount {
+                let sample = Int16(littleEndian: raw.loadUnaligned(fromByteOffset: i * 2, as: Int16.self))
+                samples[i] = Float(sample) / 32_768.0
+            }
+        }
+        return samples
+    }
+
     func writeSnapshot(to url: URL) throws {
         let descriptor = try DurableFile.openExclusive(url)
         defer { close(descriptor) }
