@@ -1380,7 +1380,10 @@ final class AppModel: ObservableObject {
         _ = callEndMonitor.update(activeCall: call, at: Date())
         callEndTask = Task { [weak self] in
             while !Task.isCancelled {
-                do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                let fastPoll = self.map { $0.callEndCountdown != nil || $0.callEndMonitor.isAwaitingEnd } ?? false
+                let interval: Duration = fastPoll ? .seconds(1) : .seconds(3)
+                let tolerance: Duration = fastPoll ? .milliseconds(100) : .milliseconds(500)
+                do { try await Task.sleep(for: interval, tolerance: tolerance) } catch { return }
                 guard !Task.isCancelled, let self else { return }
                 guard self.recordingMeetingID == id else {
                     self.stopCallEndMonitoring()
@@ -1457,19 +1460,24 @@ final class AppModel: ObservableObject {
                     return
                 }
                 if self.captureState != state { self.captureState = state }
+                let showingWaveform = (self.workspaceWindow?.isVisible == true) || self.meetingOverlay.isVisible
                 if !self.isPaused {
-                    let nextBars = self.recordingWaveMeter.push(meterLevel: max(levels.mic, levels.system))
-                    let nextLevel = self.recordingWaveMeter.currentLevel
-                    if Self.waveformChanged(self.recordingWaveformLevels, nextBars) {
-                        self.recordingWaveformLevels = nextBars
-                    }
-                    if abs(self.recordingWaveLevel - nextLevel) >= 0.005 || (nextLevel == 0 && self.recordingWaveLevel != 0) {
-                        self.recordingWaveLevel = nextLevel
+                    if showingWaveform {
+                        let nextBars = self.recordingWaveMeter.push(meterLevel: max(levels.mic, levels.system))
+                        let nextLevel = self.recordingWaveMeter.currentLevel
+                        if Self.waveformChanged(self.recordingWaveformLevels, nextBars) {
+                            self.recordingWaveformLevels = nextBars
+                        }
+                        if abs(self.recordingWaveLevel - nextLevel) >= 0.005 || (nextLevel == 0 && self.recordingWaveLevel != 0) {
+                            self.recordingWaveLevel = nextLevel
+                        }
                     }
                     let elapsed = self.elapsedRecordingTime().rounded(.down)
                     if self.recordingElapsedSec != elapsed { self.recordingElapsedSec = elapsed }
                 }
-                do { try await Task.sleep(for: .milliseconds(150), tolerance: .milliseconds(25)) } catch { return }
+                let sleepDuration: Duration = showingWaveform ? .milliseconds(200) : .seconds(1)
+                let sleepTolerance: Duration = showingWaveform ? .milliseconds(30) : .milliseconds(100)
+                do { try await Task.sleep(for: sleepDuration, tolerance: sleepTolerance) } catch { return }
             }
         }
     }
@@ -2856,10 +2864,12 @@ final class AppModel: ObservableObject {
             let livePauseMessage = document.manifest.privacyMode
                 ? "On-device transcription is unavailable. Listen is saving the private audio."
                 : "Live transcription paused. Listen will retry from the audio archive."
+            var addedTurns = false
             do {
                 let worker = try await transcriber.value
                 if !Task.isCancelled {
-                    _ = try await worker.transcribeAvailable()
+                    let turns = try await worker.transcribeAvailable()
+                    addedTurns = !turns.isEmpty
                     if self.error == livePauseMessage { self.error = nil }
                 }
             } catch {
@@ -2867,7 +2877,7 @@ final class AppModel: ObservableObject {
                     self.error = livePauseMessage
                 }
             }
-            if !Task.isCancelled { await refreshTranscript(document, store: store) }
+            if !Task.isCancelled && addedTurns { await refreshTranscript(document, store: store) }
         }
     }
 

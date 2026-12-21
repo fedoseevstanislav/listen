@@ -585,4 +585,20 @@ struct CalendarAndTriggerTests {
         #expect(monitor.update(activeCall: nil, at: now.addingTimeInterval(90)) == .none)
         #expect(monitor.update(activeCall: nil, at: now.addingTimeInterval(120)) == .none)
     }
+
+    @Test
+    func isAwaitingEndTracksGraceAndCountdownOnly() {
+        var monitor = CallEndMonitor(graceDuration: 5, countdownDuration: 5)
+        #expect(!monitor.isAwaitingEnd)
+        _ = monitor.update(activeCall: zoomCall, at: now)
+        #expect(!monitor.isAwaitingEnd)
+        _ = monitor.update(activeCall: nil, at: now.addingTimeInterval(1))
+        #expect(monitor.isAwaitingEnd)
+        _ = monitor.update(activeCall: zoomCall, at: now.addingTimeInterval(2))
+        #expect(!monitor.isAwaitingEnd)
+        _ = monitor.update(activeCall: nil, at: now.addingTimeInterval(3))
+        #expect(monitor.isAwaitingEnd)
+        monitor.suppressForCurrentRecording()
+        #expect(!monitor.isAwaitingEnd)
+    }
 }

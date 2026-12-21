@@ -101,6 +101,7 @@ public struct CallEndMonitor: Equatable, Sendable {
     public let genericCallArmDuration: TimeInterval
     public private(set) var observedCallApp: String?
     public private(set) var suppressed = false
+    public var isAwaitingEnd: Bool { endedSince != nil }
     private var endedSince: Date?
     private var genericCallSince: Date?
 
