@@ -368,7 +368,9 @@ public struct LiveDiarizationSession: Sendable {
         var overlapByLabel: [String: Double] = [:]
         for local in localSegments where local.startSec < commitFromSec {
             let localEnd = min(local.endSec, commitFromSec)
-            for existing in segments where existing.endSec > local.startSec && existing.startSec < localEnd {
+            for existing in segments.reversed() {
+                if existing.endSec <= local.startSec { break }
+                guard existing.startSec < localEnd else { continue }
                 let overlap = min(existing.endSec, localEnd) - max(existing.startSec, local.startSec)
                 if overlap > 0 {
                     overlapByLabel[existing.clusterLabel, default: 0] += overlap
