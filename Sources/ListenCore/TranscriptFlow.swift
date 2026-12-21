@@ -82,7 +82,7 @@ extension TranscriptTurn {
     }
 }
 
-public struct TranscriptParagraph: Identifiable, Sendable {
+public struct TranscriptParagraph: Identifiable, Equatable, Sendable {
     public let id: String
     public let speaker: String
     public let speakerGroup: String

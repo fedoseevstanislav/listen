@@ -231,20 +231,81 @@ struct RecordingWaveform: View {
         let offset = compact ? 1 : 0
         let color = model.recordingPrivacyMode ? ListenTokens.privacyIndigo : ListenTokens.recordCoral
         let levels = model.recordingWaveformLevels
-        return HStack(spacing: compact ? 2 : 2.5) {
-            ForEach(0..<count, id: \.self) { index in
-                let distance = abs(index - count / 2)
-                let envelope = 1 - Double(distance) * 0.18
-                let sample = model.isPaused ? 0
-                    : reduceMotion ? model.recordingWaveLevel * envelope : levels[index + offset]
-                Capsule(style: .continuous)
-                    .fill(color.opacity(sample >= 0.02 ? 0.88 : 0.28))
-                    .frame(width: compact ? 2 : 2.5, height: 3 + 12 * sample)
+        let samples: [Double] = (0..<count).map { index in
+            let distance = abs(index - count / 2)
+            let envelope = 1 - Double(distance) * 0.18
+            return model.isPaused ? 0
+                : reduceMotion ? model.recordingWaveLevel * envelope : levels[index + offset]
+        }
+        let barWidth: CGFloat = compact ? 2 : 2.5
+        let spacing: CGFloat = compact ? 2 : 2.5
+        let totalWidth = CGFloat(count) * barWidth + CGFloat(max(0, count - 1)) * spacing
+        return WaveformLayerView(
+            samples: samples,
+            color: color,
+            barWidth: barWidth,
+            spacing: spacing,
+            animate: !reduceMotion && !ProcessInfo.processInfo.isLowPowerModeEnabled
+        )
+        .frame(width: totalWidth, height: 15)
+        .accessibilityHidden(true)
+    }
+}
+
+/// Renders waveform bars directly on CALayers so bar-height interpolation runs on the compositor
+/// instead of triggering 60–120 Hz SwiftUI layout passes on the main thread.
+private struct WaveformLayerView: NSViewRepresentable {
+    let samples: [Double]
+    let color: Color
+    let barWidth: CGFloat
+    let spacing: CGFloat
+    let animate: Bool
+
+    final class ContainerView: NSView {
+        var barLayers: [CALayer] = []
+    }
+
+    func makeNSView(context: Context) -> ContainerView {
+        let view = ContainerView(frame: NSRect(x: 0, y: 0, width: 18, height: 15))
+        view.wantsLayer = true
+        updateBars(in: view, animate: false)
+        return view
+    }
+
+    func updateNSView(_ nsView: ContainerView, context: Context) {
+        updateBars(in: nsView, animate: animate)
+    }
+
+    private func updateBars(in view: ContainerView, animate: Bool) {
+        guard let root = view.layer else { return }
+        if view.barLayers.count != samples.count {
+            view.barLayers.forEach { $0.removeFromSuperlayer() }
+            view.barLayers = (0..<samples.count).map { _ in
+                let layer = CALayer()
+                layer.cornerRadius = barWidth / 2
+                root.addSublayer(layer)
+                return layer
             }
         }
-        .frame(height: 15)
-        .animation(ListenMotion.animation(ListenMotion.meter, reduceMotion: reduceMotion), value: levels)
-        .accessibilityHidden(true)
+        let baseColor = NSColor(color)
+        let containerHeight: CGFloat = 15
+        CATransaction.begin()
+        if animate {
+            CATransaction.setAnimationDuration(0.14)
+            CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
+        } else {
+            CATransaction.setDisableActions(true)
+        }
+        for (index, sample) in samples.enumerated() {
+            let layer = view.barLayers[index]
+            let height = max(3, min(15, 3 + 12 * CGFloat(sample)))
+            let x = CGFloat(index) * (barWidth + spacing) + barWidth / 2
+            layer.position = CGPoint(x: x, y: containerHeight / 2)
+            layer.bounds = CGRect(x: 0, y: 0, width: barWidth, height: height)
+            layer.cornerRadius = barWidth / 2
+            layer.backgroundColor = baseColor.withAlphaComponent(sample >= 0.02 ? 0.88 : 0.28).cgColor
+        }
+        CATransaction.commit()
     }
 }
 

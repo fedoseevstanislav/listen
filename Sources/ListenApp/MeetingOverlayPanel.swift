@@ -74,6 +74,8 @@ final class MeetingOverlayController: NSObject, NSWindowDelegate {
     private var isDragging = false
     private var currentPrivacyMode = false
 
+    var isVisible: Bool { panel?.isVisible == true }
+
     func sync(with model: AppModel) {
         let next = MeetingOverlayDisplayMode(model: model)
         let previous = presentation.mode
@@ -577,7 +579,6 @@ private struct OverlayRecordingReadout: View {
     let model: AppModel
     let isPaused: Bool
     let isPrivate: Bool
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let elapsed = elapsedTimestamp(model.recordingElapsedSec)
@@ -603,8 +604,6 @@ private struct OverlayRecordingReadout: View {
                 .foregroundStyle(isPaused ? ListenTokens.inkSecondary : ListenTokens.inkPrimary)
                 .lineLimit(1)
                 .fixedSize()
-                .contentTransition(reduceMotion ? .identity : .numericText())
-                .animation(ListenMotion.animation(ListenMotion.timer, reduceMotion: reduceMotion), value: elapsed)
         }
         .accessibilityElement(children: .ignore)
         .accessibilityAddTraits(.isButton)
