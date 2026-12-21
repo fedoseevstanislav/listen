@@ -39,7 +39,8 @@ public actor FluidAudioDiarizer: IncrementalDiarizationProvider {
     ) async throws -> LiveDiarizationUpdate {
         try await withExclusiveAccess {
             let key = SessionKey(meetingID: meetingID, track: track)
-            var session = liveSessions[key] ?? LiveDiarizationSession(startingAt: startingAt ?? 0)
+            var session = liveSessions.removeValue(forKey: key) ?? LiveDiarizationSession(startingAt: startingAt ?? 0)
+            defer { liveSessions[key] = session }
             let maxWindowsPerPass = 4
             var windowsProcessed = 0
             var hasPending = false
@@ -54,7 +55,6 @@ public actor FluidAudioDiarizer: IncrementalDiarizationProvider {
                 let chunkResult = samples.isEmpty ? ListenCore.DiarizationResult(segments: [])
                     : try await diarizeSamples(samples, includeStitchEmbeddings: true)
                 _ = session.ingest(window: window, chunkResult: chunkResult)
-                liveSessions[key] = session
                 windowsProcessed += 1
             }
 
@@ -126,7 +126,7 @@ public actor FluidAudioDiarizer: IncrementalDiarizationProvider {
             }
         }
         return .init(segments: segments, clusterEmbeddings: embeddings,
-                     stitchEmbeddings: includeStitchEmbeddings && !stitchEmbeddings.isEmpty ? stitchEmbeddings : nil)
+                     stitchEmbeddings: includeStitchEmbeddings ? stitchEmbeddings : nil)
     }
 
     private func loadManager() async throws -> PreparedManager {

@@ -315,5 +315,18 @@ struct LiveDiarizationSessionTests {
         #expect(r1.clusterEmbeddings.count == 2)
         #expect(r1.clusterEmbeddings["S1"]?.vector.count == 192)
         #expect(r1.clusterEmbeddings["S2"]?.vector.count == 192)
+
+        // Chunk 2: WeSpeaker missing for this chunk (empty stitchEmbeddings); CAM++ fallback still matches S1 without
+        // corrupting 256-d stitch centroids or spawning a duplicate speaker.
+        let r2 = session.ingest(
+            window: LiveDiarizationWindow(windowStartSec: 10, commitFromSec: 20, windowEndSec: 65),
+            chunkResult: DiarizationResult(
+                segments: [.init(startSec: 10, endSec: 55, clusterLabel: "A")],
+                clusterEmbeddings: ["A": (vpA, 45)],
+                stitchEmbeddings: [:]
+            )
+        )
+        #expect(r2.clusterEmbeddings.count == 2)
+        #expect(r2.segments.last?.clusterLabel == "S1")
     }
 }

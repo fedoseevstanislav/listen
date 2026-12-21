@@ -79,7 +79,7 @@ public struct LiveDiarizationSession: Sendable {
 
     private struct GlobalCluster: Sendable {
         let label: String
-        var centroid: [Float]
+        var centroid: [Float]?
         var centroidWeightSec: Double
         var voiceprintCentroid: [Float]?
         var voiceprintWeightSec: Double
@@ -157,10 +157,13 @@ public struct LiveDiarizationSession: Sendable {
             }
         }
 
-        let matchEmbeddings = chunkResult.stitchEmbeddings ?? chunkResult.clusterEmbeddings
-        let embeddedLocals = matchEmbeddings.keys.sorted { lhs, rhs in
-            let lDur = matchEmbeddings[lhs]?.durationSec ?? 0
-            let rDur = matchEmbeddings[rhs]?.durationSec ?? 0
+        // Combine stitch embeddings (e.g. WeSpeaker 256-d) and voiceprint embeddings (CAM++ 192-d)
+        // without ever mixing dimensions across clusters.
+        let stitchMap = chunkResult.stitchEmbeddings
+        let allEmbeddedKeys = Set(chunkResult.clusterEmbeddings.keys).union(stitchMap?.keys ?? [])
+        let embeddedLocals = allEmbeddedKeys.sorted { lhs, rhs in
+            let lDur = stitchMap?[lhs]?.durationSec ?? chunkResult.clusterEmbeddings[lhs]?.durationSec ?? 0
+            let rDur = stitchMap?[rhs]?.durationSec ?? chunkResult.clusterEmbeddings[rhs]?.durationSec ?? 0
             if lDur != rDur { return lDur > rDur }
             let lStart = segmentsByLocal[lhs]?.first?.startSec ?? .greatestFiniteMagnitude
             let rStart = segmentsByLocal[rhs]?.first?.startSec ?? .greatestFiniteMagnitude
@@ -168,16 +171,28 @@ public struct LiveDiarizationSession: Sendable {
             return lhs < rhs
         }
 
+        func pairSimilarity(local: String, global: GlobalCluster) -> Float {
+            if let sVec = stitchMap?[local]?.vector, let sUnit = Self.normalize(sVec),
+               let gCent = global.centroid, gCent.count == sUnit.count {
+                return Self.cosine(sUnit, gCent)
+            }
+            if let vpVec = chunkResult.clusterEmbeddings[local]?.vector, let vpUnit = Self.normalize(vpVec) {
+                if let gVP = global.voiceprintCentroid, gVP.count == vpUnit.count {
+                    return Self.cosine(vpUnit, gVP)
+                }
+                if stitchMap == nil, let gCent = global.centroid, gCent.count == vpUnit.count {
+                    return Self.cosine(vpUnit, gCent)
+                }
+            }
+            return -1
+        }
+
         var localToGlobal: [String: Int] = [:]
         let priorGlobalCount = clusters.count
 
         if !embeddedLocals.isEmpty && priorGlobalCount > 0 {
-            let similarity = embeddedLocals.map { local -> [Float] in
-                guard let vec = matchEmbeddings[local]?.vector,
-                      let unit = Self.normalize(vec) else {
-                    return Array(repeating: -1, count: priorGlobalCount)
-                }
-                return clusters.map { Self.cosine(unit, $0.centroid) }
+            let similarity = embeddedLocals.map { local in
+                clusters.map { pairSimilarity(local: local, global: $0) }
             }
 
             // 1. Optimal 1-to-1 matching between local chunk clusters and existing global clusters.
@@ -202,12 +217,17 @@ public struct LiveDiarizationSession: Sendable {
 
         // 3. Create new global clusters for unmatched embedded locals (merging near-duplicate locals first).
         for local in embeddedLocals where localToGlobal[local] == nil {
-            guard let embedding = matchEmbeddings[local],
-                  let unit = Self.normalize(embedding.vector) else { continue }
+            let stitchEmb = stitchMap?[local]
+            let vpEmb = chunkResult.clusterEmbeddings[local]
+            let stitchUnit = stitchEmb.flatMap { Self.normalize($0.vector) }
+            let vpUnit = vpEmb.flatMap { Self.normalize($0.vector) }
+            let primaryUnit = stitchMap != nil ? stitchUnit : vpUnit
+            guard primaryUnit != nil || vpUnit != nil else { continue }
+
             // Check against newly created clusters from this same chunk to prevent intra-chunk over-split.
             if let existing = clusters.enumerated().max(by: {
-                Self.cosine(unit, $0.element.centroid) < Self.cosine(unit, $1.element.centroid)
-            }), Self.cosine(unit, existing.element.centroid) >= config.mergeThreshold {
+                pairSimilarity(local: local, global: $0.element) < pairSimilarity(local: local, global: $1.element)
+            }), pairSimilarity(local: local, global: existing.element) >= config.mergeThreshold {
                 localToGlobal[local] = existing.offset
                 if existing.offset >= priorGlobalCount {
                     clusters[existing.offset].totalDurationSec += max(0, committedDurationByLocal[local] ?? 0)
@@ -218,13 +238,13 @@ public struct LiveDiarizationSession: Sendable {
             let label = "S\(nextClusterNumber)"
             nextClusterNumber += 1
             let initialDuration = max(0, committedDurationByLocal[local] ?? 0)
-            let initialWeight = min(config.maxCentroidWeightSec, max(1.0, embedding.durationSec))
-            let vp = chunkResult.clusterEmbeddings[local].flatMap { Self.normalize($0.vector) }
-            let vpWeight = vp == nil ? 0 : min(config.maxCentroidWeightSec,
-                                               max(1.0, chunkResult.clusterEmbeddings[local]?.durationSec ?? 0))
-            clusters.append(GlobalCluster(label: label, centroid: unit,
-                                          centroidWeightSec: initialWeight,
-                                          voiceprintCentroid: vp,
+            let stitchWeight = primaryUnit == nil ? 0
+                : min(config.maxCentroidWeightSec, max(1.0, (stitchEmb ?? vpEmb)?.durationSec ?? 1.0))
+            let vpWeight = vpUnit == nil ? 0
+                : min(config.maxCentroidWeightSec, max(1.0, vpEmb?.durationSec ?? 1.0))
+            clusters.append(GlobalCluster(label: label, centroid: primaryUnit,
+                                          centroidWeightSec: stitchWeight,
+                                          voiceprintCentroid: vpUnit,
                                           voiceprintWeightSec: vpWeight,
                                           totalDurationSec: initialDuration))
             localToGlobal[local] = index
@@ -232,41 +252,48 @@ public struct LiveDiarizationSession: Sendable {
 
         // 4. Update centroids (high-confidence clean clips only) and committed speech durations.
         for local in embeddedLocals {
-            guard let globalIdx = localToGlobal[local], globalIdx < priorGlobalCount,
-                  let embedding = matchEmbeddings[local],
-                  let unit = Self.normalize(embedding.vector) else { continue }
+            guard let globalIdx = localToGlobal[local], globalIdx < priorGlobalCount else { continue }
+            let stitchEmb = stitchMap?[local]
+            let vpEmb = chunkResult.clusterEmbeddings[local]
+            let durationSec = stitchEmb?.durationSec ?? vpEmb?.durationSec ?? 0
             let addedSpeech = max(0, committedDurationByLocal[local] ?? 0)
             clusters[globalIdx].totalDurationSec += addedSpeech
-            let matchSim = Self.cosine(clusters[globalIdx].centroid, unit)
+            let matchSim = pairSimilarity(local: local, global: clusters[globalIdx])
             guard matchSim >= config.centroidUpdateThreshold,
-                  embedding.durationSec >= config.minCentroidUpdateDurationSec else { continue }
-            let sampleWeight = max(0, min(addedSpeech > 0 ? addedSpeech : embedding.durationSec, 15.0))
-            if sampleWeight > 0 {
-                let currentWeight = clusters[globalIdx].centroidWeightSec
-                let newWeight = min(config.maxCentroidWeightSec, currentWeight + sampleWeight)
-                let alpha = Float(sampleWeight / max(currentWeight + sampleWeight, 1e-6))
-                let blended = zip(clusters[globalIdx].centroid, unit).map { $0 * (1 - alpha) + $1 * alpha }
-                if let normalized = Self.normalize(blended) {
-                    clusters[globalIdx].centroid = normalized
-                }
-                clusters[globalIdx].centroidWeightSec = newWeight
+                  durationSec >= config.minCentroidUpdateDurationSec else { continue }
+            let sampleWeight = max(0, min(addedSpeech > 0 ? addedSpeech : durationSec, 15.0))
+            guard sampleWeight > 0 else { continue }
 
-                if let vpEmb = chunkResult.clusterEmbeddings[local],
-                   let vpUnit = Self.normalize(vpEmb.vector) {
-                    if let existingVP = clusters[globalIdx].voiceprintCentroid {
-                        let vpCurr = clusters[globalIdx].voiceprintWeightSec
-                        let vpNew = min(config.maxCentroidWeightSec, vpCurr + sampleWeight)
-                        let vpAlpha = Float(sampleWeight / max(vpCurr + sampleWeight, 1e-6))
-                        let vpBlended = zip(existingVP, vpUnit).map { $0 * (1 - vpAlpha) + $1 * vpAlpha }
-                        if let normVP = Self.normalize(vpBlended) {
-                            clusters[globalIdx].voiceprintCentroid = normVP
-                        }
-                        clusters[globalIdx].voiceprintWeightSec = vpNew
-                    } else {
-                        clusters[globalIdx].voiceprintCentroid = vpUnit
-                        clusters[globalIdx].voiceprintWeightSec = min(config.maxCentroidWeightSec,
-                                                                      max(1.0, vpEmb.durationSec))
+            let primaryEmb = stitchMap != nil ? stitchEmb : vpEmb
+            if let primaryEmb, let unit = Self.normalize(primaryEmb.vector) {
+                if let existing = clusters[globalIdx].centroid, existing.count == unit.count {
+                    let currentWeight = clusters[globalIdx].centroidWeightSec
+                    let newWeight = min(config.maxCentroidWeightSec, currentWeight + sampleWeight)
+                    let alpha = Float(sampleWeight / max(currentWeight + sampleWeight, 1e-6))
+                    let blended = zip(existing, unit).map { $0 * (1 - alpha) + $1 * alpha }
+                    if let normalized = Self.normalize(blended) {
+                        clusters[globalIdx].centroid = normalized
                     }
+                    clusters[globalIdx].centroidWeightSec = newWeight
+                } else if clusters[globalIdx].centroid == nil {
+                    clusters[globalIdx].centroid = unit
+                    clusters[globalIdx].centroidWeightSec = min(config.maxCentroidWeightSec, max(1.0, primaryEmb.durationSec))
+                }
+            }
+
+            if let vpEmb, let vpUnit = Self.normalize(vpEmb.vector) {
+                if let existingVP = clusters[globalIdx].voiceprintCentroid, existingVP.count == vpUnit.count {
+                    let vpCurr = clusters[globalIdx].voiceprintWeightSec
+                    let vpNew = min(config.maxCentroidWeightSec, vpCurr + sampleWeight)
+                    let vpAlpha = Float(sampleWeight / max(vpCurr + sampleWeight, 1e-6))
+                    let vpBlended = zip(existingVP, vpUnit).map { $0 * (1 - vpAlpha) + $1 * vpAlpha }
+                    if let normVP = Self.normalize(vpBlended) {
+                        clusters[globalIdx].voiceprintCentroid = normVP
+                    }
+                    clusters[globalIdx].voiceprintWeightSec = vpNew
+                } else if clusters[globalIdx].voiceprintCentroid == nil {
+                    clusters[globalIdx].voiceprintCentroid = vpUnit
+                    clusters[globalIdx].voiceprintWeightSec = min(config.maxCentroidWeightSec, max(1.0, vpEmb.durationSec))
                 }
             }
         }
@@ -330,6 +357,7 @@ public struct LiveDiarizationSession: Sendable {
     }
 
     private func overlapGlobalIndex(for localSegments: [DiarizedSegment], commitFromSec: Double) -> Int? {
+        guard Self.hasContinuousGap(localSegments, maxGap: 5.0) else { return nil }
         var overlapByLabel: [String: Double] = [:]
         for local in localSegments where local.startSec < commitFromSec {
             let localEnd = min(local.endSec, commitFromSec)
@@ -347,27 +375,42 @@ public struct LiveDiarizationSession: Sendable {
 
     private func nearestAssignedLabel(for localSegments: [DiarizedSegment], in chunkSegments: [DiarizedSegment],
                                       localToGlobal: [String: Int]) -> String? {
-        guard let target = localSegments.first else { return nil }
-        var bestLabel: String?
-        var bestGap = Double.greatestFiniteMagnitude
-        for seg in chunkSegments {
-            guard let idx = localToGlobal[seg.clusterLabel] else { continue }
-            let gap = seg.endSec <= target.startSec ? target.startSec - seg.endSec
-                : seg.startSec >= target.endSec ? seg.startSec - target.endSec : 0
-            if gap < bestGap {
-                bestGap = gap
-                bestLabel = clusters[idx].label
+        guard !localSegments.isEmpty, Self.hasContinuousGap(localSegments, maxGap: 5.0) else { return nil }
+        var votes: [String: Int] = [:]
+        for target in localSegments {
+            var bestLabel: String?
+            var bestGap = Double.greatestFiniteMagnitude
+            for seg in chunkSegments {
+                guard let idx = localToGlobal[seg.clusterLabel] else { continue }
+                let gap = seg.endSec <= target.startSec ? target.startSec - seg.endSec
+                    : seg.startSec >= target.endSec ? seg.startSec - target.endSec : 0
+                if gap < bestGap {
+                    bestGap = gap
+                    bestLabel = clusters[idx].label
+                }
             }
-        }
-        if let last = segments.last {
-            let gap = last.endSec <= target.startSec ? target.startSec - last.endSec
-                : last.startSec >= target.endSec ? last.startSec - target.endSec : 0
-            if gap < bestGap {
-                bestGap = gap
-                bestLabel = last.clusterLabel
+            if let last = segments.last {
+                let gap = last.endSec <= target.startSec ? target.startSec - last.endSec
+                    : last.startSec >= target.endSec ? last.startSec - target.endSec : 0
+                if gap < bestGap {
+                    bestGap = gap
+                    bestLabel = last.clusterLabel
+                }
             }
+            guard let label = bestLabel, bestGap <= 5.0 else { return nil }
+            votes[label, default: 0] += 1
         }
-        return bestGap <= 5.0 ? bestLabel : nil
+        return votes.max { lhs, rhs in
+            lhs.value == rhs.value ? lhs.key > rhs.key : lhs.value < rhs.value
+        }?.key
+    }
+
+    private static func hasContinuousGap(_ segments: [DiarizedSegment], maxGap: Double) -> Bool {
+        let sorted = segments.sorted { $0.startSec < $1.startSec }
+        for i in 1..<sorted.count {
+            if sorted[i].startSec - sorted[i - 1].endSec > maxGap { return false }
+        }
+        return true
     }
 
     private static func normalize(_ vector: [Float]) -> [Float]? {
