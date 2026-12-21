@@ -160,7 +160,8 @@ public struct LiveDiarizationSession: Sendable {
         // Combine stitch embeddings (e.g. WeSpeaker 256-d) and voiceprint embeddings (CAM++ 192-d)
         // without ever mixing dimensions across clusters.
         let stitchMap = chunkResult.stitchEmbeddings
-        let allEmbeddedKeys = Set(chunkResult.clusterEmbeddings.keys).union(stitchMap?.keys ?? [])
+        var allEmbeddedKeys = Set(chunkResult.clusterEmbeddings.keys)
+        if let stitchMap { allEmbeddedKeys.formUnion(stitchMap.keys) }
         let embeddedLocals = allEmbeddedKeys.sorted { lhs, rhs in
             let lDur = stitchMap?[lhs]?.durationSec ?? chunkResult.clusterEmbeddings[lhs]?.durationSec ?? 0
             let rDur = stitchMap?[rhs]?.durationSec ?? chunkResult.clusterEmbeddings[rhs]?.durationSec ?? 0
@@ -231,6 +232,12 @@ public struct LiveDiarizationSession: Sendable {
                 localToGlobal[local] = existing.offset
                 if existing.offset >= priorGlobalCount {
                     clusters[existing.offset].totalDurationSec += max(0, committedDurationByLocal[local] ?? 0)
+                    if clusters[existing.offset].voiceprintCentroid == nil, let vpUnit {
+                        clusters[existing.offset].voiceprintCentroid = vpUnit
+                        clusters[existing.offset].voiceprintWeightSec = min(
+                            config.maxCentroidWeightSec, max(1.0, vpEmb?.durationSec ?? 1.0)
+                        )
+                    }
                 }
                 continue
             }
