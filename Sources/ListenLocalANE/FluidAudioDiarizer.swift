@@ -52,7 +52,7 @@ public actor FluidAudioDiarizer: IncrementalDiarizationProvider {
 
                 let samples = try readSamples(window.windowStartSec, window.windowEndSec)
                 let chunkResult = samples.isEmpty ? ListenCore.DiarizationResult(segments: [])
-                    : try await diarizeSamples(samples)
+                    : try await diarizeSamples(samples, includeStitchEmbeddings: true)
                 _ = session.ingest(window: window, chunkResult: chunkResult)
                 liveSessions[key] = session
                 windowsProcessed += 1
@@ -86,11 +86,14 @@ public actor FluidAudioDiarizer: IncrementalDiarizationProvider {
         return try await body()
     }
 
-    private func diarizeSamples(_ samples: [Float]) async throws -> ListenCore.DiarizationResult {
+    private func diarizeSamples(_ samples: [Float], includeStitchEmbeddings: Bool = false) async throws
+        -> ListenCore.DiarizationResult {
         let manager = try await loadManager()
         try Task.checkCancellation()
-        let segments = try await manager.segments(from: samples)
+        let output = try await manager.process(samples: samples)
+        let segments = output.segments
         var embeddings: [String: ListenCore.DiarizationResult.Embedding] = [:]
+        var stitchEmbeddings: [String: ListenCore.DiarizationResult.Embedding] = [:]
         let minimumFrames = Int(16_000 * VoiceprintStore.minSpeechDuration)
         let maximumFrames = 160_000
         let audioDuration = Double(samples.count) / 16_000
@@ -108,16 +111,22 @@ public actor FluidAudioDiarizer: IncrementalDiarizationProvider {
                 if clipEnd > start { clip.append(contentsOf: samples[start..<clipEnd]) }
                 previousEnd = end
             }
+            let speechSec = Double(speechFrames) / 16_000
+            if includeStitchEmbeddings, speechFrames >= minimumFrames,
+               let ws = output.speakerDatabase[label], !ws.isEmpty {
+                stitchEmbeddings[label] = (ws, speechSec)
+            }
             guard clip.count >= minimumFrames else { continue }
             guard let campPlus = try? await loadEmbedder() else {
                 try Task.checkCancellation()
-                break
+                continue
             }
             if let raw = try? await campPlus.embed(audio: clip), let vector = VoiceprintStore.normalized(raw) {
-                embeddings[label] = (vector, Double(speechFrames) / 16_000)
+                embeddings[label] = (vector, speechSec)
             }
         }
-        return .init(segments: segments, clusterEmbeddings: embeddings)
+        return .init(segments: segments, clusterEmbeddings: embeddings,
+                     stitchEmbeddings: includeStitchEmbeddings && !stitchEmbeddings.isEmpty ? stitchEmbeddings : nil)
     }
 
     private func loadManager() async throws -> PreparedManager {
@@ -141,17 +150,19 @@ public actor FluidAudioDiarizer: IncrementalDiarizationProvider {
             return Self(manager: manager)
         }
 
-        func segments(from samples: [Float]) async throws -> [ListenCore.DiarizedSegment] {
+        func process(samples: [Float]) async throws
+            -> (segments: [ListenCore.DiarizedSegment], speakerDatabase: [String: [Float]]) {
             do {
                 let result = try await manager.process(audio: samples)
-                return result.segments.compactMap { segment -> ListenCore.DiarizedSegment? in
+                let segs = result.segments.compactMap { segment -> ListenCore.DiarizedSegment? in
                     let start = Double(segment.startTimeSeconds)
                     let end = Double(segment.endTimeSeconds)
                     guard start.isFinite, end.isFinite, start >= 0, end > start else { return nil }
                     return .init(startSec: start, endSec: end, clusterLabel: segment.speakerId)
                 }
+                return (segs, result.speakerDatabase ?? [:])
             } catch OfflineDiarizationError.noSpeechDetected {
-                return []
+                return ([], [:])
             }
         }
     }

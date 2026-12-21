@@ -241,26 +241,79 @@ struct LiveDiarizationSessionTests {
         let files = try FileManager.default.contentsOfDirectory(atPath: audioDir.path)
         #expect(!files.contains { $0.hasPrefix(".speakers-") })
 
-        // Append a turn beyond processedSec (10..15s) while total WAV is still 16s (< 30s incremental threshold).
+        // Append a turn straddling processedSec (9..15s) while total WAV is 16s (< 45s incremental threshold).
         let writer2 = try WavChunkWriter(paths: paths, id: id, track: .mic, appending: true)
         let sixSec = [Int16](repeating: 1_000, count: 6 * WavChunkWriter.sampleRate)
         try sixSec.withUnsafeBufferPointer { try writer2.append($0) }
         try writer2.close()
 
-        let turn2 = TranscriptTurn(startSec: 11, endSec: 15, track: .mic, speaker: "Me",
-                                   speakerSource: .trackDefault, text: "Waiting for next chunk")
+        let turn2 = TranscriptTurn(startSec: 9, endSec: 15, track: .mic, speaker: "Me",
+                                   speakerSource: .trackDefault, text: "Straddling turn waits for next chunk")
         try await store.appendTurn(turn2, to: id)
 
         let pass2 = try #require(try await resolver.resolveLiveAndApply(
             to: id, privacyMode: true, paths: paths, attendeeHints: [], zoomHints: [],
             threshold: VoiceprintStore.defaultMatchThreshold
         ))
-        // Still only 1 CoreML call — second chunk deferred until >= 30s new audio arrives; turn2 stays untouched.
+        // Still only 1 CoreML call — second chunk deferred until >= 45s new audio arrives; straddling turn2 stays untouched.
         #expect(await diarizer.calls.count == 1)
         #expect(pass2.resolution.skippedTracks.contains(.mic))
         #expect(pass2.meeting.turns.last?.speaker == "Me")
 
         await resolver.endLiveSession(for: id)
         #expect(await diarizer.endedMeetings == [id])
+    }
+
+    @Test
+    func intraChunkMergedClustersPreserveTotalDurationAndLongGapUnembeddedDoesNotMisattribute() {
+        var session = LiveDiarizationSession()
+        let vecA = Self.unitVector(primaryIndex: 4)
+        let vecANear = Self.unitVector(primaryIndex: 4, jitter: 0.15)
+
+        // Chunk 1 has two intra-chunk clusters of the same voice: both durations must sum into S1.
+        let r1 = session.ingest(
+            window: LiveDiarizationWindow(windowStartSec: 0, commitFromSec: 0, windowEndSec: 20),
+            chunkResult: DiarizationResult(
+                segments: [
+                    .init(startSec: 0, endSec: 10, clusterLabel: "A"),
+                    .init(startSec: 10.5, endSec: 20, clusterLabel: "B"),
+                ],
+                clusterEmbeddings: ["A": (vecA, 10), "B": (vecANear, 9.5)]
+            )
+        )
+        #expect(r1.clusterEmbeddings.count == 1)
+        #expect((r1.clusterEmbeddings["S1"]?.durationSec ?? 0) >= 19.4)
+
+        // Chunk 2 after a long silence gap (500..501s) with an unembedded fragment must NOT inherit S1 from t=20s.
+        let r2 = session.ingest(
+            window: LiveDiarizationWindow(windowStartSec: 490, commitFromSec: 500, windowEndSec: 545),
+            chunkResult: DiarizationResult(
+                segments: [.init(startSec: 10, endSec: 11, clusterLabel: "tiny")], // global 500..501
+                clusterEmbeddings: [:]
+            )
+        )
+        #expect(r2.segments.last?.clusterLabel != "S1")
+    }
+
+    @Test
+    func separateStitchEmbeddingsStitchWhilePreservingVoiceprintEmbeddingDimension() {
+        var session = LiveDiarizationSession()
+        var wsA = [Float](repeating: 0, count: 256); wsA[0] = 1
+        var wsB = [Float](repeating: 0, count: 256); wsB[1] = 1
+        let vpA = Self.unitVector(primaryIndex: 0)
+        let vpB = Self.unitVector(primaryIndex: 0, jitter: 0.2) // intentionally close in voiceprint space
+
+        let r1 = session.ingest(
+            window: LiveDiarizationWindow(windowStartSec: 0, commitFromSec: 0, windowEndSec: 20),
+            chunkResult: DiarizationResult(
+                segments: [.init(startSec: 0, endSec: 10, clusterLabel: "A"), .init(startSec: 10, endSec: 20, clusterLabel: "B")],
+                clusterEmbeddings: ["A": (vpA, 10), "B": (vpB, 10)],
+                stitchEmbeddings: ["A": (wsA, 10), "B": (wsB, 10)]
+            )
+        )
+        // Orthogonal 256-d stitch embeddings keep S1 and S2 separate even when 192-d voiceprint vectors are close.
+        #expect(r1.clusterEmbeddings.count == 2)
+        #expect(r1.clusterEmbeddings["S1"]?.vector.count == 192)
+        #expect(r1.clusterEmbeddings["S2"]?.vector.count == 192)
     }
 }

@@ -16,13 +16,17 @@ public struct DiarizationResult: Sendable {
     public typealias Embedding = (vector: [Float], durationSec: Double)
     public let segments: [DiarizedSegment]
     public let clusterEmbeddings: [String: Embedding]
-    /// When set (incremental live mode), only turns starting before this timestamp are resolved.
+    /// Optional separate embeddings (e.g. WeSpeaker 256-d) used for cross-chunk stitching while
+    /// keeping `clusterEmbeddings` in the voiceprint store's embedding space (CAM++ 192-d).
+    public let stitchEmbeddings: [String: Embedding]?
+    /// When set (incremental live mode), only turns ending within this timestamp are resolved.
     public let coveredUntilSec: Double?
 
     public init(segments: [DiarizedSegment], clusterEmbeddings: [String: Embedding] = [:],
-                coveredUntilSec: Double? = nil) {
+                stitchEmbeddings: [String: Embedding]? = nil, coveredUntilSec: Double? = nil) {
         self.segments = segments
         self.clusterEmbeddings = clusterEmbeddings
+        self.stitchEmbeddings = stitchEmbeddings
         self.coveredUntilSec = coveredUntilSec
     }
 }
@@ -250,7 +254,7 @@ public struct HybridSpeakerResolver: Sendable {
             let orderedTurns = trackTurns.sorted { $0.startSec < $1.startSec }
             var cursor = 0
             for turn in orderedTurns {
-                if let coveredUntil = result.coveredUntilSec, turn.startSec >= coveredUntil {
+                if let coveredUntil = result.coveredUntilSec, turn.endSec > coveredUntil + 0.05 {
                     continue
                 }
                 while cursor < segments.count && segments[cursor].endSec <= turn.startSec { cursor += 1 }
