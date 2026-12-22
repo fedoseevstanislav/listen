@@ -1705,6 +1705,7 @@ final class AppModel: ObservableObject {
 
     func editTitle(_ title: String, in document: MeetingDocument) {
         guard canEditTitle(for: document) else { return }
+        if document.titleDraft == nil, title == document.manifest.title { return }
         document.titleDraft = title
         scheduleTitleSave(document, submitting: false)
     }
@@ -1978,8 +1979,15 @@ final class AppModel: ObservableObject {
             document.dismissCitationPopover()
             setNotes(updated, in: document)
             document.editingNotes = false
-            do { try await flushNotes(in: document) }
-            catch { self.error = "The notes could not be saved." }
+            do {
+                try await flushNotes(in: document)
+                if let store, !Task.isCancelled, documents[document.manifest.meetingID] === document,
+                   document.manifest.titleSource == .placeholder {
+                    await applyAutomaticTitle(to: document, store: store)
+                }
+            } catch {
+                self.error = "The notes could not be saved."
+            }
         } catch {
             self.error = aiFailure(error, localEndpoint: localEndpoint)
         }

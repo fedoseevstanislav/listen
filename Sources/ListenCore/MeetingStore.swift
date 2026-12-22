@@ -542,7 +542,11 @@ public actor MeetingStore {
         let lock = meeting.lock
         return try withExtendedLifetime(lock) {
             if source == .automatic, meeting.manifest.titleSource != .placeholder { return meeting.manifest }
-            if meeting.manifest.title == title, meeting.manifest.titleSource == source { return meeting.manifest }
+            if meeting.manifest.title == title,
+               meeting.manifest.titleSource == source
+                || (source == .manual && meeting.manifest.titleSource == .placeholder) {
+                return meeting.manifest
+            }
             let update = TitleUpdate(title: title, source: source, revision: meeting.manifest.revision + 1)
             let markdown = try markdownRenaming(meeting, to: title)
             // The lock serializes store readers and writers. The durable intent lets either replacement be replayed.
@@ -699,9 +703,13 @@ public actor MeetingStore {
                     // The label may have arrived while the diarizer was running.
                     guard let best = resolved.max(by: { Self.overlap($0, turn) < Self.overlap($1, turn) }),
                           let cluster = best.speakerCluster else { return nil }
-                    // Never propagate a manual label across the catch-all solo-mic cluster ("mic:me").
+                    // Never propagate a manual label across the catch-all solo-mic cluster ("mic:me"),
+                    // and never carry a collapsed solo-mic manual label onto newly separated shared-mic clusters.
                     if cluster == "mic:me" {
                         return (turn, [turn])
+                    }
+                    if turn.speakerCluster == "mic:me" {
+                        return (turn, resolved)
                     }
                     manualNames[cluster, default: []].insert(turn.speaker)
                     return (turn, [turn.assigningSpeaker(turn.speaker, source: .manual, cluster: cluster)])
@@ -711,8 +719,8 @@ public actor MeetingStore {
             return matches.map { turn, resolved in
                 (turn, resolved.map { piece in
                     guard let cluster = piece.speakerCluster else { return turn }
-                    if turn.speakerSource == .manual { return piece }
-                    let target = snapshot == nil ? turn : piece
+                    if turn.speakerSource == .manual && turn.speakerCluster != "mic:me" { return piece }
+                    let target = (snapshot == nil && resolved.count == 1) ? turn : piece
                     if let names = manualNames[cluster], names.count == 1, let name = names.first {
                         return target.assigningSpeaker(name, source: .manual, cluster: cluster)
                     }

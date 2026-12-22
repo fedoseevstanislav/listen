@@ -125,6 +125,26 @@ struct MeetingTitleTests {
     }
 
     @Test
+    func unchangedRenameKeepsPlaceholderEligibleForAutomaticTitle() async throws {
+        let fixture = TestPaths()
+        defer { fixture.remove() }
+        let paths = try fixture.make()
+        let store = MeetingStore(paths: paths)
+        let started = try await store.startMeeting(title: "Meeting · Dec 22", captureMode: .onlineSolo,
+                                                   sttEngine: "fixture", privacyMode: true, titleSource: .placeholder)
+        let id = started.meetingID
+        try await store.finalizeMeeting(id, notes: "Notes")
+
+        let untouched = try await store.renameMeeting(id: id, privacyMode: true, title: "  Meeting · Dec 22  ")
+        #expect(untouched.titleSource == .placeholder)
+        #expect(untouched.title == "Meeting · Dec 22")
+
+        let autoTitled = try await store.applyAutomaticTitle("Quarterly Delivery Plan", to: id, privacyMode: true)
+        #expect(autoTitled.title == "Quarterly Delivery Plan")
+        #expect(autoTitled.titleSource == .automatic)
+    }
+
+    @Test
     func localTitleIgnoresFillerAndInterimSpeech() {
         let final = speech("Uh, um, so, okay... Well, review the release schedule. Confirm ownership next.", start: 3)
         #expect(MeetingTitleGenerator.localTitle(from: [final, speech("Interim transcript", final: false)])
