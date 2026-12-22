@@ -335,6 +335,16 @@ final class WorkspaceUIState {
     var privacyBounceToken = 0
 }
 
+enum TranscriptScrollCommand: Equatable {
+    case bottom(animated: Bool)
+    case paragraph(TranscriptParagraph.ID, animated: Bool)
+}
+
+struct TranscriptScrollRequest: Equatable {
+    let token: UUID
+    let command: TranscriptScrollCommand
+}
+
 @MainActor @Observable
 final class MeetingUIState {
     var activeParticipantChip: String?
@@ -345,8 +355,13 @@ final class MeetingUIState {
     var transcriptSpeakerMode: TranscriptSpeakerMode = .highlight
     var focusedSpeakerParagraphID: TranscriptParagraph.ID?
     var speakerScrollRequest: UUID?
+    var transcriptScrollRequest: TranscriptScrollRequest?
     var screenshotsExpanded = false
     var previousMeetingExpanded = false
     var showingPeopleFromAudio = false
     var chatFocusRequest = 0
+
+    func requestTranscriptScroll(_ command: TranscriptScrollCommand) {
+        transcriptScrollRequest = TranscriptScrollRequest(token: UUID(), command: command)
+    }
 }
