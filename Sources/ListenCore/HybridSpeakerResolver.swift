@@ -265,7 +265,8 @@ public struct HybridSpeakerResolver: Sendable {
                     ?? Self.nearestLabel(from: turn.startSec, to: turn.endSec, in: segments, cursor: cursor)
                 else { continue }
                 let wordLabels = turn.words?.map { Self.majorityLabel(from: $0.startSec, to: $0.endSec, in: overlapping) }
-                let split = turn.speakerSource == .manual ? [] : turn.splitByWordLabels(wordLabels ?? [])
+                let preserveManual = turn.speakerSource == .manual && turn.speakerCluster != "mic:me"
+                let split = preserveManual ? [] : turn.splitByWordLabels(wordLabels ?? [])
                 let pieces = split.isEmpty ? [(turn, label)] : split
                 piecesByTurnID[turn.turnID] = pieces.map { piece, label in
                     let key = Self.clusterKey(track, label)
@@ -317,7 +318,7 @@ public struct HybridSpeakerResolver: Sendable {
             if let pieces = piecesByTurnID[turn.turnID] {
                 let updated = pieces.map { piece, key in
                     guard let assignment = assignments[key] else { return piece }
-                    if piece.speakerSource == .manual {
+                    if Self.preservesManualLabel(for: piece, targetCluster: key) {
                         return piece.assigningSpeaker(piece.speaker, source: .manual, cluster: key)
                     }
                     return piece.assigningSpeaker(assignment.name, source: assignment.source, cluster: key)
@@ -375,6 +376,13 @@ public struct HybridSpeakerResolver: Sendable {
                                               durationSec: durationSec, id: "\(meetingID):\(clusterLabel)")
         }
         return updated
+    }
+
+    private static func preservesManualLabel(for turn: TranscriptTurn, targetCluster: String) -> Bool {
+        guard turn.speakerSource == .manual else { return false }
+        // A manual label on the collapsed solo-mic cluster ("mic:me") must not overwrite
+        // newly separated shared-mic clusters when switching back to multi-speaker mic mode.
+        return !(turn.speakerCluster == "mic:me" && targetCluster != "mic:me")
     }
 
     private static func clusterKey(_ track: AudioTrack, _ label: String) -> String {

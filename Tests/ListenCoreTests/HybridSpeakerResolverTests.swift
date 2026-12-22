@@ -651,6 +651,88 @@ struct HybridSpeakerResolverTests {
         #expect(try await meetings.finalizeMeeting(id).participants == ["Assigned"])
     }
 
+    @Test
+    func switchingFromSoloBackToSharedMicClearsCollapsedSoloManualLabel() async throws {
+        let fixture = TestPaths()
+        defer { fixture.remove() }
+        let paths = try fixture.make()
+        let voiceprints = try VoiceprintStore(paths: paths)
+        let meetings = MeetingStore(paths: paths)
+        let me = try await voiceprints.createProfile(displayName: "Me", isSelf: true)
+        try await voiceprints.enrollSample(profileID: me.id, vector: Self.vector, durationSec: 4)
+        let guest = try await voiceprints.createProfile(displayName: "Guest")
+
+        let diarizer = Diarizer(hasSecondMicSpeaker: true)
+        let resolver = HybridSpeakerResolver(diarizer: diarizer, voiceprints: voiceprints, meetings: meetings)
+        let started = try await meetings.startMeeting(title: "Room Sync", captureMode: .onlineSharedMic,
+                                                      sttEngine: "fixture", privacyMode: true)
+        let id = started.meetingID
+        let writer = try WavChunkWriter(paths: paths, id: id, track: .mic)
+        let samples = [Int16](repeating: 8_000, count: 7 * WavChunkWriter.sampleRate)
+        try samples.withUnsafeBufferPointer { try writer.append($0) }
+        try writer.close()
+
+        let first = TranscriptTurn(startSec: 0, endSec: 6.8, track: .mic, speaker: "Unknown",
+                                   speakerSource: .trackDefault, text: "First speaker Second speaker",
+                                   words: [
+                                       .init(startSec: 0.2, endSec: 1.5, text: "First"),
+                                       .init(startSec: 1.6, endSec: 3.5, text: "speaker"),
+                                       .init(startSec: 4.2, endSec: 5.4, text: "Second"),
+                                       .init(startSec: 5.5, endSec: 6.7, text: "speaker"),
+                                   ])
+        try await meetings.appendTurn(first, to: id)
+        try await meetings.finalizeMeeting(id)
+
+        // Collapse to solo mode and manually label the catch-all mic:me cluster as Guest.
+        try await meetings.updateCaptureMode(.onlineSolo, in: id, privacyMode: true)
+        let solo = try #require(try await resolver.resolveAndApply(
+            to: id, privacyMode: true, tracks: paths.archiveTracks(for: id), zoomHints: []
+        ))
+        #expect(solo.meeting.turns.allSatisfy { $0.speakerCluster == "mic:me" })
+        let collapsed = try await resolver.relabelSpeaker(
+            meetingID: id, clusterLabel: "mic:me", targetProfile: guest, privacyMode: true
+        )
+        #expect(collapsed.turns.map(\.speaker) == ["Guest"])
+        #expect(collapsed.turns.allSatisfy { $0.speakerSource == .manual && $0.speakerCluster == "mic:me" })
+
+        // Switching back to shared mic must re-separate speakers (including word-level splits)
+        // instead of carrying the collapsed Guest label across every cluster.
+        try await meetings.updateCaptureMode(.onlineSharedMic, in: id, privacyMode: true)
+        let recovered = try #require(try await resolver.resolveAndApply(
+            to: id, privacyMode: true, tracks: paths.archiveTracks(for: id), zoomHints: []
+        ))
+        #expect(recovered.meeting.turns.map(\.speaker) == ["Me", "Mic Speaker S2"])
+        #expect(recovered.meeting.turns.map(\.speakerSource) == [.voiceprint, .diarizer])
+        #expect(recovered.meeting.turns.map(\.speakerCluster) == ["mic:cluster:S1", "mic:cluster:S2"])
+        #expect(recovered.meeting.turns.map(\.text) == ["First speaker", "Second speaker"])
+
+        // A genuine per-cluster manual label on mic:cluster:S2 must still be preserved on subsequent re-analysis.
+        let labeledS2 = try await resolver.relabelSpeaker(
+            meetingID: id, clusterLabel: "mic:cluster:S2", targetProfile: guest, privacyMode: true
+        )
+        #expect(labeledS2.turns.map(\.speaker) == ["Me", "Guest"])
+        let reanalyzed = try #require(try await resolver.resolveAndApply(
+            to: id, privacyMode: true, tracks: paths.archiveTracks(for: id), zoomHints: []
+        ))
+        #expect(reanalyzed.meeting.turns.map(\.speaker) == ["Me", "Guest"])
+        #expect(reanalyzed.meeting.turns.map(\.speakerSource) == [.voiceprint, .manual])
+
+        // Multi-piece replacements with snapshot == nil also preserve split pieces without duplicating text.
+        try await meetings.updateCaptureMode(.onlineSolo, in: id, privacyMode: true)
+        let soloAgain = try #require(try await resolver.resolveAndApply(
+            to: id, privacyMode: true, tracks: paths.archiveTracks(for: id), zoomHints: []
+        ))
+        let soloFirstID = try #require(soloAgain.meeting.turns.first?.turnID)
+        _ = try await resolver.relabelSpeaker(meetingID: id, clusterLabel: "mic:me", targetProfile: guest, privacyMode: true)
+        let splitA = TranscriptTurn(startSec: 0.2, endSec: 1.5, track: .mic, speaker: "Me",
+                                    speakerSource: .voiceprint, text: "Part A", speakerCluster: "mic:cluster:S1")
+        let splitB = TranscriptTurn(startSec: 1.6, endSec: 3.5, track: .mic, speaker: "Mic Speaker S2",
+                                    speakerSource: .diarizer, text: "Part B", speakerCluster: "mic:cluster:S2")
+        let noSnapshot = try await meetings.applyResolvedSpeakers([soloFirstID: [splitA, splitB]], to: id, privacyMode: true)
+        #expect(noSnapshot.turns.prefix(2).map(\.text) == ["Part A", "Part B"])
+        #expect(noSnapshot.turns.prefix(2).map(\.speaker) == ["Me", "Mic Speaker S2"])
+    }
+
     private func turns() -> [TranscriptTurn] {
         [.init(startSec: 0, endSec: 3, track: .mic, speaker: "Unknown", speakerSource: .trackDefault, text: "Local"),
          .init(startSec: 0, endSec: 3, track: .system, speaker: "Unknown", speakerSource: .trackDefault, text: "Remote")]

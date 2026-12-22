@@ -1112,8 +1112,7 @@ struct WorkspaceView: View {
                         .background(ListenTokens.privacyFill, in: Capsule(style: .continuous))
                         .help("This meeting uses on-device transcription and local-only storage")
                 }
-                if model.recordingMeetingID == document.manifest.meetingID
-                    || document.manifest.captureMode.isSharedMicrophone {
+                if model.recordingMeetingID == document.manifest.meetingID {
                     let isShared = document.manifest.captureMode.isSharedMicrophone
                     Button {
                         Task { await model.toggleSharedMicrophone(for: document) }
@@ -1130,6 +1129,14 @@ struct WorkspaceView: View {
                     .buttonStyle(TactileButtonStyle(compact: true))
                     .disabled(!model.canToggleSharedMicrophone(for: document))
                     .help(model.sharedMicrophoneHelp(for: document))
+                } else if document.manifest.captureMode.isSharedMicrophone {
+                    Label("Shared mic", systemImage: "person.2.fill")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(ListenTokens.inkSecondary)
+                        .padding(.horizontal, 8)
+                        .frame(height: 24)
+                        .background(ListenTokens.well, in: Capsule(style: .continuous))
+                        .help("Recorded with multiple speakers on this Mac’s microphone. Change this in the More menu.")
                 }
                 ForEach(participants) { participant in
                     participantChip(participant, in: document)
