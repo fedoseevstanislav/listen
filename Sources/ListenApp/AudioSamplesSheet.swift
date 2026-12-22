@@ -68,9 +68,7 @@ struct AudioSamplesSheet: View {
                 .help("Go forward five seconds")
 
                 Spacer()
-                Text("\(elapsedTimestamp(player.currentTime)) / \(elapsedTimestamp(player.duration))")
-                    .font(.callout.monospacedDigit())
-                    .foregroundStyle(ListenTokens.inkSecondary)
+                AudioPlaybackTimeLabel(player: player)
             }
             .disabled(!canPlay)
 
@@ -183,6 +181,16 @@ struct AudioSamplesSheet: View {
             .padding(.vertical, 4)
             .background(color.opacity(0.10), in: Capsule(style: .continuous))
             .accessibilityLabel("Selection from \(start) to \(end), \(seconds) seconds")
+    }
+}
+
+struct AudioPlaybackTimeLabel: View {
+    let player: MeetingAudioPlayer
+
+    var body: some View {
+        Text("\(elapsedTimestamp(player.currentTime)) / \(elapsedTimestamp(player.duration))")
+            .font(.callout.monospacedDigit())
+            .foregroundStyle(ListenTokens.inkSecondary)
     }
 }
 

@@ -109,7 +109,7 @@ final class MeetingAudioPlayer {
         polling?.cancel()
         polling = Task { [weak self] in
             while !Task.isCancelled {
-                do { try await Task.sleep(for: .milliseconds(60)) } catch { return }
+                do { try await Task.sleep(for: .milliseconds(60), tolerance: .milliseconds(15)) } catch { return }
                 guard let self, self.updatePosition() else { return }
             }
         }

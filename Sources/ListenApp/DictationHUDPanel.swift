@@ -132,8 +132,6 @@ private struct DictationHUDView: View {
     var onSizeChange: () -> Void = {}
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private static let edgeTaper = [0.65, 0.88, 1.0, 1.0, 1.0, 1.0, 1.0, 0.88, 0.65]
-    private static let staticWeights = [0.35, 0.55, 0.78, 0.92, 1.0, 0.92, 0.78, 0.55, 0.35]
     private static let ivory = Color(red: 0.99, green: 0.97, blue: 0.92)
 
     var body: some View {
@@ -147,7 +145,8 @@ private struct DictationHUDView: View {
                     HStack(spacing: 8) {
                         BreathingRecordingDot(diameter: 6)
                             .accessibilityHidden(true)
-                        waveform.accessibilityHidden(true)
+                        DictationHUDWaveformView(model: model, ivory: Self.ivory)
+                            .accessibilityHidden(true)
                         Text("Listening")
                     }
                     .transition(.opacity)
@@ -193,13 +192,23 @@ private struct DictationHUDView: View {
         }
     }
 
-    private var waveform: some View {
+}
+
+private struct DictationHUDWaveformView: View {
+    let model: DictationHUDState
+    let ivory: Color
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private static let edgeTaper = [0.65, 0.88, 1.0, 1.0, 1.0, 1.0, 1.0, 0.88, 0.65]
+    private static let staticWeights = [0.35, 0.55, 0.78, 0.92, 1.0, 0.92, 0.78, 0.55, 0.35]
+
+    var body: some View {
         HStack(spacing: 2.5) {
             ForEach(model.waveformLevels.indices, id: \.self) { index in
                 let sample = reduceMotion ? model.currentLevel * Self.staticWeights[index]
                     : model.waveformLevels[index] * Self.edgeTaper[index]
                 Capsule(style: .continuous)
-                    .fill(Self.ivory.opacity(sample >= 0.02 ? 0.92 : 0.40))
+                    .fill(ivory.opacity(sample >= 0.02 ? 0.92 : 0.40))
                     .frame(width: 2.5, height: 3 + 14 * sample)
             }
         }

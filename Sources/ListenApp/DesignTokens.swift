@@ -158,7 +158,8 @@ struct ListenGlassSurface<SurfaceShape: InsettableShape>: ViewModifier {
                     .compositingGroup()
                     .shadow(color: ListenTokens.ambientShadow, radius: 18, y: 8)
                     .shadow(color: ListenTokens.contactShadow, radius: 2, y: 1)
-                    .shadow(color: ListenTokens.privacyIndigo.opacity(isPrivate ? 0.14 : 0), radius: 14)
+                    .shadow(color: ListenTokens.privacyIndigo.opacity(isPrivate ? 0.14 : 0),
+                            radius: isPrivate ? 14 : 0)
             } else {
                 surface
             }
@@ -177,46 +178,94 @@ struct BreathingRecordingDot: View {
     }
 }
 
-/// Animates opacity directly on a Core Animation layer so recording never ticks SwiftUI on the main thread.
+/// Animates opacity directly on a Core Animation layer so recording never ticks SwiftUI on the main thread,
+/// and pauses automatically while its host window is occluded behind full-screen or overlapping call windows.
 private struct BreathingDotLayerView: NSViewRepresentable {
     let diameter: CGFloat
     let paused: Bool
     let reduceMotion: Bool
 
-    private static let animationKey = "listen.breathingOpacity"
-
-    func makeNSView(context: Context) -> NSView {
-        let view = NSView(frame: NSRect(x: 0, y: 0, width: diameter, height: diameter))
-        view.wantsLayer = true
-        updateLayer(view)
+    func makeNSView(context: Context) -> OcclusionAwareDotView {
+        let view = OcclusionAwareDotView(frame: NSRect(x: 0, y: 0, width: diameter, height: diameter))
+        view.configure(diameter: diameter, paused: paused, reduceMotion: reduceMotion)
         return view
     }
 
-    func updateNSView(_ nsView: NSView, context: Context) {
-        updateLayer(nsView)
+    func updateNSView(_ nsView: OcclusionAwareDotView, context: Context) {
+        nsView.configure(diameter: diameter, paused: paused, reduceMotion: reduceMotion)
     }
 
-    private func updateLayer(_ view: NSView) {
-        guard let layer = view.layer else { return }
-        let color = paused ? NSColor.secondaryLabelColor : NSColor(ListenTokens.recordDot)
-        layer.backgroundColor = color.cgColor
-        layer.cornerRadius = diameter / 2
-        let shouldPulse = !paused && !reduceMotion && !ProcessInfo.processInfo.isLowPowerModeEnabled
-        if shouldPulse {
-            if layer.animation(forKey: Self.animationKey) == nil {
-                let pulse = CABasicAnimation(keyPath: "opacity")
-                pulse.fromValue = 1.0
-                pulse.toValue = 0.55
-                pulse.duration = 1.4
-                pulse.autoreverses = true
-                pulse.repeatCount = .infinity
-                pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-                pulse.isRemovedOnCompletion = false
-                layer.add(pulse, forKey: Self.animationKey)
+    final class OcclusionAwareDotView: NSView {
+        private static let animationKey = "listen.breathingOpacity"
+        private var dotDiameter: CGFloat = 7
+        private var isPaused = false
+        private var reduceMotion = false
+        nonisolated(unsafe) private var occlusionObserver: NSObjectProtocol?
+
+        override init(frame frameRect: NSRect) {
+            super.init(frame: frameRect)
+            wantsLayer = true
+        }
+
+        required init?(coder: NSCoder) {
+            super.init(coder: coder)
+            wantsLayer = true
+        }
+
+        deinit {
+            if let occlusionObserver {
+                NotificationCenter.default.removeObserver(occlusionObserver)
             }
-        } else {
-            layer.removeAnimation(forKey: Self.animationKey)
-            layer.opacity = 1.0
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let occlusionObserver {
+                NotificationCenter.default.removeObserver(occlusionObserver)
+                self.occlusionObserver = nil
+            }
+            if let window {
+                occlusionObserver = NotificationCenter.default.addObserver(
+                    forName: NSWindow.didChangeOcclusionStateNotification,
+                    object: window,
+                    queue: .main
+                ) { [weak self] _ in
+                    MainActor.assumeIsolated { self?.syncDotLayer() }
+                }
+            }
+            syncDotLayer()
+        }
+
+        func configure(diameter: CGFloat, paused: Bool, reduceMotion: Bool) {
+            dotDiameter = diameter
+            isPaused = paused
+            self.reduceMotion = reduceMotion
+            syncDotLayer()
+        }
+
+        private func syncDotLayer() {
+            guard let layer else { return }
+            let color = isPaused ? NSColor.secondaryLabelColor : NSColor(ListenTokens.recordDot)
+            layer.backgroundColor = color.cgColor
+            layer.cornerRadius = dotDiameter / 2
+            let windowVisible = window?.occlusionState.contains(.visible) ?? true
+            let shouldPulse = windowVisible && !isPaused && !reduceMotion && !ProcessInfo.processInfo.isLowPowerModeEnabled
+            if shouldPulse {
+                if layer.animation(forKey: Self.animationKey) == nil {
+                    let pulse = CABasicAnimation(keyPath: "opacity")
+                    pulse.fromValue = 1.0
+                    pulse.toValue = 0.55
+                    pulse.duration = 1.4
+                    pulse.autoreverses = true
+                    pulse.repeatCount = .infinity
+                    pulse.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                    pulse.isRemovedOnCompletion = false
+                    layer.add(pulse, forKey: Self.animationKey)
+                }
+            } else {
+                layer.removeAnimation(forKey: Self.animationKey)
+                layer.opacity = 1.0
+            }
         }
     }
 }

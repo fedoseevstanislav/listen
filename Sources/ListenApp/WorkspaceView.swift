@@ -496,65 +496,7 @@ struct WorkspaceView: View {
     }
 
     private func upcomingRow(_ event: CalendarEvent) -> some View {
-        let hovered = model.ui.hoveredUpcomingID == event.id
-        let hoverFill = model.privacyMode ? ListenTokens.privacyFill : ListenTokens.recordCoralSoft
-        let start = event.startsAt.formatted(date: .abbreviated, time: .shortened)
-        let attendees = event.attendeeNames.prefix(3).joined(separator: ", ")
-
-        return HStack(spacing: 10) {
-            Capsule(style: .continuous)
-                .fill(ListenTokens.inkTertiary.opacity(0.45))
-                .frame(width: 3, height: 24)
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(event.title)
-                    .font(.system(size: 14, weight: .medium))
-                    .tracking(-0.1)
-                    .foregroundStyle(ListenTokens.inkPrimary)
-                    .lineLimit(1)
-                Text(attendees.isEmpty ? start : "\(start) · \(attendees)")
-                    .font(.system(size: 12).monospacedDigit())
-                    .foregroundStyle(ListenTokens.inkSecondary)
-                    .lineLimit(1)
-            }
-            Spacer(minLength: 8)
-            Button {
-                Task { await model.startMeeting(from: event) }
-            } label: {
-                Group {
-                    if model.privacyMode {
-                        Label("Record", systemImage: "lock.fill")
-                    } else {
-                        Text("Record")
-                    }
-                }
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(model.privacyMode ? ListenTokens.privacyIndigo
-                    : hovered ? ListenTokens.recordCoral : ListenTokens.inkSecondary)
-                .fixedSize()
-                .padding(.horizontal, 10)
-                .frame(height: 24)
-                .background(hovered ? hoverFill : .clear, in: Capsule(style: .continuous))
-                .overlay {
-                    Capsule(style: .continuous).strokeBorder(ListenTokens.hairline, lineWidth: 0.5)
-                }
-                .contentShape(Capsule(style: .continuous))
-            }
-            .buttonStyle(TactileButtonStyle())
-            .disabled(!model.canStartRecording)
-            .accessibilityLabel(model.privacyMode ? "Record Private Meeting" : "Record")
-            .help(!model.canStartRecording ? model.startRecordingHelp : "Start recording this calendar meeting")
-        }
-        .padding(.horizontal, 8)
-        .frame(minHeight: 52)
-        .modifier(HomeRowHover(isHovered: hovered))
-        .onHover { isHovering in
-            if isHovering { model.ui.hoveredUpcomingID = event.id }
-            else if model.ui.hoveredUpcomingID == event.id { model.ui.hoveredUpcomingID = nil }
-        }
-        .onDisappear {
-            if model.ui.hoveredUpcomingID == event.id { model.ui.hoveredUpcomingID = nil }
-        }
+        HomeUpcomingRowView(event: event, model: model)
     }
 
     @ViewBuilder
@@ -606,62 +548,12 @@ struct WorkspaceView: View {
     }
 
     private func meetingRow(_ meeting: MeetingManifest) -> some View {
-        let id = meeting.meetingID
-        let hovered = model.ui.hoveredMeetingID == id
-        return Button { model.selectedID = id } label: {
-            HStack(spacing: 8) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(meeting.title)
-                        .font(.system(size: 14, weight: .medium))
-                        .tracking(-0.1)
-                        .foregroundStyle(ListenTokens.inkPrimary)
-                        .lineLimit(1)
-                    Text(meeting.startedAt.formatted(date: .abbreviated, time: .shortened))
-                        .font(.system(size: 12).monospacedDigit())
-                        .foregroundStyle(ListenTokens.inkSecondary)
-                }
-                Spacer(minLength: 8)
-                if meeting.privacyMode {
-                    Image(systemName: "lock.fill")
-                        .font(.caption)
-                        .foregroundStyle(ListenTokens.privacyIndigo)
-                        .accessibilityLabel("Private meeting")
-                }
-                if meeting.status == .failed {
-                    transcriptionIncompleteBadge
-                }
-                if model.isFinalizing(id) {
-                    ProgressView()
-                        .controlSize(.mini)
-                        .accessibilityLabel("Finishing transcript")
-                        .help("Finishing transcript in the background")
-                } else if id == model.recordingMeetingID {
-                    BreathingRecordingDot(diameter: 7, paused: model.isPaused)
-                        .accessibilityLabel(model.isPaused ? "Paused" : "Recording")
-                }
-            }
-            .padding(.horizontal, 8)
-            .frame(minHeight: 54)
-            .modifier(HomeRowHover(isHovered: hovered))
-        }
-        .buttonStyle(TactileButtonStyle())
-        .onHover { isHovering in
-            if isHovering { model.ui.hoveredMeetingID = id }
-            else if model.ui.hoveredMeetingID == id { model.ui.hoveredMeetingID = nil }
-        }
-        .onDisappear {
-            if model.ui.hoveredMeetingID == id { model.ui.hoveredMeetingID = nil }
-        }
-        .help("Open this meeting")
-        .contextMenu {
-            revealInFinderButton(for: meeting)
-            Button("Delete Meeting…", systemImage: "trash", role: .destructive) {
-                model.pendingDeleteMeeting = meeting
-            }
-            .disabled(!model.canDeleteMeeting(meeting))
-            .help(model.canDeleteMeeting(meeting) ? "Review and confirm deletion of this meeting"
-                  : "Wait for the recording or deletion to finish")
-        }
+        HomeMeetingRowView(
+            meeting: meeting,
+            model: model,
+            incompleteBadge: AnyView(transcriptionIncompleteBadge),
+            revealButton: AnyView(revealInFinderButton(for: meeting))
+        )
     }
 
     private func homeSectionTitle(_ title: String) -> some View {
@@ -1856,20 +1748,198 @@ private struct TranscriptChat: View {
                 .background(ListenTokens.aiWash, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 Spacer(minLength: 0)
             } else {
-                thread
-                if !document.asking, document.chatQuestion.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/") {
-                    recipePopup(matchingRecipes)
-                }
-                composer
+                MeetingChatThreadView(
+                    model: model,
+                    document: document,
+                    onSendPrompt: send
+                )
+                MeetingChatComposerSectionView(
+                    model: model,
+                    document: document,
+                    composerFocused: $composerFocused,
+                    openSettings: { openSettings() },
+                    onSendPrompt: send
+                )
             }
         }
         .padding(16)
     }
 
-    private var thread: some View {
+    private func send(_ message: String) {
+        guard !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !document.asking,
+              !model.aiBlocked(for: document), !model.aiDisabledLocalOnly(for: document) else { return }
+        document.chatQuestion = ""
+        Task { await model.askChat(message, in: document) }
+    }
+}
+
+private struct HomeUpcomingRowView: View {
+    let event: CalendarEvent
+    let model: AppModel
+
+    var body: some View {
+        let hovered = model.ui.hoveredUpcomingID == event.id
+        let hoverFill = model.privacyMode ? ListenTokens.privacyFill : ListenTokens.recordCoralSoft
+        let start = event.startsAt.formatted(date: .abbreviated, time: .shortened)
+        let attendees = event.attendeeNames.prefix(3).joined(separator: ", ")
+
+        HStack(spacing: 10) {
+            Capsule(style: .continuous)
+                .fill(ListenTokens.inkTertiary.opacity(0.45))
+                .frame(width: 3, height: 24)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(event.title)
+                    .font(.system(size: 14, weight: .medium))
+                    .tracking(-0.1)
+                    .foregroundStyle(ListenTokens.inkPrimary)
+                    .lineLimit(1)
+                Text(attendees.isEmpty ? start : "\(start) · \(attendees)")
+                    .font(.system(size: 12).monospacedDigit())
+                    .foregroundStyle(ListenTokens.inkSecondary)
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 8)
+            Button {
+                Task { await model.startMeeting(from: event) }
+            } label: {
+                Group {
+                    if model.privacyMode {
+                        Label("Record", systemImage: "lock.fill")
+                    } else {
+                        Text("Record")
+                    }
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(model.privacyMode ? ListenTokens.privacyIndigo
+                    : hovered ? ListenTokens.recordCoral : ListenTokens.inkSecondary)
+                .fixedSize()
+                .padding(.horizontal, 10)
+                .frame(height: 24)
+                .background(hovered ? hoverFill : .clear, in: Capsule(style: .continuous))
+                .overlay {
+                    Capsule(style: .continuous).strokeBorder(ListenTokens.hairline, lineWidth: 0.5)
+                }
+                .contentShape(Capsule(style: .continuous))
+            }
+            .buttonStyle(TactileButtonStyle())
+            .disabled(!model.canStartRecording)
+            .accessibilityLabel(model.privacyMode ? "Record Private Meeting" : "Record")
+            .help(!model.canStartRecording ? model.startRecordingHelp : "Start recording this calendar meeting")
+        }
+        .padding(.horizontal, 8)
+        .frame(minHeight: 52)
+        .modifier(HomeRowHover(isHovered: hovered))
+        .onHover { isHovering in
+            if isHovering { model.ui.hoveredUpcomingID = event.id }
+            else if model.ui.hoveredUpcomingID == event.id { model.ui.hoveredUpcomingID = nil }
+        }
+        .onDisappear {
+            if model.ui.hoveredUpcomingID == event.id { model.ui.hoveredUpcomingID = nil }
+        }
+    }
+}
+
+private struct HomeMeetingRowView: View {
+    let meeting: MeetingManifest
+    let model: AppModel
+    let incompleteBadge: AnyView
+    let revealButton: AnyView
+
+    var body: some View {
+        let id = meeting.meetingID
+        let hovered = model.ui.hoveredMeetingID == id
+        Button { model.selectedID = id } label: {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(meeting.title)
+                        .font(.system(size: 14, weight: .medium))
+                        .tracking(-0.1)
+                        .foregroundStyle(ListenTokens.inkPrimary)
+                        .lineLimit(1)
+                    Text(meeting.startedAt.formatted(date: .abbreviated, time: .shortened))
+                        .font(.system(size: 12).monospacedDigit())
+                        .foregroundStyle(ListenTokens.inkSecondary)
+                }
+                Spacer(minLength: 8)
+                if meeting.privacyMode {
+                    Image(systemName: "lock.fill")
+                        .font(.caption)
+                        .foregroundStyle(ListenTokens.privacyIndigo)
+                        .accessibilityLabel("Private meeting")
+                }
+                if meeting.status == .failed {
+                    incompleteBadge
+                }
+                if model.isFinalizing(id) {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .accessibilityLabel("Finishing transcript")
+                        .help("Finishing transcript in the background")
+                } else if id == model.recordingMeetingID {
+                    BreathingRecordingDot(diameter: 7, paused: model.isPaused)
+                        .accessibilityLabel(model.isPaused ? "Paused" : "Recording")
+                }
+            }
+            .padding(.horizontal, 8)
+            .frame(minHeight: 54)
+            .modifier(HomeRowHover(isHovered: hovered))
+        }
+        .buttonStyle(TactileButtonStyle())
+        .onHover { isHovering in
+            if isHovering { model.ui.hoveredMeetingID = id }
+            else if model.ui.hoveredMeetingID == id { model.ui.hoveredMeetingID = nil }
+        }
+        .onDisappear {
+            if model.ui.hoveredMeetingID == id { model.ui.hoveredMeetingID = nil }
+        }
+        .help("Open this meeting")
+        .contextMenu {
+            revealButton
+            Button("Delete Meeting…", systemImage: "trash", role: .destructive) {
+                model.pendingDeleteMeeting = meeting
+            }
+            .disabled(!model.canDeleteMeeting(meeting))
+            .help(model.canDeleteMeeting(meeting) ? "Review and confirm deletion of this meeting"
+                  : "Wait for the recording or deletion to finish")
+        }
+    }
+}
+
+@MainActor
+private enum ChatMarkdownCache {
+    private static let options = AttributedString.MarkdownParsingOptions(
+        interpretedSyntax: .inlineOnlyPreservingWhitespace
+    )
+    private static var order: [String] = []
+    private static var entries: [String: AttributedString] = [:]
+
+    static func text(for content: String) -> Text {
+        if let cached = entries[content] {
+            return Text(cached)
+        }
+        if let parsed = try? AttributedString(markdown: content, options: options) {
+            if entries.count >= 64, let oldest = order.first {
+                order.removeFirst()
+                entries.removeValue(forKey: oldest)
+            }
+            order.append(content)
+            entries[content] = parsed
+            return Text(parsed)
+        }
+        return Text(content)
+    }
+}
+
+private struct MeetingChatThreadView: View {
+    let model: AppModel
+    let document: MeetingDocument
+    let onSendPrompt: (String) -> Void
+
+    var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
+                LazyVStack(alignment: .leading, spacing: 12) {
                     if document.chat.isEmpty && !document.asking {
                         starters
                     }
@@ -1912,7 +1982,7 @@ private struct TranscriptChat: View {
                 .fixedSize(horizontal: false, vertical: true)
 
             ForEach(model.chatRecipes.prefix(5)) { recipe in
-                Button { send(recipe.prompt) } label: {
+                Button { onSendPrompt(recipe.prompt) } label: {
                     HStack(spacing: 8) {
                         VStack(alignment: .leading, spacing: 3) {
                             Text(recipe.title).font(.callout.weight(.medium))
@@ -1927,7 +1997,7 @@ private struct TranscriptChat: View {
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background { panelBackground(cornerRadius: 10, opacity: 0.32) }
+                    .background { chatPanelBackground(cornerRadius: 10, opacity: 0.32) }
                     .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                 }
                 .buttonStyle(.plain)
@@ -1953,7 +2023,7 @@ private struct TranscriptChat: View {
         let added = document.addedChatMessage?.index == index
         return VStack(alignment: .leading, spacing: 8) {
             Text("Listen").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-            messageText(content).lineSpacing(3).textSelection(.enabled)
+            ChatMarkdownCache.text(for: content).lineSpacing(3).textSelection(.enabled)
             HStack(spacing: 12) {
                 Button(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc") {
                     if model.copyChatMessage(content) { document.showChatFeedback(at: index, in: \.copiedChatMessage) }
@@ -1982,9 +2052,26 @@ private struct TranscriptChat: View {
             proxy.scrollTo(document.chat.count - 1, anchor: .bottom)
         }
     }
+}
+
+private struct MeetingChatComposerSectionView: View {
+    let model: AppModel
+    @Bindable var document: MeetingDocument
+    var composerFocused: FocusState<Bool>.Binding
+    let openSettings: () -> Void
+    let onSendPrompt: (String) -> Void
 
     private var matchingRecipes: [ChatRecipe] {
         ChatRecipeStore.matching(query: document.chatQuestion, among: model.chatRecipes)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if !document.asking, document.chatQuestion.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("/") {
+                recipePopup(matchingRecipes)
+            }
+            composer
+        }
     }
 
     private func recipePopup(_ recipes: [ChatRecipe]) -> some View {
@@ -1994,7 +2081,7 @@ private struct TranscriptChat: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 0) {
                         ForEach(recipes) { recipe in
-                            Button { send(recipe.prompt) } label: {
+                            Button { onSendPrompt(recipe.prompt) } label: {
                                 HStack(spacing: 8) {
                                     Text(recipe.slash).font(.caption.monospaced())
                                     Text(recipe.title).font(.callout).foregroundStyle(.secondary)
@@ -2022,7 +2109,7 @@ private struct TranscriptChat: View {
             .frame(height: rowHeight)
         }
         .padding(4)
-        .background { panelBackground(cornerRadius: 10, opacity: 0.32) }
+        .background { chatPanelBackground(cornerRadius: 10, opacity: 0.32) }
     }
 
     private var composer: some View {
@@ -2031,15 +2118,15 @@ private struct TranscriptChat: View {
             TextField("Ask about this meeting", text: $document.chatQuestion,
                       prompt: Text("Ask anything or type / for recipes…"), axis: .vertical)
                 .textFieldStyle(.plain)
-                .focused($composerFocused)
-                .onChange(of: document.ui.chatFocusRequest, initial: true) { _, _ in composerFocused = true }
+                .focused(composerFocused)
+                .onChange(of: document.ui.chatFocusRequest, initial: true) { _, _ in composerFocused.wrappedValue = true }
                 .lineLimit(1...5)
-                .onSubmit(send)
+                .onSubmit { onSendPrompt(matchingRecipes.first?.prompt ?? document.chatQuestion) }
 
             HStack {
                 Menu {
                     ForEach(model.chatRecipes) { recipe in
-                        Button(recipe.title) { send(recipe.prompt) }
+                        Button(recipe.title) { onSendPrompt(recipe.prompt) }
                     }
                 } label: {
                     Label("Recipes", systemImage: "slash.circle").labelStyle(.iconOnly)
@@ -2052,7 +2139,9 @@ private struct TranscriptChat: View {
 
                 Spacer()
 
-                Button(action: send) {
+                Button {
+                    onSendPrompt(matchingRecipes.first?.prompt ?? document.chatQuestion)
+                } label: {
                     Image(systemName: "arrow.up.circle.fill").font(.title2)
                 }
                 .buttonStyle(.plain)
@@ -2063,32 +2152,13 @@ private struct TranscriptChat: View {
             }
         }
         .padding(10)
-        .background { panelBackground(cornerRadius: 12, opacity: 0.28) }
+        .background { chatPanelBackground(cornerRadius: 12, opacity: 0.28) }
     }
+}
 
-    private func panelBackground(cornerRadius: CGFloat, opacity: Double) -> some View {
-        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-        return shape.fill(.quaternary.opacity(opacity))
-            .overlay { shape.strokeBorder(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 0.5) }
-            .allowsHitTesting(false)
-    }
-
-    private func messageText(_ content: String) -> Text {
-        let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        if let markdown = try? AttributedString(markdown: content, options: options) {
-            return Text(markdown)
-        }
-        return Text(content)
-    }
-
-    private func send() {
-        send(matchingRecipes.first?.prompt ?? document.chatQuestion)
-    }
-
-    private func send(_ message: String) {
-        guard !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, !document.asking,
-              !model.aiBlocked(for: document), !model.aiDisabledLocalOnly(for: document) else { return }
-        document.chatQuestion = ""
-        Task { await model.askChat(message, in: document) }
-    }
+private func chatPanelBackground(cornerRadius: CGFloat, opacity: Double) -> some View {
+    let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+    return shape.fill(.quaternary.opacity(opacity))
+        .overlay { shape.strokeBorder(Color(nsColor: .separatorColor).opacity(0.6), lineWidth: 0.5) }
+        .allowsHitTesting(false)
 }
