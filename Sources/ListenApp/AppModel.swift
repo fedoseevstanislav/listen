@@ -1376,25 +1376,46 @@ final class AppModel: ObservableObject {
 
     private func startCallEndMonitoring(for id: MeetingID) {
         stopCallEndMonitoring()
-        let call = detector?.probeActiveCall()
-        handleActiveCallChanged(call)
-        _ = callEndMonitor.update(activeCall: call, at: Date())
         callEndTask = Task { [weak self] in
+            if let detector = self?.detector {
+                let probed = await detector.probeActiveCallAsync()
+                if !Task.isCancelled, let self, self.recordingMeetingID == id {
+                    self.handleActiveCallChanged(probed)
+                    _ = self.callEndMonitor.update(activeCall: probed, at: Date())
+                }
+            } else if let self, self.recordingMeetingID == id {
+                self.handleActiveCallChanged(nil)
+                _ = self.callEndMonitor.update(activeCall: nil, at: Date())
+            }
             while !Task.isCancelled {
                 let fastPoll = self.map { $0.callEndCountdown != nil || $0.callEndMonitor.isAwaitingEnd } ?? false
                 let interval: Duration = fastPoll ? .seconds(1) : .seconds(3)
                 let tolerance: Duration = fastPoll ? .milliseconds(100) : .milliseconds(500)
                 do { try await Task.sleep(for: interval, tolerance: tolerance) } catch { return }
-                guard !Task.isCancelled, let self else { return }
-                guard self.recordingMeetingID == id else {
-                    self.stopCallEndMonitoring()
+                guard !Task.isCancelled else { return }
+                guard let detector = self?.detector else {
+                    guard let self else { return }
+                    if self.recordingMeetingID != id { self.stopCallEndMonitoring(); return }
+                    continue
+                }
+                if let self {
+                    guard self.recordingMeetingID == id else {
+                        self.stopCallEndMonitoring()
+                        return
+                    }
+                    guard !self.isPaused, self.settings.autoStopOnCallEnd else {
+                        self.clearCallEndCountdown()
+                        continue
+                    }
+                } else {
                     return
                 }
+                let call = await detector.probeActiveCallAsync()
+                guard !Task.isCancelled, let self, self.recordingMeetingID == id else { return }
                 guard !self.isPaused, self.settings.autoStopOnCallEnd else {
                     self.clearCallEndCountdown()
                     continue
                 }
-                let call = self.detector?.probeActiveCall()
                 self.handleActiveCallChanged(call)
                 switch self.callEndMonitor.update(activeCall: call, at: Date()) {
                 case .none:

@@ -1046,6 +1046,25 @@ private struct TranscriptTextView: NSViewRepresentable {
             return (built, ranges)
         }
 
+        private struct SymbolCacheKey: Hashable {
+            let name: String
+            let pointSizeMilli: Int
+            let weightRaw: Double
+            let rgba: UInt32
+            let accessibilityDescription: String
+        }
+
+        private static var symbolImageCache: [SymbolCacheKey: NSImage] = [:]
+
+        private static func quantizedRGBA(_ color: NSColor) -> UInt32 {
+            let rgb = color.usingColorSpace(.sRGB) ?? color
+            let r = UInt32(min(255, max(0, Int((rgb.redComponent * 255).rounded()))))
+            let g = UInt32(min(255, max(0, Int((rgb.greenComponent * 255).rounded()))))
+            let b = UInt32(min(255, max(0, Int((rgb.blueComponent * 255).rounded()))))
+            let a = UInt32(min(255, max(0, Int((rgb.alphaComponent * 255).rounded()))))
+            return (r << 24) | (g << 16) | (b << 8) | a
+        }
+
         private static func symbolAttachment(
             name: String,
             pointSize: CGFloat,
@@ -1054,18 +1073,36 @@ private struct TranscriptTextView: NSViewRepresentable {
             yOffset: CGFloat,
             accessibilityDescription: String
         ) -> NSTextAttachment? {
-            let config = NSImage.SymbolConfiguration(pointSize: pointSize, weight: weight)
-            guard let symbol = NSImage(systemSymbolName: name, accessibilityDescription: accessibilityDescription)?
-                .withSymbolConfiguration(config) else { return nil }
-            let size = symbol.size
-            guard size.width > 0, size.height > 0 else { return nil }
-            let tinted = NSImage(size: size, flipped: false) { rect in
-                symbol.draw(in: rect)
-                color.set()
-                rect.fill(using: .sourceIn)
-                return true
+            let cacheKey = SymbolCacheKey(
+                name: name,
+                pointSizeMilli: Int((pointSize * 1000).rounded()),
+                weightRaw: Double(weight.rawValue),
+                rgba: quantizedRGBA(color),
+                accessibilityDescription: accessibilityDescription
+            )
+            let tinted: NSImage
+            if let cached = symbolImageCache[cacheKey] {
+                tinted = cached
+            } else {
+                let config = NSImage.SymbolConfiguration(pointSize: pointSize, weight: weight)
+                guard let symbol = NSImage(systemSymbolName: name, accessibilityDescription: accessibilityDescription)?
+                    .withSymbolConfiguration(config) else { return nil }
+                let size = symbol.size
+                guard size.width > 0, size.height > 0 else { return nil }
+                let rendered = NSImage(size: size, flipped: false) { rect in
+                    symbol.draw(in: rect)
+                    color.set()
+                    rect.fill(using: .sourceIn)
+                    return true
+                }
+                rendered.accessibilityDescription = accessibilityDescription
+                if symbolImageCache.count >= 64 {
+                    symbolImageCache.removeAll(keepingCapacity: true)
+                }
+                symbolImageCache[cacheKey] = rendered
+                tinted = rendered
             }
-            tinted.accessibilityDescription = accessibilityDescription
+            let size = tinted.size
             let attachment = NSTextAttachment()
             attachment.image = tinted
             attachment.bounds = CGRect(x: 0, y: yOffset, width: size.width, height: size.height)

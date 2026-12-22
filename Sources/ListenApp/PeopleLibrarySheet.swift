@@ -67,12 +67,17 @@ struct PeopleLibrarySheet: View {
                 .frame(height: 44)
             hairline
             HStack(spacing: 0) {
-                sidebar
+                PeopleSidebarView(
+                    model: model,
+                    focusedProfileID: focusedProfileID,
+                    onSelectProfile: selectProfile,
+                    onAddPerson: { editPerson() }
+                )
                 detail(for: selectedPerson, isSelf: selectedPerson?.isSelf ?? true)
                     .frame(width: 465)
             }
             hairline
-            footer
+            PeopleFooterView(settings: model.settings, onDone: { dismiss() })
         }
         .frame(width: 690, height: 520)
         .foregroundStyle(ListenTokens.inkPrimary)
@@ -128,96 +133,6 @@ struct PeopleLibrarySheet: View {
             let samples = sampleCountLabel(merge.source.sampleCount)
             Text("Move \(samples) from “\(merge.source.displayName)” into “\(merge.target.displayName)”, rename past transcripts to “\(merge.target.displayName)”, and remove “\(merge.source.displayName)”?")
         }
-    }
-
-    private var sidebar: some View {
-        let otherPeople = PeopleMeetings.sortedOtherPeople(profiles: model.people,
-            samplesByProfileID: model.voiceSamples, meetings: model.meetings)
-        return VStack(spacing: 6) {
-            profileRow(selfProfile, isSelf: true)
-            hairline.padding(.horizontal, 4)
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(spacing: 2) {
-                        ForEach(otherPeople) { person in
-                            profileRow(person, isSelf: false)
-                                .id(person.id)
-                        }
-                    }
-                }
-                .onAppear {
-                    if let focusedProfileID { proxy.scrollTo(focusedProfileID, anchor: .center) }
-                }
-            }
-            .frame(maxHeight: .infinity)
-            hairline
-            Button {
-                editPerson()
-            } label: {
-                Label("Add Person…", systemImage: "plus")
-                    .font(.callout.weight(.medium))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 5)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .disabled(!model.canLabelSpeakers || model.enrollingProfileID != nil)
-        }
-        .padding(9)
-        .frame(width: 225)
-        .background(ListenTokens.well)
-        .overlay(alignment: .trailing) {
-            Rectangle().fill(ListenTokens.hairline).frame(width: 0.5).allowsHitTesting(false)
-        }
-    }
-
-    private func profileRow(_ person: SpeakerProfile?, isSelf: Bool) -> some View {
-        let id = person?.id ?? "me"
-        let name = person?.displayName ?? "Me"
-        let count = person?.sampleCount ?? 0
-        let meetingCount = model.meetings(for: person, isSelf: isSelf).count
-        let isSelected = draft.selectedProfileID == id
-        let shape = RoundedRectangle(cornerRadius: ListenTokens.cardRowRadius)
-        return Button {
-            selectProfile(id)
-        } label: {
-            HStack(spacing: 7) {
-                PersonMonogram(name: name, isSelf: isSelf, size: 26)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(name).font(.callout.weight(.semibold)).lineLimit(1)
-                    Text("\(sampleCountLabel(count)) · \(meetingCountLabel(meetingCount))")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(ListenTokens.inkSecondary)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 0)
-                readinessDots(count)
-            }
-            .padding(.horizontal, 6)
-            .frame(minHeight: 48)
-            .background(isSelected ? ListenTokens.filterSelection : Color.clear, in: shape)
-            .overlay {
-                shape.strokeBorder(isSelected ? ListenTokens.cardHairline : Color.clear, lineWidth: 0.5)
-                    .allowsHitTesting(false)
-            }
-            .contentShape(shape)
-        }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
-    }
-
-    private func readinessDots(_ count: Int) -> some View {
-        let color = count >= 2 ? ListenTokens.statusSuccess : ListenTokens.statusWarn
-        return HStack(spacing: 3) {
-            ForEach(0..<3) { index in
-                Circle()
-                    .fill(index < count ? color : Color.clear)
-                    .overlay { Circle().strokeBorder(ListenTokens.inkTertiary.opacity(0.7), lineWidth: 0.5) }
-                    .frame(width: 5, height: 5)
-            }
-        }
-        .accessibilityHidden(true)
     }
 
     private func detail(for person: SpeakerProfile?, isSelf: Bool) -> some View {
@@ -380,53 +295,13 @@ struct PeopleLibrarySheet: View {
     }
 
     private func sampleRow(_ sample: VoiceEmbeddingSample, provenance: PeopleMeetings.SampleProvenance) -> some View {
-        let timestamp = sample.createdAt.formatted(.dateTime.month().day().hour().minute())
-        return HStack(spacing: 8) {
-            VStack(alignment: .leading, spacing: 2) {
-                switch provenance {
-                case .meeting(let manifest):
-                    Button { navigate(.openMeeting(manifest)) } label: { meetingTitle(manifest) }
-                        .buttonStyle(.plain)
-                        .help("Open meeting")
-                case .previousMeeting:
-                    Text("Previous meeting").font(.caption.weight(.semibold))
-                case .savedSample:
-                    Text("Saved sample").font(.caption.weight(.semibold))
-                }
-                Text(timestamp)
-                    .font(.caption)
-                    .foregroundStyle(ListenTokens.inkSecondary)
-            }
-            Spacer(minLength: 4)
-            Text(sample.durationSec.formatted(.number.precision(.fractionLength(1))) + " s")
-                .font(.caption.monospacedDigit())
-                .foregroundStyle(ListenTokens.inkSecondary)
-                .padding(.horizontal, 7)
-                .padding(.vertical, 3)
-                .background(ListenTokens.well, in: Capsule())
-            Button("Delete Sample", systemImage: "trash", role: .destructive) {
-                Task { await model.deleteSample(sample) }
-            }
-            .labelStyle(.iconOnly)
-            .buttonStyle(.borderless)
-            .focused($focusedSampleID, equals: sample.id)
-            .foregroundStyle(
-                draft.hoveredSampleID == sample.id || focusedSampleID == sample.id
-                    ? ListenTokens.recordCoral
-                    : ListenTokens.inkTertiary
-            )
-            .opacity(draft.hoveredSampleID == sample.id || focusedSampleID == sample.id ? 1 : 0.45)
-            .disabled(model.enrollingProfileID != nil)
-            .accessibilityLabel("Delete Sample, \(timestamp)")
-            .help("Remove this voice sample from the profile")
-        }
-        .padding(.horizontal, 10)
-        .frame(minHeight: 36)
-        .contentShape(Rectangle())
-        .onHover { hovering in
-            if hovering { draft.hoveredSampleID = sample.id }
-            else if draft.hoveredSampleID == sample.id { draft.hoveredSampleID = nil }
-        }
+        PeopleSampleRowView(
+            sample: sample,
+            provenance: provenance,
+            model: model,
+            focusedSampleID: $focusedSampleID,
+            onNavigate: navigate
+        )
     }
 
     private func meetingTitle(_ manifest: MeetingManifest) -> some View {
@@ -505,29 +380,6 @@ struct PeopleLibrarySheet: View {
         .fixedSize()
     }
 
-    private var footer: some View {
-        @Bindable var settings = model.settings
-        return HStack(spacing: 8) {
-            Text("Match Strictness").font(.callout.weight(.medium))
-            Text("Looser").foregroundStyle(ListenTokens.inkSecondary)
-            Slider(value: $settings.voiceprintMatchThreshold, in: VoiceprintStore.thresholdRange, step: 0.01) {
-                Text("Match Strictness")
-            }
-            .labelsHidden()
-            .frame(width: 150)
-            Text("Stricter").foregroundStyle(ListenTokens.inkSecondary)
-            Text(settings.voiceprintMatchThreshold.formatted(.number.precision(.fractionLength(2))))
-                .monospacedDigit()
-                .frame(minWidth: 30, alignment: .trailing)
-            Spacer()
-            Button("Done") { dismiss() }
-                .keyboardShortcut(.defaultAction)
-        }
-        .font(.caption)
-        .padding(.horizontal, 16)
-        .frame(height: 47)
-    }
-
     private func selectProfile(_ id: String?) {
         draft.selectedProfileID = model.people.first(where: { $0.id == id })?.id ?? selfProfileID
         draft.hoveredSampleID = nil
@@ -578,18 +430,7 @@ struct PeopleLibrarySheet: View {
     }
 
     private var enrollmentWave: some View {
-        let level = min(max(model.enrollmentLevel, 0), 1)
-        return HStack(spacing: 2) {
-            ForEach(0..<5) { index in
-                let envelope = 1 - Double(abs(index - 2)) * 0.24
-                Capsule(style: .continuous)
-                    .fill(ListenTokens.recordCoral)
-                    .frame(width: 2, height: 3 + 10 * envelope * (reduceMotion ? 0.45 : level))
-            }
-        }
-        .frame(height: 14)
-        .animation(ListenMotion.animation(ListenMotion.meter, reduceMotion: reduceMotion), value: level)
-        .accessibilityHidden(true)
+        PeopleEnrollmentWaveView(model: model)
     }
 
     private func editPerson(_ person: SpeakerProfile? = nil) {
@@ -622,5 +463,256 @@ struct PersonMonogram: View {
             .frame(width: size, height: size)
             .background(isSelf ? ListenTokens.privacyFill : ListenTokens.well, in: Circle())
             .accessibilityHidden(true)
+    }
+}
+
+private struct PeopleSidebarView: View {
+    let model: AppModel
+    let focusedProfileID: String?
+    let onSelectProfile: (String?) -> Void
+    let onAddPerson: () -> Void
+
+    private var selfProfile: SpeakerProfile? { model.people.first(where: \.isSelf) }
+
+    private struct MeetingIndex {
+        let existingIDs: Set<String>
+        let idsByNameKey: [String: Set<String>]
+    }
+
+    private var meetingIndex: MeetingIndex {
+        var existingIDs = Set<String>()
+        var idsByNameKey: [String: Set<String>] = [:]
+        for meeting in model.meetings {
+            let meetingID = meeting.meetingID.description
+            existingIDs.insert(meetingID)
+            for participant in meeting.participants {
+                idsByNameKey[VoiceprintStore.nameKey(participant), default: []].insert(meetingID)
+            }
+        }
+        return MeetingIndex(existingIDs: existingIDs, idsByNameKey: idsByNameKey)
+    }
+
+    private func meetingCount(for person: SpeakerProfile?, isSelf: Bool, index: MeetingIndex) -> Int {
+        let names = PeopleMeetings.participantNameKeys(profile: person, isSelf: isSelf)
+        var matched = Set<String>()
+        for name in names {
+            if let ids = index.idsByNameKey[name] {
+                matched.formUnion(ids)
+            }
+        }
+        if let person, let samples = model.voiceSamples[person.id] {
+            for sample in samples {
+                if let sourceID = sample.sourceMeetingID, index.existingIDs.contains(sourceID) {
+                    matched.insert(sourceID)
+                }
+            }
+        }
+        return matched.count
+    }
+
+    var body: some View {
+        let otherPeople = PeopleMeetings.sortedOtherPeople(profiles: model.people,
+            samplesByProfileID: model.voiceSamples, meetings: model.meetings)
+        let index = meetingIndex
+        VStack(spacing: 6) {
+            profileRow(selfProfile, isSelf: true, meetingCount: meetingCount(for: selfProfile, isSelf: true, index: index))
+            Rectangle().fill(ListenTokens.hairline).frame(height: 0.5).accessibilityHidden(true).padding(.horizontal, 4)
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(spacing: 2) {
+                        ForEach(otherPeople) { person in
+                            profileRow(person, isSelf: false,
+                                       meetingCount: meetingCount(for: person, isSelf: false, index: index))
+                                .id(person.id)
+                        }
+                    }
+                }
+                .onAppear {
+                    if let focusedProfileID { proxy.scrollTo(focusedProfileID, anchor: .center) }
+                }
+            }
+            .frame(maxHeight: .infinity)
+            Rectangle().fill(ListenTokens.hairline).frame(height: 0.5).accessibilityHidden(true)
+            Button(action: onAddPerson) {
+                Label("Add Person…", systemImage: "plus")
+                    .font(.callout.weight(.medium))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 5)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(!model.canLabelSpeakers || model.enrollingProfileID != nil)
+        }
+        .padding(9)
+        .frame(width: 225)
+        .background(ListenTokens.well)
+        .overlay(alignment: .trailing) {
+            Rectangle().fill(ListenTokens.hairline).frame(width: 0.5).allowsHitTesting(false)
+        }
+    }
+
+    private func profileRow(_ person: SpeakerProfile?, isSelf: Bool, meetingCount: Int) -> some View {
+        let id = person?.id ?? "me"
+        let name = person?.displayName ?? "Me"
+        let count = person?.sampleCount ?? 0
+        let isSelected = model.peopleDraft.selectedProfileID == id
+        let shape = RoundedRectangle(cornerRadius: ListenTokens.cardRowRadius)
+        let sampleText = count == 1 ? "1 sample" : "\(count) samples"
+        let meetingText = meetingCount == 1 ? "1 meeting" : "\(meetingCount) meetings"
+        return Button {
+            onSelectProfile(id)
+        } label: {
+            HStack(spacing: 7) {
+                PersonMonogram(name: name, isSelf: isSelf, size: 26)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(name).font(.callout.weight(.semibold)).lineLimit(1)
+                    Text("\(sampleText) · \(meetingText)")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(ListenTokens.inkSecondary)
+                        .lineLimit(1)
+                }
+                Spacer(minLength: 0)
+                readinessDots(count)
+            }
+            .padding(.horizontal, 6)
+            .frame(minHeight: 48)
+            .background(isSelected ? ListenTokens.filterSelection : Color.clear, in: shape)
+            .overlay {
+                shape.strokeBorder(isSelected ? ListenTokens.cardHairline : Color.clear, lineWidth: 0.5)
+                    .allowsHitTesting(false)
+            }
+            .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+
+    private func readinessDots(_ count: Int) -> some View {
+        let color = count >= 2 ? ListenTokens.statusSuccess : ListenTokens.statusWarn
+        return HStack(spacing: 3) {
+            ForEach(0..<3) { index in
+                Circle()
+                    .fill(index < count ? color : Color.clear)
+                    .overlay { Circle().strokeBorder(ListenTokens.inkTertiary.opacity(0.7), lineWidth: 0.5) }
+                    .frame(width: 5, height: 5)
+            }
+        }
+        .accessibilityHidden(true)
+    }
+}
+
+private struct PeopleSampleRowView: View {
+    let sample: VoiceEmbeddingSample
+    let provenance: PeopleMeetings.SampleProvenance
+    let model: AppModel
+    var focusedSampleID: FocusState<String?>.Binding
+    let onNavigate: (PeopleNavigationIntent) -> Void
+
+    var body: some View {
+        let draft = model.peopleDraft
+        let timestamp = sample.createdAt.formatted(.dateTime.month().day().hour().minute())
+        let active = draft.hoveredSampleID == sample.id || focusedSampleID.wrappedValue == sample.id
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                switch provenance {
+                case .meeting(let manifest):
+                    Button { onNavigate(.openMeeting(manifest)) } label: {
+                        HStack(spacing: 4) {
+                            Text(manifest.title).font(.callout.weight(.semibold)).lineLimit(1)
+                            if manifest.privacyMode {
+                                Image(systemName: "lock.fill")
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .foregroundStyle(ListenTokens.privacyIndigo)
+                                    .padding(3)
+                                    .background(ListenTokens.privacyFill, in: RoundedRectangle(cornerRadius: 4))
+                                    .accessibilityLabel("Private meeting")
+                            }
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .help("Open meeting")
+                case .previousMeeting:
+                    Text("Previous meeting").font(.caption.weight(.semibold))
+                case .savedSample:
+                    Text("Saved sample").font(.caption.weight(.semibold))
+                }
+                Text(timestamp)
+                    .font(.caption)
+                    .foregroundStyle(ListenTokens.inkSecondary)
+            }
+            Spacer(minLength: 4)
+            Text(sample.durationSec.formatted(.number.precision(.fractionLength(1))) + " s")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(ListenTokens.inkSecondary)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(ListenTokens.well, in: Capsule())
+            Button("Delete Sample", systemImage: "trash", role: .destructive) {
+                Task { await model.deleteSample(sample) }
+            }
+            .labelStyle(.iconOnly)
+            .buttonStyle(.borderless)
+            .focused(focusedSampleID, equals: sample.id)
+            .foregroundStyle(active ? ListenTokens.recordCoral : ListenTokens.inkTertiary)
+            .opacity(active ? 1 : 0.45)
+            .disabled(model.enrollingProfileID != nil)
+            .accessibilityLabel("Delete Sample, \(timestamp)")
+            .help("Remove this voice sample from the profile")
+        }
+        .padding(.horizontal, 10)
+        .frame(minHeight: 36)
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            if hovering { draft.hoveredSampleID = sample.id }
+            else if draft.hoveredSampleID == sample.id { draft.hoveredSampleID = nil }
+        }
+    }
+}
+
+private struct PeopleFooterView: View {
+    @Bindable var settings: AppSettings
+    let onDone: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Text("Match Strictness").font(.callout.weight(.medium))
+            Text("Looser").foregroundStyle(ListenTokens.inkSecondary)
+            Slider(value: $settings.voiceprintMatchThreshold, in: VoiceprintStore.thresholdRange, step: 0.01) {
+                Text("Match Strictness")
+            }
+            .labelsHidden()
+            .frame(width: 150)
+            Text("Stricter").foregroundStyle(ListenTokens.inkSecondary)
+            Text(settings.voiceprintMatchThreshold.formatted(.number.precision(.fractionLength(2))))
+                .monospacedDigit()
+                .frame(minWidth: 30, alignment: .trailing)
+            Spacer()
+            Button("Done", action: onDone)
+                .keyboardShortcut(.defaultAction)
+        }
+        .font(.caption)
+        .padding(.horizontal, 16)
+        .frame(height: 47)
+    }
+}
+
+private struct PeopleEnrollmentWaveView: View {
+    let model: AppModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let level = min(max(model.enrollmentLevel, 0), 1)
+        HStack(spacing: 2) {
+            ForEach(0..<5) { index in
+                let envelope = 1 - Double(abs(index - 2)) * 0.24
+                Capsule(style: .continuous)
+                    .fill(ListenTokens.recordCoral)
+                    .frame(width: 2, height: 3 + 10 * envelope * (reduceMotion ? 0.45 : level))
+            }
+        }
+        .frame(height: 14)
+        .animation(ListenMotion.animation(ListenMotion.meter, reduceMotion: reduceMotion), value: level)
+        .accessibilityHidden(true)
     }
 }

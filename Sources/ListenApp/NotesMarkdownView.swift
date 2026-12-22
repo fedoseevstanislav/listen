@@ -2,6 +2,68 @@ import AppKit
 import ListenCore
 import SwiftUI
 
+@MainActor
+private enum NotesMarkdownRenderCache {
+    struct Key: Hashable {
+        let markdown: String
+        let paragraphCount: Int
+    }
+
+    struct RenderedInline {
+        let attributed: AttributedString?
+        let plainText: String
+        let citationIDs: [Int]
+    }
+
+    struct RenderedBlock {
+        let block: NotesMarkdownBlock
+        let inline: RenderedInline?
+    }
+
+    private static let inlineOptions = AttributedString.MarkdownParsingOptions(
+        interpretedSyntax: .inlineOnlyPreservingWhitespace
+    )
+    private static var order: [Key] = []
+    private static var entries: [Key: [RenderedBlock]] = [:]
+    private static let maxEntries = 16
+
+    static func renderedBlocks(for markdown: String, paragraphCount: Int) -> [RenderedBlock] {
+        let key = Key(markdown: markdown, paragraphCount: paragraphCount)
+        if let cached = entries[key] {
+            return cached
+        }
+        let parsed = NotesMarkdown.parse(markdown).map { block -> RenderedBlock in
+            switch block {
+            case .heading(_, let text):
+                return RenderedBlock(block: block, inline: makeInline(text, extractCitations: false, maxIndex: 0))
+            case .bullet(_, let text), .numbered(_, _, let text), .task(_, _, let text, _),
+                 .quote(let text), .paragraph(let text):
+                return RenderedBlock(block: block, inline: makeInline(text, extractCitations: true, maxIndex: paragraphCount))
+            case .codeBlock, .divider:
+                return RenderedBlock(block: block, inline: nil)
+            }
+        }
+        if entries.count >= maxEntries, let oldest = order.first {
+            order.removeFirst()
+            entries.removeValue(forKey: oldest)
+        }
+        order.append(key)
+        entries[key] = parsed
+        return parsed
+    }
+
+    private static func makeInline(_ text: String, extractCitations: Bool, maxIndex: Int) -> RenderedInline {
+        if extractCitations {
+            let extracted = NotesMarkdown.extractCitations(from: text, maxIndex: maxIndex)
+            let formatted = try? AttributedString(markdown: extracted.displayText, options: inlineOptions)
+            return RenderedInline(attributed: formatted, plainText: extracted.displayText, citationIDs: extracted.citationIDs)
+        } else {
+            let formatted = try? AttributedString(markdown: text, options: inlineOptions)
+            return RenderedInline(attributed: formatted, plainText: text, citationIDs: [])
+        }
+    }
+}
+
 struct NotesMarkdownView: View {
     let markdown: String
     let paragraphs: [TranscriptParagraph]
@@ -13,18 +75,18 @@ struct NotesMarkdownView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        let blocks = NotesMarkdown.parse(markdown)
+        let blocks = NotesMarkdownRenderCache.renderedBlocks(for: markdown, paragraphCount: paragraphs.count)
         GeometryReader { geometry in
             ScrollView {
-                VStack(alignment: .leading, spacing: 8) {
+                LazyVStack(alignment: .leading, spacing: 8) {
                     if blocks.isEmpty {
                         Button("Write a note…", action: onStartEditing)
                             .buttonStyle(.plain)
                             .foregroundStyle(ListenTokens.inkSecondary)
                             .disabled(!canEdit)
                     } else {
-                        ForEach(Array(blocks.enumerated()), id: \.offset) { index, block in
-                            blockView(block, index: index)
+                        ForEach(Array(blocks.enumerated()), id: \.offset) { index, rendered in
+                            blockView(rendered, index: index)
                         }
                     }
                 }
@@ -49,29 +111,29 @@ struct NotesMarkdownView: View {
     }
 
     @ViewBuilder
-    private func blockView(_ block: NotesMarkdownBlock, index: Int) -> some View {
+    private func blockView(_ rendered: NotesMarkdownRenderCache.RenderedBlock, index: Int) -> some View {
         let key = "b-\(index)"
-        switch block {
-        case .heading(let level, let text):
-            editableProse(inlineText(text).font(headingFont(level)))
+        switch rendered.block {
+        case .heading(let level, _):
+            editableProse(renderedText(rendered.inline).font(headingFont(level)))
                 .padding(.top, index == 0 ? 0 : 8)
                 .accessibilityAddTraits(.isHeader)
-        case .bullet(let indent, let text):
+        case .bullet(let indent, _):
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Text(indent == 0 ? "•" : indent == 1 ? "◦" : "▪")
                     .foregroundStyle(.secondary)
                     .accessibilityHidden(true)
-                attributedText(text, key: key)
+                attributedText(rendered.inline, key: key)
             }
             .padding(.leading, CGFloat(indent * 16))
-        case .numbered(let indent, let ordinal, let text):
+        case .numbered(let indent, let ordinal, _):
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text("\(ordinal).")
                     .foregroundStyle(.secondary)
-                attributedText(text, key: key)
+                attributedText(rendered.inline, key: key)
             }
             .padding(.leading, CGFloat(indent * 16))
-        case .task(let indent, let checked, let text, let lineIndex):
+        case .task(let indent, let checked, _, let lineIndex):
             let action = checked ? "Mark task incomplete" : "Mark task complete"
             HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Button {
@@ -87,11 +149,11 @@ struct NotesMarkdownView: View {
                 .disabled(!canEdit)
                 .help(action)
                 .accessibilityLabel(Text(action))
-                attributedText(text, key: key, checked: checked)
+                attributedText(rendered.inline, key: key, checked: checked)
             }
             .padding(.leading, CGFloat(indent * 16))
-        case .quote(let text):
-            attributedText(text, key: key)
+        case .quote:
+            attributedText(rendered.inline, key: key)
                 .foregroundStyle(.secondary)
                 .padding(.leading, 10)
                 .overlay(alignment: .leading) {
@@ -107,19 +169,27 @@ struct NotesMarkdownView: View {
             .background(ListenTokens.well, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
         case .divider:
             Divider().padding(.vertical, 4)
-        case .paragraph(let text):
-            attributedText(text, key: key)
+        case .paragraph:
+            attributedText(rendered.inline, key: key)
         }
     }
 
-    private func attributedText(_ text: String, key: String, checked: Bool = false) -> some View {
-        let extracted = NotesMarkdown.extractCitations(from: text, maxIndex: paragraphs.count)
-        let sources = extracted.citationIDs.map { paragraphs[$0 - 1] }
+    private func attributedText(_ inline: NotesMarkdownRenderCache.RenderedInline?, key: String, checked: Bool = false) -> some View {
+        let sources: [TranscriptParagraph] = (inline?.citationIDs ?? []).compactMap { idx in
+            idx >= 1 && idx <= paragraphs.count ? paragraphs[idx - 1] : nil
+        }
         return HStack(alignment: .firstTextBaseline, spacing: 6) {
-            editableProse(inlineText(extracted.displayText)
+            editableProse(renderedText(inline)
                 .strikethrough(checked)
                 .foregroundStyle(checked ? ListenTokens.inkSecondary : ListenTokens.inkPrimary))
-            if !sources.isEmpty { citationChip(sources: sources, key: key) }
+            if !sources.isEmpty {
+                NotesCitationChipView(
+                    sources: sources,
+                    key: key,
+                    document: document,
+                    onShowTranscriptParagraph: onShowTranscriptParagraph
+                )
+            }
         }
     }
 
@@ -132,7 +202,32 @@ struct NotesMarkdownView: View {
         }
     }
 
-    private func citationChip(sources: [TranscriptParagraph], key: String) -> some View {
+    private func headingFont(_ level: Int) -> Font {
+        switch level {
+        case 1: .title2.weight(.semibold)
+        case 2: .title3.weight(.semibold)
+        case 3: .headline
+        default: .subheadline.weight(.semibold)
+        }
+    }
+
+    private func renderedText(_ inline: NotesMarkdownRenderCache.RenderedInline?) -> Text {
+        guard let inline else { return Text("") }
+        if let formatted = inline.attributed {
+            return Text(formatted)
+        }
+        return Text(inline.plainText)
+    }
+}
+
+private struct NotesCitationChipView: View {
+    let sources: [TranscriptParagraph]
+    let key: String
+    let document: MeetingDocument
+    let onShowTranscriptParagraph: (TranscriptParagraph.ID) -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
         var seen: Set<String> = []
         let speakers = sources.map(\.speaker).filter { seen.insert($0.lowercased()).inserted }
         let names = speakers.prefix(2).joined(separator: ", ")
@@ -155,7 +250,7 @@ struct NotesMarkdownView: View {
             get: { document.activeCitationKey == key },
             set: { if !$0, document.activeCitationKey == key { document.dismissCitationPopover() } }
         )) {
-            citationPopover(sources: sources, speakers: speakers)
+            citationPopover(speakers: speakers)
                 .onHover { document.setCitationPopoverHover(key: key, hovering: $0) }
                 .transaction {
                     if reduceMotion {
@@ -170,7 +265,7 @@ struct NotesMarkdownView: View {
         }
     }
 
-    private func citationPopover(sources: [TranscriptParagraph], speakers: [String]) -> some View {
+    private func citationPopover(speakers: [String]) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Attributed to \(speakers.joined(separator: ", "))")
                 .font(.caption.weight(.semibold))
@@ -205,23 +300,6 @@ struct NotesMarkdownView: View {
         }
         .padding(14)
         .frame(width: 360)
-    }
-
-    private func headingFont(_ level: Int) -> Font {
-        switch level {
-        case 1: .title2.weight(.semibold)
-        case 2: .title3.weight(.semibold)
-        case 3: .headline
-        default: .subheadline.weight(.semibold)
-        }
-    }
-
-    private func inlineText(_ text: String) -> Text {
-        let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-        if let formatted = try? AttributedString(markdown: text, options: options) {
-            return Text(formatted)
-        }
-        return Text(text)
     }
 }
 

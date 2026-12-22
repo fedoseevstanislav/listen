@@ -258,11 +258,30 @@ public final class CallDetector {
         }
     }
 
+    private struct ProbeWaiter {
+        let id: UInt64
+        let targetToken: UInt64
+        let generation: UInt64
+        let continuation: CheckedContinuation<ActiveConferenceCall?, Never>
+    }
+
+    internal typealias ProbeExecutor = @Sendable (Bool) async -> (external: Set<AudioObjectID>?, detected: ActiveConferenceCall?)
+
     private let onChange: @MainActor (Bool) -> Void
     private let onCallChange: (@MainActor (ActiveConferenceCall?) -> Void)?
+    private let probeExecutor: ProbeExecutor?
     private var processList: Listener?
+    private var testingActive = false
     private var inputs: [AudioObjectID: Listener] = [:]
     private var windowRefreshTask: Task<Void, Never>?
+    private var probeTask: Task<Void, Never>?
+    private var lifecycleGeneration: UInt64 = 0
+    private var probeToken: UInt64 = 0
+    private var nextWaiterID: UInt64 = 0
+    private var probeWaiters: [ProbeWaiter] = []
+    private var needsProbeAgain = false
+    private var needsProcessRefresh = false
+    private var isMonitoring: Bool { processList != nil || testingActive }
     public private(set) var activeCall: ActiveConferenceCall?
     public var isActive: Bool { activeCall != nil }
 
@@ -270,19 +289,30 @@ public final class CallDetector {
                 onChange: @escaping @MainActor (Bool) -> Void) {
         self.onChange = onChange
         self.onCallChange = onCallChange
+        self.probeExecutor = nil
+    }
+
+    internal init(onCallChange: (@MainActor (ActiveConferenceCall?) -> Void)? = nil,
+                  onChange: @escaping @MainActor (Bool) -> Void,
+                  probeExecutor: @escaping ProbeExecutor) {
+        self.onChange = onChange
+        self.onCallChange = onCallChange
+        self.probeExecutor = probeExecutor
     }
 
     deinit {
         windowRefreshTask?.cancel()
+        probeTask?.cancel()
     }
 
     public func start() throws {
-        guard processList == nil else { return }
+        guard !isMonitoring else { return }
+        lifecycleGeneration &+= 1
         processList = try Listener(object: AudioObjectID(kAudioObjectSystemObject),
                                    selector: kAudioHardwarePropertyProcessObjectList) { [weak self] in
-            Task { @MainActor in self?.refreshProcesses() }
+            Task { @MainActor in self?.scheduleProbe(refreshProcessListeners: true) }
         }
-        refreshProcesses()
+        scheduleProbe(refreshProcessListeners: true)
         // Window titles and muted Zoom windows can change without a CoreAudio event.
         windowRefreshTask = Task { [weak self] in
             while !Task.isCancelled {
@@ -293,45 +323,227 @@ public final class CallDetector {
                 guard !Task.isCancelled, let self else { return }
                 let browserActive = self.activeCall.map { ConferenceCallCatalog.isBrowser($0.bundleID) } ?? false
                 if browserActive || self.activeCall?.appName == "Zoom" || !Self.runningZoomApplications().isEmpty {
-                    self.refreshActivity()
+                    self.scheduleProbe(refreshProcessListeners: false)
                 }
             }
         }
     }
 
+    internal func startForTesting() {
+        guard !isMonitoring else { return }
+        lifecycleGeneration &+= 1
+        testingActive = true
+        scheduleProbe(refreshProcessListeners: true)
+    }
+
+    internal func triggerProbeForTesting(refreshProcessListeners: Bool = false) {
+        scheduleProbe(refreshProcessListeners: refreshProcessListeners)
+    }
+
     public func stop() {
+        lifecycleGeneration &+= 1
         windowRefreshTask?.cancel()
         windowRefreshTask = nil
+        probeTask?.cancel()
+        probeTask = nil
+        needsProbeAgain = false
+        needsProcessRefresh = false
+        testingActive = false
         processList = nil
         inputs.removeAll()
-        refreshActivity()
+        let waiters = probeWaiters
+        probeWaiters.removeAll()
+        updateActiveCall(nil)
+        for waiter in waiters {
+            waiter.continuation.resume(returning: nil)
+        }
+    }
+
+    private struct RunningAppSnapshot: Sendable {
+        let bundleByPID: [pid_t: String]
+        let pidsByBundleID: [String: [pid_t]]
+        let zoomApps: [(pid: pid_t, bundleID: String)]
+    }
+
+    private static func captureRunningAppSnapshot() -> RunningAppSnapshot {
+        var bundleByPID: [pid_t: String] = [:]
+        var pidsByBundleID: [String: [pid_t]] = [:]
+        var zoomApps: [(pid: pid_t, bundleID: String)] = []
+        for app in NSWorkspace.shared.runningApplications {
+            let pid = app.processIdentifier
+            guard pid > 0, let bundleID = app.bundleIdentifier else { continue }
+            bundleByPID[pid] = bundleID
+            pidsByBundleID[bundleID, default: []].append(pid)
+            if bundleID == ConferenceCallCatalog.zoomBundleID {
+                zoomApps.append((pid: pid, bundleID: bundleID))
+            }
+        }
+        return RunningAppSnapshot(bundleByPID: bundleByPID, pidsByBundleID: pidsByBundleID, zoomApps: zoomApps)
     }
 
     public func probeActiveCall() -> ActiveConferenceCall? {
-        probeActiveCall(processes: Self.audioProcesses() ?? [])
+        let snapshot = Self.captureRunningAppSnapshot()
+        return Self.probeActiveCallOffMain(processes: Self.audioProcesses() ?? [], snapshot: snapshot)
     }
 
-    private func probeActiveCall(processes: [AudioObjectID]) -> ActiveConferenceCall? {
+    public func probeActiveCallAsync() async -> ActiveConferenceCall? {
+        guard !Task.isCancelled else { return activeCall }
+        if isMonitoring {
+            let generation = lifecycleGeneration
+            let targetToken: UInt64
+            if probeTask != nil {
+                needsProbeAgain = true
+                targetToken = probeToken &+ 1
+            } else {
+                runCoalescedProbe()
+                targetToken = probeToken
+            }
+            nextWaiterID &+= 1
+            let waiterID = nextWaiterID
+            return await withTaskCancellationHandler {
+                await withCheckedContinuation { continuation in
+                    if Task.isCancelled || self.lifecycleGeneration != generation {
+                        continuation.resume(returning: self.activeCall)
+                        return
+                    }
+                    self.probeWaiters.append(ProbeWaiter(
+                        id: waiterID,
+                        targetToken: targetToken,
+                        generation: generation,
+                        continuation: continuation
+                    ))
+                }
+            } onCancel: {
+                Task { @MainActor [weak self] in
+                    self?.cancelProbeWaiter(id: waiterID)
+                }
+            }
+        }
+        if let probeExecutor {
+            return await probeExecutor(false).detected
+        }
+        let snapshot = Self.captureRunningAppSnapshot()
+        return await Task.detached(priority: .utility) {
+            Self.probeActiveCallOffMain(processes: Self.audioProcesses() ?? [], snapshot: snapshot)
+        }.value
+    }
+
+    private func scheduleProbe(refreshProcessListeners: Bool) {
+        guard isMonitoring else { return }
+        if refreshProcessListeners { needsProcessRefresh = true }
+        if probeTask != nil {
+            needsProbeAgain = true
+            return
+        }
+        runCoalescedProbe()
+    }
+
+    private func runCoalescedProbe() {
+        let generation = lifecycleGeneration
+        probeToken &+= 1
+        let token = probeToken
+        let refreshListeners = needsProcessRefresh
+        needsProcessRefresh = false
+        needsProbeAgain = false
+        let snapshot = probeExecutor == nil ? Self.captureRunningAppSnapshot() : nil
+        let executor = probeExecutor
+        probeTask = Task { [weak self] in
+            let result: (external: Set<AudioObjectID>?, detected: ActiveConferenceCall?)
+            if let executor {
+                result = await executor(refreshListeners)
+            } else {
+                let capturedSnapshot = snapshot!
+                result = await Task.detached(priority: .utility) { () -> (external: Set<AudioObjectID>?, detected: ActiveConferenceCall?) in
+                    guard let processes = Self.audioProcesses() else {
+                        return (nil, Self.probeActiveCallOffMain(processes: [], snapshot: capturedSnapshot))
+                    }
+                    let external: Set<AudioObjectID>? = refreshListeners
+                        ? Set(processes.filter { Self.externalPID(for: $0) != nil })
+                        : nil
+                    let detected = Self.probeActiveCallOffMain(processes: processes, snapshot: capturedSnapshot)
+                    return (external, detected)
+                }.value
+            }
+            guard let self, self.lifecycleGeneration == generation, self.probeToken == token else { return }
+            self.probeTask = nil
+            guard !Task.isCancelled, self.isMonitoring else { return }
+            var installedNewListeners = false
+            if let external = result.external {
+                installedNewListeners = self.reconcileInputListeners(external: external)
+            }
+            self.updateActiveCall(result.detected)
+            guard self.lifecycleGeneration == generation,
+                  self.probeToken == token,
+                  self.isMonitoring else { return }
+            self.flushProbeWaiters(completedToken: token, generation: generation)
+            if installedNewListeners || self.needsProbeAgain || self.needsProcessRefresh {
+                self.scheduleProbe(refreshProcessListeners: false)
+            }
+        }
+    }
+
+    private func flushProbeWaiters(completedToken: UInt64, generation: UInt64) {
+        guard !probeWaiters.isEmpty else { return }
+        var remaining: [ProbeWaiter] = []
+        var ready: [ProbeWaiter] = []
+        for waiter in probeWaiters {
+            if waiter.generation == generation && waiter.targetToken <= completedToken {
+                ready.append(waiter)
+            } else {
+                remaining.append(waiter)
+            }
+        }
+        probeWaiters = remaining
+        let call = activeCall
+        for waiter in ready {
+            waiter.continuation.resume(returning: call)
+        }
+    }
+
+    private func cancelProbeWaiter(id: UInt64) {
+        guard let idx = probeWaiters.firstIndex(where: { $0.id == id }) else { return }
+        let waiter = probeWaiters.remove(at: idx)
+        waiter.continuation.resume(returning: activeCall)
+    }
+
+    private func reconcileInputListeners(external: Set<AudioObjectID>) -> Bool {
+        inputs = inputs.filter { external.contains($0.key) }
+        var installedNew = false
+        for process in external where inputs[process] == nil {
+            if let listener = try? Listener(object: process, selector: kAudioProcessPropertyIsRunningInput, onChange: {
+                [weak self] in
+                Task { @MainActor in self?.scheduleProbe(refreshProcessListeners: false) }
+            }) {
+                inputs[process] = listener
+                installedNew = true
+            }
+        }
+        return installedNew
+    }
+
+    private nonisolated static func probeActiveCallOffMain(
+        processes: [AudioObjectID],
+        snapshot: RunningAppSnapshot
+    ) -> ActiveConferenceCall? {
         var browsers: [(pid: pid_t, bundleID: String)] = []
         for process in processes {
             var running: UInt32 = 0
             guard Self.read(process, kAudioProcessPropertyIsRunningInput, into: &running), running != 0,
                   let pid = Self.externalPID(for: process) else { continue }
-            let appBundleID = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
-            guard let bundleID = appBundleID ?? Self.audioBundleID(for: process) else { continue }
+            guard let bundleID = snapshot.bundleByPID[pid] ?? Self.audioBundleID(for: process) else { continue }
             if ConferenceCallCatalog.isBrowser(bundleID) {
                 browsers.append((pid, bundleID))
             } else if let browserBundleID = ConferenceCallCatalog.browserBundleID(forHelper: bundleID) {
                 // Chromium can open the microphone in a helper while the browser owns the window.
-                for browser in NSRunningApplication.runningApplications(withBundleIdentifier: browserBundleID) {
-                    browsers.append((browser.processIdentifier, browser.bundleIdentifier ?? browserBundleID))
+                for browserPID in snapshot.pidsByBundleID[browserBundleID] ?? [] {
+                    browsers.append((browserPID, browserBundleID))
                 }
             } else if let call = ConferenceCallCatalog.match(bundleID: bundleID) {
                 return call
             }
         }
 
-        let zoomApps = Self.runningZoomApplications()
+        let zoomApps = snapshot.zoomApps
         guard !browsers.isEmpty || !zoomApps.isEmpty else { return nil }
         let titles = Self.onScreenWindowTitles()
         var browserFallback: ActiveConferenceCall?
@@ -344,9 +556,9 @@ public final class CallDetector {
             browserFallback = browserFallback ?? call
         }
         for app in zoomApps {
-            for title in titles[app.processIdentifier, default: []] {
+            for title in titles[app.pid, default: []] {
                 if let call = ConferenceCallCatalog.matchActiveMeetingWindow(
-                    bundleID: app.bundleIdentifier ?? ConferenceCallCatalog.zoomBundleID, windowTitle: title
+                    bundleID: app.bundleID, windowTitle: title
                 ) {
                     return call
                 }
@@ -359,7 +571,7 @@ public final class CallDetector {
         NSRunningApplication.runningApplications(withBundleIdentifier: ConferenceCallCatalog.zoomBundleID)
     }
 
-    private static func onScreenWindowTitles() -> [pid_t: [String]] {
+    private nonisolated static func onScreenWindowTitles() -> [pid_t: [String]] {
         let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements],
                                                 kCGNullWindowID) as? [[String: Any]] ?? []
         var titles: [pid_t: [String]] = [:]
@@ -371,32 +583,19 @@ public final class CallDetector {
         return titles
     }
 
-    private static func externalPID(for process: AudioObjectID) -> pid_t? {
+    private nonisolated static func externalPID(for process: AudioObjectID) -> pid_t? {
         var pid = pid_t(0)
         guard read(process, kAudioProcessPropertyPID, into: &pid), pid > 0, pid != getpid() else { return nil }
         return pid
     }
 
-    private static func audioBundleID(for process: AudioObjectID) -> String? {
+    private nonisolated static func audioBundleID(for process: AudioObjectID) -> String? {
         var bundle: Unmanaged<CFString>?
         guard read(process, kAudioProcessPropertyBundleID, into: &bundle) else { return nil }
         return bundle.map { $0.takeRetainedValue() as String }
     }
 
-    private func refreshProcesses() {
-        guard processList != nil, let processes = Self.audioProcesses() else { return }
-        let external = Set(processes.filter { Self.externalPID(for: $0) != nil })
-        inputs = inputs.filter { external.contains($0.key) }
-        for process in external where inputs[process] == nil {
-            inputs[process] = try? Listener(object: process, selector: kAudioProcessPropertyIsRunningInput) {
-                [weak self] in
-                Task { @MainActor in self?.refreshActivity() }
-            }
-        }
-        updateActiveCall(probeActiveCall(processes: processes))
-    }
-
-    private static func audioProcesses() -> [AudioObjectID]? {
+    private nonisolated static func audioProcesses() -> [AudioObjectID]? {
         let system = AudioObjectID(kAudioObjectSystemObject)
         var address = property(kAudioHardwarePropertyProcessObjectList)
         var size: UInt32 = 0
@@ -412,20 +611,17 @@ public final class CallDetector {
         return Array(processes.prefix(Int(size) / stride))
     }
 
-    private func refreshActivity() {
-        let detected = processList == nil ? nil : probeActiveCall()
-        updateActiveCall(detected)
-    }
-
     private func updateActiveCall(_ detected: ActiveConferenceCall?) {
         guard detected != activeCall else { return }
+        let generation = lifecycleGeneration
         activeCall = detected
         onCallChange?(detected)
+        guard lifecycleGeneration == generation, activeCall == detected else { return }
         onChange(detected != nil)
     }
 
-    private static func read<Value>(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector,
-                                    into value: inout Value) -> Bool {
+    private nonisolated static func read<Value>(_ object: AudioObjectID, _ selector: AudioObjectPropertySelector,
+                                                into value: inout Value) -> Bool {
         var address = property(selector)
         var size = UInt32(MemoryLayout<Value>.size)
         return withUnsafeMutableBytes(of: &value) { bytes in
