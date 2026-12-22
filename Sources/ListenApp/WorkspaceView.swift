@@ -109,7 +109,7 @@ struct WorkspaceView: View {
         }
         .safeAreaInset(edge: .bottom, alignment: .center, spacing: 0) {
             VStack(spacing: 8) {
-                if model.isRecording {
+                if model.isRecording && hasRecordingNotices {
                     recordingNotices
                 }
                 if model.isRecording || model.currentDocument == nil {
@@ -829,6 +829,11 @@ struct WorkspaceView: View {
         return URL(string: securityPane)
     }
 
+    private var hasRecordingNotices: Bool {
+        recordingWarning != nil
+            || (model.callEndCountdown != nil && model.settings.callEndCountdownSurface == .inWindow)
+    }
+
     private var recordingNotices: some View {
         VStack(spacing: 8) {
             if let warning = recordingWarning {
@@ -981,25 +986,45 @@ struct WorkspaceView: View {
 
     private func editor(_ document: MeetingDocument) -> some View {
         @Bindable var document = document
-        return VStack(alignment: .leading, spacing: 14) {
-            meetingHeader(document)
-            SpeakerStatusBanner(model: model, document: document)
-            if !document.screenshotURLs.isEmpty || (model.canControlScreenCapture(for: document)
-                && (model.screenShareDetected || model.manualShareOverride)) {
-                screenshots(document)
-            }
-            if let brief = document.previousBrief {
-                previousMeetingBrief(brief, document: document)
-            }
+        return GeometryReader { editorGeometry in
+            let maxChromeHeight = ParticipantFlowGeometry.maxEditorHeaderChromeHeight(
+                viewportHeight: editorGeometry.size.height,
+                bottomSafeAreaInset: editorGeometry.safeAreaInsets.bottom
+            )
+            VStack(alignment: .leading, spacing: 14) {
+                VStack(alignment: .leading, spacing: 6) {
+                    meetingTitleRow(document)
+                    ScrollView(.vertical) {
+                        VStack(alignment: .leading, spacing: 12) {
+                            meetingMetadata(document)
+                            SpeakerStatusBanner(model: model, document: document)
+                            if !document.screenshotURLs.isEmpty || (model.canControlScreenCapture(for: document)
+                                && (model.screenShareDetected || model.manualShareOverride)) {
+                                screenshots(document)
+                            }
+                            if let brief = document.previousBrief {
+                                previousMeetingBrief(brief, document: document)
+                            }
+                        }
+                        .padding(.vertical, 1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .scrollBounceBehavior(.basedOnSize)
+                    .scrollIndicators(.automatic)
+                    .defaultScrollAnchor(.top)
+                    .frame(maxHeight: maxChromeHeight)
+                    .fixedSize(horizontal: false, vertical: true)
+                }
 
-            Rectangle().fill(ListenTokens.hairline).frame(height: 0.5).accessibilityHidden(true)
-            meetingNotes(document)
-                .layoutPriority(1)
+                Rectangle().fill(ListenTokens.hairline).frame(height: 0.5).accessibilityHidden(true)
+                meetingNotes(document)
+                    .layoutPriority(1)
+            }
+            .frame(maxWidth: ListenTokens.notesMeasure, maxHeight: .infinity, alignment: .topLeading)
+            .padding(.horizontal, ListenTokens.notesPadding)
+            .padding(.vertical, 24)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         }
-        .frame(maxWidth: ListenTokens.notesMeasure, maxHeight: .infinity, alignment: .topLeading)
-        .padding(.horizontal, ListenTokens.notesPadding)
-        .padding(.vertical, 24)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .background(ListenTokens.canvas)
         .sheet(isPresented: Binding(
             get: { document.audioSampleDraft != nil },
@@ -1034,7 +1059,30 @@ struct WorkspaceView: View {
         }
     }
 
-    private func meetingHeader(_ document: MeetingDocument) -> some View {
+    private func meetingTitleRow(_ document: MeetingDocument) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            TextField("Meeting Title", text: Binding(
+                get: { document.titleDraft ?? document.manifest.title },
+                set: { model.editTitle($0, in: document) }
+            ))
+            .font(.system(size: 26, weight: .semibold))
+            .tracking(-0.45)
+            .foregroundStyle(ListenTokens.inkPrimary)
+            .textFieldStyle(.plain)
+            .focused($focusedTitle, equals: document.manifest.meetingID)
+            .disabled(!model.canEditTitle(for: document))
+            .help("Edit the title of this meeting")
+            .onSubmit { model.submitTitle(for: document.manifest.meetingID) }
+            if document.suggestingTitle {
+                Text("Suggesting title…")
+                    .font(.caption)
+                    .foregroundStyle(ListenTokens.inkSecondary)
+                    .fixedSize()
+            }
+        }
+    }
+
+    private func meetingMetadata(_ document: MeetingDocument) -> some View {
         let participants = MeetingParticipants.summarize(
             paragraphs: document.paragraphs,
             manifestParticipants: document.manifest.participants,
@@ -1042,26 +1090,6 @@ struct WorkspaceView: View {
         )
         let start = document.manifest.startedAt
         return VStack(alignment: .leading, spacing: 6) {
-            HStack(alignment: .firstTextBaseline, spacing: 8) {
-                TextField("Meeting Title", text: Binding(
-                    get: { document.titleDraft ?? document.manifest.title },
-                    set: { model.editTitle($0, in: document) }
-                ))
-                .font(.system(size: 26, weight: .semibold))
-                .tracking(-0.45)
-                .foregroundStyle(ListenTokens.inkPrimary)
-                .textFieldStyle(.plain)
-                .focused($focusedTitle, equals: document.manifest.meetingID)
-                .disabled(!model.canEditTitle(for: document))
-                .help("Edit the title of this meeting")
-                .onSubmit { model.submitTitle(for: document.manifest.meetingID) }
-                if document.suggestingTitle {
-                    Text("Suggesting title…")
-                        .font(.caption)
-                        .foregroundStyle(ListenTokens.inkSecondary)
-                        .fixedSize()
-                }
-            }
             ParticipantFlowLayout {
                 HStack(spacing: 5) {
                     Text(start.formatted(date: .abbreviated, time: .shortened))
@@ -1070,6 +1098,7 @@ struct WorkspaceView: View {
                         Text((end.timeIntervalSince(start) / 60).formatted(.number.precision(.fractionLength(0))) + "m")
                     }
                 }
+                .lineLimit(1)
                 .font(.system(size: 12))
                 .foregroundStyle(ListenTokens.inkSecondary)
                 .frame(minHeight: 24)
@@ -1729,40 +1758,32 @@ final class ScreenshotThumbnailCache {
 }
 
 private struct ParticipantFlowLayout: Layout {
-    private let spacing: CGFloat = 5
+    private let spacing: CGFloat = ParticipantFlowGeometry.defaultSpacing
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        arrange(subviews, width: proposal.width ?? .infinity)
+        let idealSizes = subviews.map { $0.sizeThatFits(.unspecified) }
+        return ParticipantFlowGeometry.sizeThatFits(
+            itemSizes: idealSizes,
+            proposedWidth: proposal.width,
+            spacing: spacing
+        )
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        _ = arrange(subviews, width: bounds.width, origin: bounds.origin)
-    }
-
-    private func arrange(_ subviews: Subviews, width: CGFloat, origin: CGPoint? = nil) -> CGSize {
-        var x: CGFloat = 0
-        var y: CGFloat = 0
-        var rowHeight: CGFloat = 0
-        var contentWidth: CGFloat = 0
-        for subview in subviews {
-            let ideal = subview.sizeThatFits(.unspecified)
-            let size = ideal.width <= width ? ideal
-                : subview.sizeThatFits(ProposedViewSize(width: width, height: nil))
-            if x > 0, x + spacing + size.width > width {
-                x = 0
-                y += rowHeight + spacing
-                rowHeight = 0
-            }
-            if x > 0 { x += spacing }
-            if let origin {
-                subview.place(at: CGPoint(x: origin.x + x, y: origin.y + y), anchor: .topLeading,
-                              proposal: ProposedViewSize(size))
-            }
-            x += size.width
-            rowHeight = max(rowHeight, size.height)
-            contentWidth = max(contentWidth, x)
+        let idealSizes = subviews.map { $0.sizeThatFits(.unspecified) }
+        let arrangement = ParticipantFlowGeometry.arrange(
+            itemSizes: idealSizes,
+            maxWidth: bounds.width,
+            spacing: spacing
+        )
+        for (subview, placement) in zip(subviews, arrangement.placements) {
+            subview.place(
+                at: CGPoint(x: bounds.origin.x + placement.origin.x,
+                            y: bounds.origin.y + placement.origin.y),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(placement.size)
+            )
         }
-        return CGSize(width: contentWidth, height: y + rowHeight)
     }
 }
 
