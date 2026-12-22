@@ -670,6 +670,29 @@ public actor MeetingStore {
         }
     }
 
+    /// Instantly collapses microphone turns to solo-mic (`Me`) and transitions `captureMode` to `.onlineSolo`
+    /// under one meeting lock and a single manifest write, without re-diarizing audio tracks.
+    /// Preserves explicit manual labels and normalizes auto-generated `"System Speaker "` prefixes to `"Speaker "`.
+    public func collapseMicToSolo(in id: MeetingID, privacyMode: Bool) throws -> MeetingDetails {
+        try updateSpeakers(in: id, privacyMode: privacyMode, targetCaptureMode: .onlineSolo) { turns in
+            turns.compactMap { turn -> (TranscriptTurn, [TranscriptTurn])? in
+                if turn.track == .mic {
+                    // Preserve explicit manual speaker labels and their original cluster identity for future reanalysis.
+                    guard turn.speakerSource != .manual else { return nil }
+                    let updated = turn.assigningSpeaker("Me", source: .trackDefault, cluster: "mic:me")
+                    return updated == turn ? nil : (turn, [updated])
+                } else if turn.track == .system,
+                          turn.speakerSource == .diarizer,
+                          turn.speaker.hasPrefix("System Speaker ") {
+                    let normalized = String(turn.speaker.dropFirst("System ".count))
+                    let updated = turn.assigningSpeaker(normalized, source: .diarizer, cluster: turn.speakerCluster)
+                    return updated == turn ? nil : (turn, [updated])
+                }
+                return nil
+            }
+        }
+    }
+
     @discardableResult
     public func saveNotes(_ notes: String, for id: MeetingID, privacyMode: Bool) throws -> MeetingManifest {
         if active[id]?.manifest.privacyMode == privacyMode {
@@ -785,6 +808,7 @@ public actor MeetingStore {
     }
 
     private func updateSpeakers(in id: MeetingID, privacyMode: Bool, publishWhileRecording: Bool = false,
+                                targetCaptureMode: CaptureMode? = nil,
                                 updates: ([TranscriptTurn]) -> [(TranscriptTurn, [TranscriptTurn])]) throws -> MeetingDetails {
         let isActive = active[id]?.manifest.privacyMode == privacyMode
         guard var meeting = try (isActive ? recording(id) : completedMeeting(id, privacyMode: privacyMode)) else {
@@ -794,6 +818,7 @@ public actor MeetingStore {
         let lock = meeting.lock
         return try withExtendedLifetime(lock) {
             let changed = updates(meeting.journal.turns).filter { old, revised in revised != [old] }
+            let modeChanged = targetCaptureMode != nil && targetCaptureMode != meeting.manifest.captureMode
             if let (old, revised) = changed.first {
                 let payload: LiveEvent.Payload
                 if changed.count == 1, revised.count == 1, let turn = revised.first, turn.turnID == old.turnID {
@@ -803,6 +828,9 @@ public actor MeetingStore {
                                                  turns: changed.flatMap { $0.1 }))
                 }
                 try append(payload, at: Date(), to: &meeting)
+                if let targetCaptureMode {
+                    meeting.manifest.captureMode = targetCaptureMode
+                }
                 if isActive {
                     meeting.manifest.revision += 1
                     updateParticipants(&meeting)
@@ -811,6 +839,11 @@ public actor MeetingStore {
                 } else {
                     try publishSpeakerAmendments(&meeting)
                 }
+            } else if let targetCaptureMode, modeChanged {
+                meeting.manifest.captureMode = targetCaptureMode
+                meeting.manifest.revision += 1
+                if isActive { active[id] = meeting }
+                try writeManifest(meeting)
             }
             let notes = try savedNotes(meeting)
             if !changed.isEmpty && isActive && publishWhileRecording { try writeMarkdown(meeting, notes: notes) }

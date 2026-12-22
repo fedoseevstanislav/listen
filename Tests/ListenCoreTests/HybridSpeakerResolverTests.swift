@@ -733,6 +733,178 @@ struct HybridSpeakerResolverTests {
         #expect(noSnapshot.turns.prefix(2).map(\.speaker) == ["Me", "Mic Speaker S2"])
     }
 
+    @Test
+    func collapseMicToSoloUpdatesTurnsWithoutAudioOrDiarizer() async throws {
+        let fixture = TestPaths()
+        defer { fixture.remove() }
+        let paths = try fixture.make()
+        let meetings = MeetingStore(paths: paths)
+        let manifest = try await meetings.startMeeting(title: "Long Call", captureMode: .onlineSharedMic, sttEngine: "fixture")
+        let id = manifest.meetingID
+
+        let t1 = TranscriptTurn(startSec: 0, endSec: 5, track: .mic, speaker: "Mic Speaker S1",
+                                speakerSource: .diarizer, text: "Pre-call noise", speakerCluster: "mic:cluster:S1")
+        let t2 = TranscriptTurn(startSec: 10, endSec: 20, track: .mic, speaker: "Me",
+                                speakerSource: .voiceprint, text: "My main talk", speakerCluster: "mic:cluster:S2")
+        let t3 = TranscriptTurn(startSec: 25, endSec: 35, track: .system, speaker: "Remote Colleague",
+                                speakerSource: .voiceprint, text: "Remote voiceprint", speakerCluster: "system:cluster:S1")
+        let t4 = TranscriptTurn(startSec: 40, endSec: 50, track: .system, speaker: "System Speaker S2",
+                                speakerSource: .diarizer, text: "Remote cluster", speakerCluster: "system:cluster:S2")
+        let t5 = TranscriptTurn(startSec: 55, endSec: 60, track: .mic, speaker: "Mic Speaker S3",
+                                speakerSource: .diarizer, text: "Tiny artifact", speakerCluster: "mic:cluster:S3")
+        for turn in [t1, t2, t3, t4, t5] { try await meetings.appendTurn(turn, to: id) }
+        _ = try await meetings.finalizeMeeting(id)
+
+        let collapsed = try await meetings.collapseMicToSolo(in: id, privacyMode: false)
+        #expect(collapsed.manifest.captureMode == .onlineSolo)
+        #expect(collapsed.turns.map(\.speaker) == ["Me", "Me", "Remote Colleague", "Speaker S2", "Me"])
+        #expect(collapsed.turns.map(\.speakerSource) == [.trackDefault, .trackDefault, .voiceprint, .diarizer, .trackDefault])
+        #expect(collapsed.turns.map(\.speakerCluster) == ["mic:me", "mic:me", "system:cluster:S1", "system:cluster:S2", "mic:me"])
+        #expect(collapsed.manifest.participants == ["Me", "Remote Colleague", "Speaker S2"])
+
+        let reloaded = try #require(try await MeetingStore(paths: paths).details(for: id, privacyMode: false))
+        #expect(reloaded.manifest.captureMode == .onlineSolo)
+        #expect(reloaded.turns.map(\.speaker) == ["Me", "Me", "Remote Colleague", "Speaker S2", "Me"])
+        #expect(reloaded.manifest.participants == ["Me", "Remote Colleague", "Speaker S2"])
+
+        // A manually labeled mic cluster must keep its cluster identity across collapse -> switch back -> reanalysis.
+        let manualGuest = TranscriptTurn(startSec: 65, endSec: 75, track: .mic, speaker: "Guest Speaker",
+                                         speakerSource: .manual, text: "Guest remark", speakerCluster: "mic:cluster:S9")
+        let manifest2 = try await meetings.startMeeting(title: "Manual Preserve", captureMode: .onlineSharedMic, sttEngine: "fixture")
+        let id2 = manifest2.meetingID
+        let autoMe = TranscriptTurn(startSec: 0, endSec: 5, track: .mic, speaker: "Mic Speaker S1",
+                                    speakerSource: .diarizer, text: "Host remark", speakerCluster: "mic:cluster:S1")
+        try await meetings.appendTurn(autoMe, to: id2)
+        try await meetings.appendTurn(manualGuest, to: id2)
+        _ = try await meetings.finalizeMeeting(id2)
+
+        let collapsed2 = try await meetings.collapseMicToSolo(in: id2, privacyMode: false)
+        #expect(collapsed2.manifest.captureMode == .onlineSolo)
+        #expect(collapsed2.turns.map(\.speaker) == ["Me", "Guest Speaker"])
+        #expect(collapsed2.turns.map(\.speakerCluster) == ["mic:me", "mic:cluster:S9"])
+
+        // Switching back to shared mic and re-resolving preserves the manual label on mic:cluster:S9.
+        let voiceprints = try VoiceprintStore(paths: paths)
+        let diarizer = ScriptedDiarizer { _ in
+            .init(segments: [
+                .init(startSec: 0, endSec: 5, clusterLabel: "S1"),
+                .init(startSec: 65, endSec: 75, clusterLabel: "S9"),
+            ], clusterEmbeddings: ["S1": (Self.vector, 5), "S9": ([0, 1] + [Float](repeating: 0, count: 190), 10)])
+        }
+        let resolver = HybridSpeakerResolver(diarizer: diarizer, voiceprints: voiceprints, meetings: meetings)
+        _ = try await meetings.updateCaptureMode(.onlineSharedMic, in: id2, privacyMode: false)
+        let reanalyzed = try #require(try await resolver.resolveAndApply(
+            to: id2, privacyMode: false, tracks: [.mic: fixture.root], zoomHints: []
+        ))
+        #expect(reanalyzed.meeting.turns.map(\.speaker) == ["Mic Speaker S1", "Guest Speaker"])
+        #expect(reanalyzed.meeting.turns.map(\.speakerSource) == [.diarizer, .manual])
+
+        // If speaker persistence fails without archived audio, captureMode remains .onlineSharedMic.
+        let manifest3 = try await meetings.startMeeting(title: "Fail Safe", captureMode: .onlineSharedMic, sttEngine: "fixture")
+        let id3 = manifest3.meetingID
+        try await meetings.appendTurn(autoMe, to: id3)
+        _ = try await meetings.finalizeMeeting(id3)
+        let journalURL = paths.meetingDirectory(id: id3, privacyMode: false).appendingPathComponent("live.jsonl")
+        try FileManager.default.setAttributes([.posixPermissions: 0o400], ofItemAtPath: journalURL.path)
+        var failed = false
+        do {
+            _ = try await meetings.collapseMicToSolo(in: id3, privacyMode: false)
+        } catch {
+            failed = true
+        }
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: journalURL.path)
+        #expect(failed)
+        let afterFail = try #require(try await MeetingStore(paths: paths).details(for: id3, privacyMode: false))
+        #expect(afterFail.manifest.captureMode == .onlineSharedMic)
+        #expect(afterFail.turns.map(\.speaker) == ["Mic Speaker S1"])
+
+        // If journal append succeeds but publishSpeakerAmendments fails (e.g. unreadable meeting.md),
+        // reload + retry recovers cleanly without archived audio and converges to .onlineSolo + collapsed turns.
+        let manifest4 = try await meetings.startMeeting(title: "Publish Fail Recovery", captureMode: .onlineSharedMic, sttEngine: "fixture")
+        let id4 = manifest4.meetingID
+        try await meetings.appendTurn(autoMe, to: id4)
+        try await meetings.appendTurn(t4, to: id4)
+        _ = try await meetings.finalizeMeeting(id4, notes: "Keep notes.")
+        let markdownURL4 = paths.meetingDirectory(id: id4, privacyMode: false).appendingPathComponent("meeting.md")
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: markdownURL4.path)
+        var publishFailed = false
+        do {
+            _ = try await meetings.collapseMicToSolo(in: id4, privacyMode: false)
+        } catch {
+            publishFailed = true
+        }
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: markdownURL4.path)
+        #expect(publishFailed)
+
+        // Reload publishes the already-journaled collapsed turns while captureMode remains retryable (.onlineSharedMic).
+        let afterReload = try #require(try await MeetingStore(paths: paths).details(for: id4, privacyMode: false))
+        #expect(afterReload.manifest.captureMode == .onlineSharedMic)
+        #expect(afterReload.turns.map(\.speaker) == ["Me", "Speaker S2"])
+        #expect(afterReload.notes == "Keep notes.")
+
+        // Retrying collapseMicToSolo finishes the transition to .onlineSolo with notes and speakers intact.
+        let retried = try await meetings.collapseMicToSolo(in: id4, privacyMode: false)
+        #expect(retried.manifest.captureMode == .onlineSolo)
+        #expect(retried.turns.map(\.speaker) == ["Me", "Speaker S2"])
+        #expect(retried.manifest.participants == ["Me", "Speaker S2"])
+        #expect(retried.notes == "Keep notes.")
+
+        let verified = try #require(try await MeetingStore(paths: paths).details(for: id4, privacyMode: false))
+        #expect(verified.manifest.captureMode == .onlineSolo)
+        #expect(verified.turns.map(\.speaker) == ["Me", "Speaker S2"])
+        #expect(verified.notes == "Keep notes.")
+    }
+
+    @Test
+    func sharedMicPrunesTinyPhantomMicroClusterButPreservesSubstantiveSecondSpeaker() async throws {
+        let fixture = TestPaths()
+        defer { fixture.remove() }
+        let paths = try fixture.make()
+        let voiceprints = try VoiceprintStore(paths: paths)
+        let meetings = MeetingStore(paths: paths)
+        let me = try await voiceprints.createProfile(displayName: "Me", isSelf: true)
+        try await voiceprints.enrollSample(profileID: me.id, vector: Self.vector, durationSec: 10)
+        let otherVector: [Float] = [0, 1] + [Float](repeating: 0, count: 190)
+
+        // Scenario A: 180 s dominant Me + 1 tiny 2 s unmatched micro-cluster S3 (< 2%, <= 2 turns, < 15 s) -> folded into Me.
+        let diarizerA = ScriptedDiarizer { _ in
+            .init(
+                segments: [
+                    .init(startSec: 0, endSec: 180, clusterLabel: "S1"),
+                    .init(startSec: 185, endSec: 187, clusterLabel: "S3"),
+                ],
+                clusterEmbeddings: ["S1": (Self.vector, 180), "S3": (otherVector, 2)]
+            )
+        }
+        let resolverA = HybridSpeakerResolver(diarizer: diarizerA, voiceprints: voiceprints, meetings: meetings)
+        let turnsA = [
+            TranscriptTurn(startSec: 0, endSec: 180, track: .mic, speaker: "Unknown", speakerSource: .trackDefault, text: "Long monologue"),
+            TranscriptTurn(startSec: 185, endSec: 187, track: .mic, speaker: "Unknown", speakerSource: .trackDefault, text: "Yeah"),
+        ]
+        let resA = try await resolverA.resolve(mode: .onlineSharedMic, tracks: [.mic: fixture.root], turns: turnsA)
+        #expect(resA.turns.map(\.speaker) == ["Me", "Me"])
+        #expect(resA.turns.map(\.speakerCluster) == ["mic:cluster:S1", "mic:cluster:S1"])
+
+        // Scenario B: 180 s dominant Me + 25 s second room speaker S2 (>= 15 s) -> kept distinct!
+        let diarizerB = ScriptedDiarizer { _ in
+            .init(
+                segments: [
+                    .init(startSec: 0, endSec: 180, clusterLabel: "S1"),
+                    .init(startSec: 185, endSec: 210, clusterLabel: "S2"),
+                ],
+                clusterEmbeddings: ["S1": (Self.vector, 180), "S2": (otherVector, 25)]
+            )
+        }
+        let resolverB = HybridSpeakerResolver(diarizer: diarizerB, voiceprints: voiceprints, meetings: meetings)
+        let turnsB = [
+            TranscriptTurn(startSec: 0, endSec: 180, track: .mic, speaker: "Unknown", speakerSource: .trackDefault, text: "Long monologue"),
+            TranscriptTurn(startSec: 185, endSec: 210, track: .mic, speaker: "Unknown", speakerSource: .trackDefault, text: "Room colleague response"),
+        ]
+        let resB = try await resolverB.resolve(mode: .onlineSharedMic, tracks: [.mic: fixture.root], turns: turnsB)
+        #expect(resB.turns.map(\.speaker) == ["Me", "Mic Speaker S2"])
+        #expect(resB.turns.map(\.speakerCluster) == ["mic:cluster:S1", "mic:cluster:S2"])
+    }
+
     private func turns() -> [TranscriptTurn] {
         [.init(startSec: 0, endSec: 3, track: .mic, speaker: "Unknown", speakerSource: .trackDefault, text: "Local"),
          .init(startSec: 0, endSec: 3, track: .system, speaker: "Unknown", speakerSource: .trackDefault, text: "Remote")]

@@ -253,6 +253,7 @@ public struct HybridSpeakerResolver: Sendable {
             }
             let orderedTurns = trackTurns.sorted { $0.startSec < $1.startSec }
             var cursor = 0
+            var initialPiecesByTurnID: [String: [(TranscriptTurn, String)]] = [:]
             for turn in orderedTurns {
                 if let coveredUntil = result.coveredUntilSec, turn.endSec > coveredUntil + 0.05 {
                     continue
@@ -268,11 +269,32 @@ public struct HybridSpeakerResolver: Sendable {
                 let preserveManual = turn.speakerSource == .manual && turn.speakerCluster != "mic:me"
                 let split = preserveManual ? [] : turn.splitByWordLabels(wordLabels ?? [])
                 let pieces = split.isEmpty ? [(turn, label)] : split
-                piecesByTurnID[turn.turnID] = pieces.map { piece, label in
-                    let key = Self.clusterKey(track, label)
+                initialPiecesByTurnID[turn.turnID] = pieces.map { ($0.0, Self.clusterKey(track, $0.1)) }
+            }
+
+            let microClusterRemap = Self.prunedMicMicroClusters(
+                track: track,
+                mode: mode,
+                piecesByTurnID: initialPiecesByTurnID,
+                assignments: assignments
+            )
+
+            if mode == .onlineSharedMic, track == .mic, !microClusterRemap.isEmpty {
+                let remainingKeys = Set(initialPiecesByTurnID.values.flatMap { pieces in
+                    pieces.map { microClusterRemap[$0.1] ?? $0.1 }
+                })
+                if remainingKeys.count == 1, let onlyKey = remainingKeys.first, assignments[onlyKey] == nil {
+                    assignments[onlyKey] = ("Me", .trackDefault)
+                }
+            }
+
+            for (turnID, pieces) in initialPiecesByTurnID {
+                piecesByTurnID[turnID] = pieces.map { piece, rawKey in
+                    let key = microClusterRemap[rawKey] ?? rawKey
                     if assignments[key] == nil {
+                        let rawLabel = Self.clusterLabel(from: key)
                         let prefix = mode == .onlineSharedMic ? (track == .mic ? "Mic " : "System ") : ""
-                        assignments[key] = ("\(prefix)Speaker \(label)", .diarizer)
+                        assignments[key] = ("\(prefix)Speaker \(rawLabel)", .diarizer)
                     }
                     if track == .system, assignments[key]?.source == .diarizer {
                         unresolvedSystemClusters.insert(key)
@@ -387,5 +409,59 @@ public struct HybridSpeakerResolver: Sendable {
 
     private static func clusterKey(_ track: AudioTrack, _ label: String) -> String {
         "\(track.rawValue):cluster:\(label)"
+    }
+
+    private static func clusterLabel(from key: String) -> String {
+        if let range = key.range(of: ":cluster:") {
+            return String(key[range.upperBound...])
+        }
+        return key
+    }
+
+    /// Folds tiny unmatched phantom mic micro-clusters (<= 2 turns, < 15 s, < 2% of speech)
+    /// into the dominant mic speaker on longer shared-mic recordings (>= 120 s of mic speech).
+    private static func prunedMicMicroClusters(
+        track: AudioTrack,
+        mode: CaptureMode,
+        piecesByTurnID: [String: [(TranscriptTurn, String)]],
+        assignments: [String: (name: String, source: SpeakerSource)]
+    ) -> [String: String] {
+        guard mode == .onlineSharedMic, track == .mic else { return [:] }
+        struct ClusterStats {
+            var durationSec: Double = 0
+            var turnCount: Int = 0
+            var hasManual = false
+        }
+        var statsByKey: [String: ClusterStats] = [:]
+        var totalMicSec: Double = 0
+        for pieces in piecesByTurnID.values {
+            for (piece, key) in pieces {
+                let dur = max(0, piece.endSec - piece.startSec)
+                var stat = statsByKey[key, default: ClusterStats()]
+                stat.durationSec += dur
+                stat.turnCount += 1
+                if piece.speakerSource == .manual && piece.speakerCluster != "mic:me" {
+                    stat.hasManual = true
+                }
+                statsByKey[key] = stat
+                totalMicSec += dur
+            }
+        }
+        guard statsByKey.count > 1, totalMicSec >= 120.0 else { return [:] }
+        guard let dominant = statsByKey.max(by: {
+            if $0.value.durationSec != $1.value.durationSec { return $0.value.durationSec < $1.value.durationSec }
+            return $0.key > $1.key
+        }), dominant.value.durationSec / totalMicSec >= 0.60 else { return [:] }
+
+        var remap: [String: String] = [:]
+        for (key, stat) in statsByKey where key != dominant.key {
+            guard !stat.hasManual,
+                  assignments[key]?.source != .voiceprint,
+                  stat.turnCount <= 2,
+                  stat.durationSec < 15.0,
+                  stat.durationSec / totalMicSec < 0.02 else { continue }
+            remap[key] = dominant.key
+        }
+        return remap
     }
 }

@@ -86,6 +86,7 @@ final class MeetingDocument {
     var previousNotesBeforeEnhance: String?
     var previousBrief: PreviousMeetingBrief?
     var editingSpeaker = false
+    var captureModePinnedByUser = false
     var availableAudioTracks: Set<AudioTrack> = []
     var hasAudioArchive: Bool { !availableAudioTracks.isEmpty }
     var audioSampleDraft: AudioSampleDraft?
@@ -730,7 +731,7 @@ final class AppModel: ObservableObject {
         }
         configuringStorage = false
         let detector = CallDetector(
-            onCallChange: { [weak self] in self?.activeCall = $0 },
+            onCallChange: { [weak self] in self?.handleActiveCallChanged($0) },
             onChange: { [weak self] _ in self?.scheduleTriggers() }
         )
         self.detector = detector
@@ -1376,7 +1377,7 @@ final class AppModel: ObservableObject {
     private func startCallEndMonitoring(for id: MeetingID) {
         stopCallEndMonitoring()
         let call = detector?.probeActiveCall()
-        activeCall = call
+        handleActiveCallChanged(call)
         _ = callEndMonitor.update(activeCall: call, at: Date())
         callEndTask = Task { [weak self] in
             while !Task.isCancelled {
@@ -1394,7 +1395,7 @@ final class AppModel: ObservableObject {
                     continue
                 }
                 let call = self.detector?.probeActiveCall()
-                self.activeCall = call
+                self.handleActiveCallChanged(call)
                 switch self.callEndMonitor.update(activeCall: call, at: Date()) {
                 case .none:
                     self.callEndCountdown = nil
@@ -2245,6 +2246,11 @@ final class AppModel: ObservableObject {
             return !changingRecording && !document.editingSpeaker && !document.reanalyzing
                 && !document.savingVoiceSample && !deletingMeetingIDs.contains(id)
         }
+        if document.manifest.captureMode.isSharedMicrophone {
+            return !isFinalizing(id) && !isRecording && !changingRecording
+                && !document.reanalyzing && !document.editingSpeaker
+                && !document.savingVoiceSample && !deletingMeetingIDs.contains(id)
+        }
         return canReanalyzeSpeakers(for: document)
     }
 
@@ -2259,8 +2265,56 @@ final class AppModel: ObservableObject {
             return reidentifyHelp(for: document)
         }
         return isShared
-            ? "Switch microphone to Me only and re-identify speakers"
+            ? "Switch microphone to Me only"
             : "Separate multiple voices on this Mac’s microphone and re-identify speakers"
+    }
+
+    private func handleActiveCallChanged(_ call: ActiveConferenceCall?) {
+        activeCall = call
+        guard call != nil,
+              !settings.sharedMicrophoneRoom,
+              !changingRecording,
+              let id = recordingMeetingID,
+              let document = documents[id],
+              !document.captureModePinnedByUser,
+              !document.editingSpeaker,
+              document.manifest.captureMode == .onlineSharedMic else { return }
+        Task { [weak self, weak document] in
+            guard let self, let document else { return }
+            await self.autoSwitchRecordingToSoloMic(for: document)
+        }
+    }
+
+    private func autoSwitchRecordingToSoloMic(for document: MeetingDocument) async {
+        let id = document.manifest.meetingID
+        guard recordingMeetingID == id,
+              documents[id] === document,
+              !changingRecording,
+              !settings.sharedMicrophoneRoom,
+              !document.captureModePinnedByUser,
+              !document.editingSpeaker,
+              document.manifest.captureMode == .onlineSharedMic,
+              let store, let paths else { return }
+        document.editingSpeaker = true
+        defer { document.editingSpeaker = false }
+        do {
+            let updated = try await store.updateCaptureMode(.onlineSolo, in: id,
+                                                            privacyMode: document.manifest.privacyMode)
+            guard documents[id] === document else { return }
+            updateManifest(updated, in: document)
+            guard recordingMeetingID == id else { return }
+            if let worker = try? await transcriber?.value {
+                guard recordingMeetingID == id, documents[id] === document else { return }
+                await worker.updateCaptureMode(.onlineSolo)
+            }
+            guard recordingMeetingID == id, documents[id] === document else { return }
+            liveSpeakerSequence = 0
+            if !isPaused {
+                startLiveSpeakers(for: document, paths: paths, immediateFirstPass: true)
+            }
+        } catch {
+            // Non-fatal: keep recording in its current mode if mode update fails.
+        }
     }
 
     func toggleSharedMicrophone(for document: MeetingDocument) async {
@@ -2268,16 +2322,21 @@ final class AppModel: ObservableObject {
         guard canToggleSharedMicrophone(for: document), documents[id] === document,
               let store, let paths else { return }
         let nextMode: CaptureMode = document.manifest.captureMode.isSharedMicrophone ? .onlineSolo : .onlineSharedMic
+        document.captureModePinnedByUser = true
         if recordingMeetingID == id {
             document.editingSpeaker = true
             defer { document.editingSpeaker = false }
             do {
                 let updated = try await store.updateCaptureMode(nextMode, in: id,
                                                                 privacyMode: document.manifest.privacyMode)
+                guard documents[id] === document else { return }
                 updateManifest(updated, in: document)
+                guard recordingMeetingID == id else { return }
                 if let worker = try? await transcriber?.value {
+                    guard recordingMeetingID == id, documents[id] === document else { return }
                     await worker.updateCaptureMode(nextMode)
                 }
+                guard recordingMeetingID == id, documents[id] === document else { return }
                 liveSpeakerSequence = 0
                 if !isPaused {
                     startLiveSpeakers(for: document, paths: paths, immediateFirstPass: true)
@@ -2291,6 +2350,21 @@ final class AppModel: ObservableObject {
         document.speakerStatusOffersReidentify = false
         document.reanalyzing = true
         defer { document.reanalyzing = false }
+        if nextMode == .onlineSolo {
+            do {
+                let collapsed = try await store.collapseMicToSolo(in: id,
+                                                                  privacyMode: document.manifest.privacyMode)
+                if documents[id] === document {
+                    updateManifest(collapsed.manifest, in: document)
+                    updateTranscript(collapsed, in: document)
+                    document.clusterEmbeddings = document.clusterEmbeddings.filter { !$0.key.hasPrefix("mic:") }
+                }
+            } catch {
+                self.error = "Listen could not switch microphone speakers to Me only."
+            }
+            await refreshAudioArchive(for: document)
+            return
+        }
         do {
             let updated = try await store.updateCaptureMode(nextMode, in: id,
                                                             privacyMode: document.manifest.privacyMode)
