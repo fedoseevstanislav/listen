@@ -40,6 +40,21 @@ public struct FluidAudioParakeetProvider: STTProvider {
                            privacyMode: Bool) async throws -> [TranscriptTurn] {
         guard captureMode.permits(track) else { throw STTError.unsupportedTrack }
         let samples = try AudioConverter(sampleRate: 16_000).resampleAudioFile(wavURL)
+        return try await transcribeSamples(samples, wavURL: wavURL, track: track, captureMode: captureMode)
+    }
+
+    public func transcription(pcm16kSamples: [Float], track: AudioTrack, captureMode: CaptureMode,
+                              privacyMode: Bool) async throws -> STTResult? {
+        // Voiceprint matching requires a WAV URL; fall back to file-backed transcription when configured.
+        guard voiceprints == nil else { return nil }
+        guard captureMode.permits(track) else { throw STTError.unsupportedTrack }
+        let turns = try await transcribeSamples(pcm16kSamples, wavURL: nil, track: track, captureMode: captureMode)
+        return STTResult(turns: turns)
+    }
+
+    private func transcribeSamples(_ samples: [Float], wavURL: URL?, track: AudioTrack,
+                                   captureMode: CaptureMode) async throws -> [TranscriptTurn] {
+        guard !samples.isEmpty else { return [] }
         guard try await vad.detect(in: samples).contains(true) else { return [] }
         var decoder = try TdtDecoderState(decoderLayers: AsrModelVersion.ultra.decoderLayers)
         let input = samples.count >= 4_800 ? samples : samples + [Float](repeating: 0, count: 4_800 - samples.count)
@@ -59,7 +74,7 @@ public struct FluidAudioParakeetProvider: STTProvider {
         }
         let segments = try await Self.diarize(samples, cachedModelsOnly: cachedModelsOnly)
         let turns = Self.align(text: result.text, words: words, to: segments, track: track, duration: duration)
-        if let voiceprints { return try await voiceprints.match(wavURL: wavURL, turns: turns) }
+        if let voiceprints, let wavURL { return try await voiceprints.match(wavURL: wavURL, turns: turns) }
         return turns
     }
 

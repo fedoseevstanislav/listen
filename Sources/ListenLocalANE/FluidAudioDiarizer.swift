@@ -10,20 +10,33 @@ public actor FluidAudioDiarizer: IncrementalDiarizationProvider {
     }
 
     private let cachedModelsOnly: Bool
+    private let idleEvictionDelay: Duration
     private var manager: PreparedManager?
     private var embedder: CampPlusEmbedder?
     private var liveSessions: [SessionKey: LiveDiarizationSession] = [:]
     private var processing = false
     private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var idleEvictionTask: Task<Void, Never>?
+    private var evictionGeneration: UInt64 = 0
 
-    public init(cachedModelsOnly: Bool = false) {
+    public init(cachedModelsOnly: Bool = false, idleEvictionDelay: Duration = .seconds(180)) {
         self.cachedModelsOnly = cachedModelsOnly
+        self.idleEvictionDelay = idleEvictionDelay
+    }
+
+    deinit {
+        idleEvictionTask?.cancel()
     }
 
     public func diarize(wavURL: URL, track: AudioTrack) async throws -> ListenCore.DiarizationResult {
         try await withExclusiveAccess {
             try Task.checkCancellation()
-            let samples = try AudioConverter(sampleRate: 16_000).resampleAudioFile(wavURL)
+            let samples: [Float]
+            if let direct = try? WavChunkWriter.readFlushed16kMonoSamples(from: wavURL) {
+                samples = direct
+            } else {
+                samples = try AudioConverter(sampleRate: 16_000).resampleAudioFile(wavURL)
+            }
             guard !samples.isEmpty else { return .init(segments: []) }
             return try await diarizeSamples(samples)
         }
@@ -58,7 +71,7 @@ public actor FluidAudioDiarizer: IncrementalDiarizationProvider {
                 windowsProcessed += 1
             }
 
-            if windowsProcessed > 0 {
+            if windowsProcessed == maxWindowsPerPass {
                 let remaining = session.planNextWindow(availableDurationSec: availableDurationSec,
                                                        turnRanges: turnRanges)
                 hasPending = remaining.hasPendingAudio
@@ -69,21 +82,50 @@ public actor FluidAudioDiarizer: IncrementalDiarizationProvider {
     }
 
     public func endLiveSession(meetingID: MeetingID) async {
-        liveSessions = liveSessions.filter { $0.key.meetingID != meetingID }
+        await withExclusiveAccess {
+            liveSessions = liveSessions.filter { $0.key.meetingID != meetingID }
+        }
     }
 
-    private func withExclusiveAccess<T: Sendable>(_ body: () async throws -> T) async throws -> T {
+    private func withExclusiveAccess<T: Sendable>(_ body: () async throws -> T) async rethrows -> T {
         // An actor can reenter while Core ML is running. Keep each pass exclusive.
+        evictionGeneration &+= 1
+        idleEvictionTask?.cancel()
+        idleEvictionTask = nil
         if processing {
             await withCheckedContinuation { waiters.append($0) }
         } else {
             processing = true
         }
         defer {
-            if waiters.isEmpty { processing = false }
-            else { waiters.removeFirst().resume() }
+            if waiters.isEmpty {
+                processing = false
+                scheduleIdleEvictionIfNeeded()
+            } else {
+                waiters.removeFirst().resume()
+            }
         }
         return try await body()
+    }
+
+    private func scheduleIdleEvictionIfNeeded() {
+        guard !processing, liveSessions.isEmpty, manager != nil || embedder != nil else { return }
+        evictionGeneration &+= 1
+        let generation = evictionGeneration
+        let delay = idleEvictionDelay
+        let tolerance: Duration = delay >= .seconds(30) ? .seconds(15) : .milliseconds(10)
+        idleEvictionTask = Task { [weak self] in
+            do { try await Task.sleep(for: delay, tolerance: tolerance) } catch { return }
+            await self?.evictIdleModels(generation: generation)
+        }
+    }
+
+    private func evictIdleModels(generation: UInt64) {
+        guard generation == evictionGeneration, !Task.isCancelled,
+              !processing, waiters.isEmpty, liveSessions.isEmpty else { return }
+        manager = nil
+        embedder = nil
+        idleEvictionTask = nil
     }
 
     private func diarizeSamples(_ samples: [Float], includeStitchEmbeddings: Bool = false) async throws

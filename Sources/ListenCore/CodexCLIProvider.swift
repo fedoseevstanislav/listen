@@ -110,7 +110,7 @@ public struct FoundationProcessRunner: ProcessRunner {
                     throw DurableFile.error()
                 }
             }
-            let ready = descriptors.withUnsafeMutableBufferPointer { poll($0.baseAddress, nfds_t($0.count), 25) }
+            let ready = descriptors.withUnsafeMutableBufferPointer { poll($0.baseAddress, nfds_t($0.count), 150) }
             if ready < 0, errno == EINTR { continue }
             guard ready >= 0 else { throw DurableFile.error() }
             if descriptors[1].revents != 0, descriptors[1].fd != -1 {

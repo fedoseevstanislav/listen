@@ -51,7 +51,7 @@ public struct StoragePaths: Sendable {
             }
             // Online capture can create a WAV header before a system audio source is available.
             if info.st_size >= Int64(WavChunkWriter.headerByteCount + 2) {
-                tracks[track] = try validatedDirectory(url)
+                tracks[track] = url
             }
         }
         return tracks

@@ -108,18 +108,20 @@ public struct LiveDiarizationSession: Sendable {
         availableDurationSec: Double,
         turnRanges: [(startSec: Double, endSec: Double)]
     ) -> (window: LiveDiarizationWindow?, hasPendingAudio: Bool) {
-        let unresolved = turnRanges
-            .filter { $0.endSec > processedSec + 0.05 && $0.startSec < availableDurationSec }
-            .sorted { $0.startSec < $1.startSec }
-        guard let earliest = unresolved.first else { return (nil, false) }
-        let latestEnd = unresolved.map(\.endSec).max() ?? earliest.endSec
+        var earliestStart: Double?
+        var latestEnd = -Double.infinity
+        for range in turnRanges where range.endSec > processedSec + 0.05 && range.startSec < availableDurationSec {
+            earliestStart = min(earliestStart ?? range.startSec, range.startSec)
+            latestEnd = max(latestEnd, range.endSec)
+        }
+        guard let earliestStart else { return (nil, false) }
 
         // Jump over long silent gaps so we never run Core ML on minutes of silence.
         let commitFromSec: Double
         let windowStartSec: Double
-        if earliest.startSec > processedSec + config.overlapSec + 5.0 {
-            commitFromSec = earliest.startSec
-            windowStartSec = max(processedSec, earliest.startSec - config.overlapSec)
+        if earliestStart > processedSec + config.overlapSec + 5.0 {
+            commitFromSec = earliestStart
+            windowStartSec = max(processedSec, earliestStart - config.overlapSec)
         } else {
             commitFromSec = processedSec
             windowStartSec = max(baseStartSec, processedSec - config.overlapSec)
@@ -172,12 +174,15 @@ public struct LiveDiarizationSession: Sendable {
             return lhs < rhs
         }
 
+        let stitchUnits = stitchMap?.compactMapValues { Self.normalize($0.vector) }
+        let voiceprintUnits = chunkResult.clusterEmbeddings.compactMapValues { Self.normalize($0.vector) }
+
         func pairSimilarity(local: String, global: GlobalCluster) -> Float {
-            if let sVec = stitchMap?[local]?.vector, let sUnit = Self.normalize(sVec),
+            if let sUnit = stitchUnits?[local],
                let gCent = global.centroid, gCent.count == sUnit.count {
                 return Self.cosine(sUnit, gCent)
             }
-            if let vpVec = chunkResult.clusterEmbeddings[local]?.vector, let vpUnit = Self.normalize(vpVec) {
+            if let vpUnit = voiceprintUnits[local] {
                 if let gVP = global.voiceprintCentroid, gVP.count == vpUnit.count {
                     return Self.cosine(vpUnit, gVP)
                 }
@@ -220,21 +225,28 @@ public struct LiveDiarizationSession: Sendable {
         for local in embeddedLocals where localToGlobal[local] == nil {
             let stitchEmb = stitchMap?[local]
             let vpEmb = chunkResult.clusterEmbeddings[local]
-            let stitchUnit = stitchEmb.flatMap { Self.normalize($0.vector) }
-            let vpUnit = vpEmb.flatMap { Self.normalize($0.vector) }
+            let stitchUnit = stitchUnits?[local]
+            let vpUnit = voiceprintUnits[local]
             let primaryUnit = stitchMap != nil ? stitchUnit : vpUnit
             guard primaryUnit != nil || vpUnit != nil else { continue }
 
             // Check against newly created clusters from this same chunk to prevent intra-chunk over-split.
-            if let existing = clusters.enumerated().max(by: {
-                pairSimilarity(local: local, global: $0.element) < pairSimilarity(local: local, global: $1.element)
-            }), pairSimilarity(local: local, global: existing.element) >= config.mergeThreshold {
-                localToGlobal[local] = existing.offset
-                if existing.offset >= priorGlobalCount {
-                    clusters[existing.offset].totalDurationSec += max(0, committedDurationByLocal[local] ?? 0)
-                    if clusters[existing.offset].voiceprintCentroid == nil, let vpUnit {
-                        clusters[existing.offset].voiceprintCentroid = vpUnit
-                        clusters[existing.offset].voiceprintWeightSec = min(
+            var bestClusterIndex: Int?
+            var bestClusterSim: Float = -Float.infinity
+            for (idx, cluster) in clusters.enumerated() {
+                let sim = pairSimilarity(local: local, global: cluster)
+                if sim > bestClusterSim {
+                    bestClusterSim = sim
+                    bestClusterIndex = idx
+                }
+            }
+            if let existingOffset = bestClusterIndex, bestClusterSim >= config.mergeThreshold {
+                localToGlobal[local] = existingOffset
+                if existingOffset >= priorGlobalCount {
+                    clusters[existingOffset].totalDurationSec += max(0, committedDurationByLocal[local] ?? 0)
+                    if clusters[existingOffset].voiceprintCentroid == nil, let vpUnit {
+                        clusters[existingOffset].voiceprintCentroid = vpUnit
+                        clusters[existingOffset].voiceprintWeightSec = min(
                             config.maxCentroidWeightSec, max(1.0, vpEmb?.durationSec ?? 1.0)
                         )
                     }

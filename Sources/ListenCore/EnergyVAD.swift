@@ -21,6 +21,25 @@ public struct EnergyVAD: Sendable {
         }
     }
 
+    func containsSpeech(in pcm: Data) -> Bool {
+        let limit = Double(threshold * threshold)
+        return pcm.withUnsafeBytes { bytes in
+            let sampleCount = bytes.count / 2
+            for start in stride(from: 0, to: sampleCount, by: Self.frameSamples) {
+                let end = min(start + Self.frameSamples, sampleCount)
+                var energy = 0.0
+                for index in start..<end {
+                    let sample = Double(Int16(littleEndian: bytes.loadUnaligned(fromByteOffset: 2 * index, as: Int16.self)))
+                    energy += sample * sample
+                }
+                if energy / Double(end - start) / (32_768 * 32_768) > limit {
+                    return true
+                }
+            }
+            return false
+        }
+    }
+
     func frameEnergies(in pcm: Data) -> [Double] {
         pcm.withUnsafeBytes { bytes in
             let sampleCount = bytes.count / 2

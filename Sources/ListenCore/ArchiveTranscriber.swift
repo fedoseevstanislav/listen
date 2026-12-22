@@ -38,7 +38,8 @@ public actor ArchiveTranscriber {
             where meeting.captureMode.permits(track) {
             try Task.checkCancellation()
             if let pending = pendingCloud[track] {
-                turns += try await save(pending.result, track: track, end: pending.end)
+                let saved = try await save(pending.result, track: track, end: pending.end)
+                if !final { turns += saved }
             }
             guard let wav = try FlushedWAV(directory.appendingPathComponent(filename.rawValue)) else { continue }
             repeat {
@@ -48,7 +49,7 @@ public actor ArchiveTranscriber {
                     try await transcribeLocal(wav, track: track, directory: directory, final: final)
                 }
                 guard let pass else { break }
-                turns += pass
+                if !final { turns += pass }
             } while final && offsets[track, default: 0] < wav.byteCount
         }
         if final { turns = try await store.finalizeLiveTurns(for: meeting.meetingID) }
@@ -129,7 +130,7 @@ public actor ArchiveTranscriber {
         guard end - offsets[track, default: 0] >= (final ? 2 : Self.minimumLocalAdvance) else { return nil }
         let pcm = try wav.read(from: anchor, count: end - anchor)
         let vad = EnergyVAD()
-        let result = if vad.frameEnergies(in: pcm).contains(where: { $0 > Double(vad.threshold * vad.threshold) }) {
+        let result = if vad.containsSpeech(in: pcm) {
             try await transcribe(pcm, from: anchor, track: track, directory: directory)
         } else {
             STTResult(turns: [])
@@ -181,11 +182,22 @@ public actor ArchiveTranscriber {
     }
 
     private func transcribe(_ pcm: Data, from offset: Int, track: AudioTrack, directory: URL) async throws -> STTResult {
-        let url = directory.appendingPathComponent(".stt-\(UUID().uuidString).wav")
-        defer { try? FileManager.default.removeItem(at: url) }
-        try DurableFile.writeEphemeral(url, bytes: WavChunkWriter.header(dataBytes: UInt32(pcm.count)) + pcm)
-        let result = try await dispatcher.transcribe(wavURL: url, track: track, captureMode: meeting.captureMode,
+        let result: STTResult
+        if !dispatcher.isCloud,
+           let direct = try await dispatcher.transcribe(
+               pcm16kSamples: Self.pcm16ToFloatSamples(pcm),
+               track: track,
+               captureMode: meeting.captureMode,
+               privacyMode: meeting.privacyMode
+           ) {
+            result = direct
+        } else {
+            let url = directory.appendingPathComponent(".stt-\(UUID().uuidString).wav")
+            defer { try? FileManager.default.removeItem(at: url) }
+            try DurableFile.writeEphemeral(url, bytes: WavChunkWriter.header(dataBytes: UInt32(pcm.count)) + pcm)
+            result = try await dispatcher.transcribe(wavURL: url, track: track, captureMode: meeting.captureMode,
                                                      privacyMode: meeting.privacyMode)
+        }
         let start = Double(offset) / Double(Self.bytesPerSecond)
         let shifted = result.turns.map { turn in
             TranscriptTurn(
@@ -199,5 +211,18 @@ public actor ArchiveTranscriber {
             )
         }
         return STTResult(turns: shifted, speechModelUsed: result.speechModelUsed)
+    }
+
+    private static func pcm16ToFloatSamples(_ pcm: Data) -> [Float] {
+        let sampleCount = pcm.count / 2
+        guard sampleCount > 0 else { return [] }
+        return pcm.withUnsafeBytes { bytes in
+            var samples = [Float](repeating: 0, count: sampleCount)
+            for index in 0..<sampleCount {
+                let sample = Int16(littleEndian: bytes.loadUnaligned(fromByteOffset: index * 2, as: Int16.self))
+                samples[index] = Float(sample) / 32_768.0
+            }
+            return samples
+        }
     }
 }
