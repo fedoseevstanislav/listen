@@ -154,6 +154,15 @@ public final class WavChunkWriter {
         return Int(size)
     }
 
+    /// Fast-path reader for Listen's own 16 kHz mono 16-bit PCM archives, avoiding AVAudioConverter overhead.
+    /// Returns `nil` for non-matching WAV headers so callers can fall back to full resampling.
+    public static func readFlushed16kMonoSamples(from url: URL) throws -> [Float]? {
+        guard let flushed = try FlushedWAV(url) else { return nil }
+        guard flushed.byteCount > 0 else { return [] }
+        let durationSec = Double(flushed.byteCount) / Double(FlushedWAV.bytesPerSecond)
+        return try flushed.readSamples(fromSec: 0, toSec: durationSec)
+    }
+
     private static func appendLittleEndian<T: FixedWidthInteger>(_ value: T, to data: inout Data) {
         var encoded = value.littleEndian
         withUnsafeBytes(of: &encoded) { data.append(contentsOf: $0) }

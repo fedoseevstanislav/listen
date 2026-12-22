@@ -55,8 +55,17 @@ public struct WindowListScreenShareDetector: ScreenShareDetector {
             }
         }
         return await MainActor.run {
+            var bundleCache: [pid_t: String?] = [:]
             for window in windows {
-                guard let bundle = NSRunningApplication(processIdentifier: window.owner)?.bundleIdentifier,
+                let bundle: String?
+                if let cached = bundleCache[window.owner] {
+                    bundle = cached
+                } else {
+                    let resolved = NSRunningApplication(processIdentifier: window.owner)?.bundleIdentifier
+                    bundleCache[window.owner] = resolved
+                    bundle = resolved
+                }
+                guard let bundle,
                       Self.isSharingWindow(appBundle: bundle, title: window.title) else { continue }
                 return ActiveScreenShare(appBundle: bundle, windowID: window.id, title: window.title)
             }
@@ -64,27 +73,42 @@ public struct WindowListScreenShareDetector: ScreenShareDetector {
         }
     }
 
+    private static let presentationPrefixRegex = try! NSRegularExpression(
+        pattern: #"^(?:powerpoint\s+)?(?:slide\s?show|presenter (?:view|display))(?:$|\s*[-–—:]\s*|\s*\[)"#
+    )
+    private static let presentationSuffixRegex = try! NSRegularExpression(
+        pattern: #"\s[-–—:]\s(?:slide\s?show|presenter (?:view|display))$"#
+    )
+    private static let shareCueRegex = try! NSRegularExpression(
+        pattern: #"\b(?:presenting|sharing|screen share|shared screen|share screen)\b"#
+    )
+    private static let meetPrefixRegex = try! NSRegularExpression(
+        pattern: #"^(?:google meet|meet)(?:$|\s*[-–—:]\s*)"#
+    )
+
+    private static func matches(_ regex: NSRegularExpression, in text: String) -> Bool {
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return regex.firstMatch(in: text, range: range) != nil
+    }
+
     static func isSharingWindow(appBundle: String, title: String) -> Bool {
         let appBundle = appBundle.lowercased()
+        let isPresentationApp = appBundle == "com.apple.iwork.keynote" || appBundle == "com.microsoft.powerpoint"
+        guard isPresentationApp || meetingApps.contains(appBundle) || browsers.contains(appBundle) else {
+            return false
+        }
         let title = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if appBundle == "com.apple.iwork.keynote" || appBundle == "com.microsoft.powerpoint" {
+        if isPresentationApp {
             // An editor title may contain “slide show” as part of the document name.
-            return title.range(of: #"^(?:powerpoint\s+)?(?:slide\s?show|presenter (?:view|display))(?:$|\s*[-–—:]\s*|\s*\[)"#,
-                               options: .regularExpression) != nil
-                || title.range(of: #"\s[-–—:]\s(?:slide\s?show|presenter (?:view|display))$"#,
-                               options: .regularExpression) != nil
+            return matches(presentationPrefixRegex, in: title) || matches(presentationSuffixRegex, in: title)
         }
 
-        let shareCue = title.range(of: #"\b(?:presenting|sharing|screen share|shared screen|share screen)\b"#,
-                                   options: .regularExpression) != nil
-        guard shareCue else { return false }
+        guard matches(shareCueRegex, in: title) else { return false }
         if meetingApps.contains(appBundle) { return true }
-        guard browsers.contains(appBundle) else { return false }
 
         // A Meet tab or a generic “screen sharing” article alone is not evidence of an active share.
         return title.contains("meet.google.com")
-            || title.range(of: #"^(?:google meet|meet)(?:$|\s*[-–—:]\s*)"#,
-                           options: .regularExpression) != nil
+            || matches(meetPrefixRegex, in: title)
             || title.hasPrefix("you are presenting") || title.hasPrefix("you’re presenting")
     }
 }
@@ -228,7 +252,7 @@ public actor ScreenShareMonitor {
         let interval = self.interval
         worker = Task { [weak self] in
             while !Task.isCancelled {
-                do { try await Task.sleep(for: .seconds(interval)) } catch { break }
+                do { try await Task.sleep(for: .seconds(interval), tolerance: .seconds(1)) } catch { break }
                 guard let self else { break }
                 do {
                     if try await self.sample(at: Date(), onShareChanged: onShareChanged) { await onSaved() }

@@ -1,5 +1,6 @@
 import Dispatch
 import Foundation
+import Synchronization
 
 /// All mutable state and WAV handles are confined to the writer queue.
 final class AudioArchiveDrain: @unchecked Sendable {
@@ -71,6 +72,7 @@ final class AudioArchiveDrain: @unchecked Sendable {
     private var mic: Track
     private var system: Track?
     private var failure: (any Error)?
+    private let hasFailed = Atomic<Bool>(false)
     private var samples = [Float](repeating: 0, count: 4_096)
     private var pcm: [Int16] = []
 
@@ -106,7 +108,7 @@ final class AudioArchiveDrain: @unchecked Sendable {
         mic.select(micFeed)
         if let systemWriter { system = Track(writer: systemWriter) }
         timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now(), repeating: .milliseconds(100), leeway: .milliseconds(20))
+        timer.schedule(deadline: .now(), repeating: .milliseconds(350), leeway: .milliseconds(50))
         timer.setEventHandler { [weak self] in self?.tick() }
         timer.activate()
     }
@@ -153,6 +155,7 @@ final class AudioArchiveDrain: @unchecked Sendable {
     }
 
     func checkFailure() throws {
+        guard hasFailed.load(ordering: .acquiring) else { return }
         try queue.sync {
             if let failure { throw failure }
         }
@@ -184,6 +187,7 @@ final class AudioArchiveDrain: @unchecked Sendable {
             try system?.drain(samples: &samples, pcm: &pcm, now: now)
         } catch {
             failure = error
+            hasFailed.store(true, ordering: .releasing)
         }
     }
 }

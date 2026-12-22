@@ -86,11 +86,24 @@ public actor MeetingStore {
         var turns: [TranscriptTurn] = []
         var turnIndices: [String: Int] = [:]
         var liveDraftIDs: Set<String> = []
+        var turnsAreSorted = true
         var liveTranscriptSequence = 0
         var screenshots: [LiveEvent.Screenshot] = []
         var end: LiveEvent.End?
         var endSequence: Int?
         var revision = 1
+
+        func liveDrafts(on track: AudioTrack? = nil) -> [TranscriptTurn] {
+            guard !liveDraftIDs.isEmpty else { return [] }
+            return liveDraftIDs
+                .compactMap { turnIndices[$0] }
+                .sorted()
+                .compactMap { index in
+                    let turn = turns[index]
+                    guard track == nil || turn.track == track else { return nil }
+                    return turn
+                }
+        }
 
         mutating func apply(_ event: LiveEvent) {
             seq = event.seq
@@ -99,8 +112,13 @@ public actor MeetingStore {
             case .turn(let turn):
                 if let index = turnIndices[turn.turnID] {
                     if turns[index] == turn { return }
+                    let previousStart = turns[index].startSec
                     turns[index] = turn
+                    if turn.startSec != previousStart { turnsAreSorted = false }
                 } else {
+                    if let last = turns.last, turn.startSec < last.startSec {
+                        turnsAreSorted = false
+                    }
                     turnIndices[turn.turnID] = turns.count
                     turns.append(turn)
                 }
@@ -109,12 +127,37 @@ public actor MeetingStore {
             case .replaceTurns(let replacement):
                 if replacement.transcription == true && !replacement.turns.isEmpty { liveTranscriptSequence = event.seq }
                 let removed = Set(replacement.removedTurnIDs)
-                turns.removeAll { removed.contains($0.turnID) }
-                turns.append(contentsOf: replacement.turns)
-                turns.sort { $0.startSec < $1.startSec }
-                turnIndices = Dictionary(uniqueKeysWithValues: turns.enumerated().map { ($0.element.turnID, $0.offset) })
+                var seenIncoming = Set<String>()
+                var deduplicatedReverse: [TranscriptTurn] = []
+                deduplicatedReverse.reserveCapacity(replacement.turns.count)
+                for turn in replacement.turns.reversed() where seenIncoming.insert(turn.turnID).inserted {
+                    deduplicatedReverse.append(turn)
+                }
+                let incoming = Array(deduplicatedReverse.reversed())
+                let incomingIDs = seenIncoming
+                let hasOnlyNewIDs = incoming.allSatisfy { turnIndices[$0.turnID] == nil }
+                let canFastAppend = removed.isEmpty
+                    && turnsAreSorted
+                    && hasOnlyNewIDs
+                    && zip(incoming, incoming.dropFirst()).allSatisfy { $0.startSec <= $1.startSec }
+                    && (turns.last?.startSec ?? -.infinity) <= (incoming.first?.startSec ?? .infinity)
+                if canFastAppend {
+                    turns.reserveCapacity(turns.count + incoming.count)
+                    for turn in incoming {
+                        turnIndices[turn.turnID] = turns.count
+                        turns.append(turn)
+                    }
+                } else {
+                    if !removed.isEmpty || !hasOnlyNewIDs {
+                        turns.removeAll { removed.contains($0.turnID) || incomingIDs.contains($0.turnID) }
+                    }
+                    turns.append(contentsOf: incoming)
+                    turns.sort { $0.startSec < $1.startSec }
+                    turnIndices = Dictionary(uniqueKeysWithValues: turns.enumerated().lazy.map { ($0.element.turnID, $0.offset) })
+                    turnsAreSorted = true
+                }
                 let replacesLiveDraft = !removed.isDisjoint(with: liveDraftIDs)
-                let draftIDs = replacement.turns.filter {
+                let draftIDs = incoming.filter {
                     !$0.isFinal && (replacement.transcription == true || replacesLiveDraft || liveDraftIDs.contains($0.turnID))
                 }.map(\.turnID)
                 liveDraftIDs.subtract(removed)
@@ -147,7 +190,9 @@ public actor MeetingStore {
 
     private let paths: StoragePaths
     private var active: [MeetingID: Meeting] = [:]
-    private var searchCache: [MeetingID: (revision: Int, privacyMode: Bool, text: Substring)] = [:]
+    private var searchCache: [MeetingID: (revision: Int, privacyMode: Bool, text: String)] = [:]
+    private var searchCacheOrder: [MeetingID] = []
+    private static let maxSearchCacheEntries = 64
 
     public init(paths: StoragePaths) {
         self.paths = paths
@@ -224,7 +269,7 @@ public actor MeetingStore {
                           dictionary: PersonalDictionary = PersonalDictionary()) throws
         -> (turns: [TranscriptTurn], manifestError: (any Error)?) {
         var meeting = try recording(id)
-        let drafts = meeting.journal.turns.filter { $0.track == track && meeting.journal.liveDraftIDs.contains($0.turnID) }
+        let drafts = meeting.journal.liveDrafts(on: track)
         var availableIDs = Set(drafts.map(\.turnID))
         let labeled = drafts.filter { !$0.speakerGroup.hasPrefix("\(track.rawValue):live:") || $0.speakerSource == .manual }
         let pieces = turns.flatMap { turn -> [TranscriptTurn] in
@@ -264,12 +309,14 @@ public actor MeetingStore {
             }
             return identified
         }
+        var seenRevised = Set<String>()
+        let deduplicatedRevised = Array(revised.reversed().filter { seenRevised.insert($0.turnID).inserted }.reversed())
         // A retry after saving a cloud response can encounter the same final IDs.
-        let changed = revised.filter { turn in
+        let changed = deduplicatedRevised.filter { turn in
             guard let index = meeting.journal.turnIndices[turn.turnID] else { return true }
             return meeting.journal.turns[index] != turn && meeting.journal.liveDraftIDs.contains(turn.turnID)
         }
-        let removed = drafts.filter { !revised.contains($0) }.map(\.turnID)
+        let removed = drafts.filter { !deduplicatedRevised.contains($0) }.map(\.turnID)
         if !removed.isEmpty || !changed.isEmpty {
             try append(.replaceTurns(.init(removedTurnIDs: removed, turns: changed, transcription: true)),
                        at: Date(), to: &meeting)
@@ -301,7 +348,7 @@ public actor MeetingStore {
 
     @discardableResult
     private func promoteLiveDrafts(in meeting: inout Meeting, at date: Date) throws -> Bool {
-        let drafts = meeting.journal.turns.filter { meeting.journal.liveDraftIDs.contains($0.turnID) }
+        let drafts = meeting.journal.liveDrafts()
         guard !drafts.isEmpty else { return false }
         try append(.replaceTurns(.init(removedTurnIDs: drafts.map(\.turnID),
                                       turns: drafts.map { $0.withID($0.turnID, isFinal: true) })),
@@ -427,11 +474,18 @@ public actor MeetingStore {
             let url = directory.appendingPathComponent("meeting.md")
             guard let data = try DurableFile.readIfPresent(url),
                   let markdown = String(data: data, encoding: .utf8) else { return false }
-            let body: Substring
+            let body: String
             if markdown.hasPrefix("---\n"), let headerEnd = markdown.range(of: "\n---\n") {
-                body = markdown[headerEnd.upperBound...]
+                body = String(markdown[headerEnd.upperBound...])
             } else {
-                body = markdown[...]
+                body = markdown
+            }
+            if searchCache[id] == nil {
+                if searchCache.count >= Self.maxSearchCacheEntries, let oldest = searchCacheOrder.first {
+                    searchCacheOrder.removeFirst()
+                    searchCache.removeValue(forKey: oldest)
+                }
+                searchCacheOrder.append(id)
             }
             searchCache[id] = (meeting.revision, privacyMode, body)
             return body.localizedStandardContains(query)
@@ -974,10 +1028,11 @@ public actor MeetingStore {
         let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
         defer { try? handle.close() }
         let data = try handle.readToEnd() ?? Data()
+        let decoder = Self.decoder()
         var journal = Journal()
         var consumed = 0
         for line in data.split(separator: 10, omittingEmptySubsequences: false).dropLast() {
-            let event = try Self.decoder().decode(LiveEvent.self, from: Data(line))
+            let event = try decoder.decode(LiveEvent.self, from: Data(line))
             guard event.seq == journal.seq + 1 else { throw MeetingStoreError.invalidJournal }
             if journal.end != nil {
                 switch event.payload {

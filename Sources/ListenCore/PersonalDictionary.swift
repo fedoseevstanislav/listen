@@ -43,15 +43,35 @@ public struct PersonalDictionary: Codable, Equatable, Sendable {
         return result as String
     }
 
+    private static let regexCacheLock = NSLock()
+    nonisolated(unsafe) private static var regexCache: [Data: NSRegularExpression] = [:]
+
+    private static func cachedRegex(for spoken: String) -> NSRegularExpression? {
+        let key = Data(spoken.utf8)
+        regexCacheLock.lock()
+        defer { regexCacheLock.unlock() }
+        if let cached = regexCache[key] {
+            return cached
+        }
+        let literal = NSRegularExpression.escapedPattern(for: spoken)
+        let pattern = "(?<![\\p{L}\\p{N}\\p{M}])\(literal)(?![\\p{L}\\p{N}\\p{M}])"
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) else {
+            return nil
+        }
+        if regexCache.count >= 256 {
+            regexCache.removeAll(keepingCapacity: true)
+        }
+        regexCache[key] = regex
+        return regex
+    }
+
     private func replacementEdits(in text: String) -> [(range: NSRange, written: String)] {
         let rules = replacements.map { ($0.spoken.trimmingCharacters(in: .whitespacesAndNewlines), $0.written) }
             .sorted { $0.0.count > $1.0.count }
         var edits: [(range: NSRange, written: String)] = []
         let textRange = NSRange(text.startIndex..<text.endIndex, in: text)
         for (spoken, written) in rules where !spoken.isEmpty {
-            let literal = NSRegularExpression.escapedPattern(for: spoken)
-            let pattern = "(?<![\\p{L}\\p{N}\\p{M}])\(literal)(?![\\p{L}\\p{N}\\p{M}])"
-            guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) else { continue }
+            guard let regex = Self.cachedRegex(for: spoken) else { continue }
             for match in regex.matches(in: text, range: textRange)
                 where !edits.contains(where: { NSIntersectionRange($0.range, match.range).length > 0 }) {
                 edits.append((match.range, written))

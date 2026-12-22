@@ -317,12 +317,19 @@ public actor AudioCaptureEngine {
         guard session == id else { throw captureFailure ?? AudioCaptureError.microphoneStopped }
         polling = Task { [weak self] in
             while !Task.isCancelled {
-                do { try await Task.sleep(for: .milliseconds(100)) } catch { break }
+                let fast = await self?.needsFastPoll() ?? false
+                let interval: Duration = fast ? .milliseconds(250) : .milliseconds(500)
+                let tolerance: Duration = fast ? .milliseconds(50) : .milliseconds(100)
+                do { try await Task.sleep(for: interval, tolerance: tolerance) } catch { break }
                 guard let self else { break }
                 await self.poll(id: id)
             }
         }
         return (writer.initialOffsets, startedAt)
+    }
+
+    private func needsFastPoll() -> Bool {
+        micRecovery.isRecovering
     }
 
     private func startSystemAudio(enabled: Bool, writer: AudioArchiveDrain, id: MeetingID) async throws {
