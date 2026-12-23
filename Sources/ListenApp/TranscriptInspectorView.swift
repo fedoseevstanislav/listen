@@ -170,11 +170,13 @@ struct TranscriptInspectorView: View {
                             document.followLiveTranscript = shouldFollow
                         }
                     },
-                    onOpenSpeakerMenu: { paragraph in
-                        SpeakerMenuPresenter.present(
+                    onOpenSpeakerMenu: { paragraph, sourceView, anchorRect in
+                        SpeakerPopoverPresenter.present(
                             for: paragraph,
                             in: document,
                             model: model,
+                            relativeTo: anchorRect,
+                            of: sourceView,
                             focusSpeaker: { name, mode, preferred in
                                 focusSpeaker(name, mode: mode, preferredParagraphID: preferred)
                             },
@@ -231,6 +233,7 @@ struct TranscriptInspectorView: View {
                     ui.highlightedParagraphID = nil
                 }
                 .onDisappear {
+                    SpeakerPopoverPresenter.close()
                     document.transcriptScrollStart = nil
                     ui.transcriptScrollRequest = nil
                     ui.highlightedParagraphID = nil
@@ -374,7 +377,7 @@ private struct TranscriptTextView: NSViewRepresentable {
     let scrollRequest: TranscriptScrollRequest?
     let onConsumeScrollRequest: @MainActor (UUID) -> Void
     let onFollowLiveChanged: @MainActor (Bool) -> Void
-    let onOpenSpeakerMenu: @MainActor (TranscriptParagraph) -> Void
+    let onOpenSpeakerMenu: @MainActor (TranscriptParagraph, NSView, NSRect) -> Void
     let onTogglePlayback: @MainActor (TranscriptParagraph) -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -424,6 +427,10 @@ private struct TranscriptTextView: NSViewRepresentable {
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
         let coordinator = context.coordinator
         coordinator.sync(from: self, scrollView: scrollView)
+    }
+
+    static func dismantleNSView(_ scrollView: NSScrollView, coordinator: Coordinator) {
+        SpeakerPopoverPresenter.close()
     }
 
     final class TranscriptNSTextView: NSTextView {
@@ -1160,156 +1167,308 @@ private struct TranscriptTextView: NSViewRepresentable {
             MainActor.assumeIsolated {
                 guard let view = self.currentView, let paragraph = self.paragraphsByID[id] else { return }
                 if action == "speaker" {
-                    view.onOpenSpeakerMenu(paragraph)
+                    let anchorRect = Self.anchorRect(forCharIndex: charIndex, in: textView)
+                    view.onOpenSpeakerMenu(paragraph, textView, anchorRect)
                 } else if action == "play" {
                     view.onTogglePlayback(paragraph)
                 }
             }
             return true
         }
+
+        @MainActor
+        private static func anchorRect(forCharIndex charIndex: Int, in textView: NSTextView) -> NSRect {
+            if let layoutManager = textView.layoutManager,
+               let textContainer = textView.textContainer,
+               let storage = textView.textStorage,
+               charIndex >= 0, charIndex < storage.length {
+                let glyphIndex = layoutManager.glyphIndexForCharacter(at: charIndex)
+                var rect = layoutManager.boundingRect(
+                    forGlyphRange: NSRange(location: glyphIndex, length: 1),
+                    in: textContainer
+                )
+                rect.origin.x += textView.textContainerOrigin.x
+                rect.origin.y += textView.textContainerOrigin.y
+                let clamped = rect.intersection(textView.visibleRect)
+                if !clamped.isNull, clamped.width > 0, clamped.height > 0 {
+                    return clamped
+                }
+                if rect.width > 0, rect.height > 0 {
+                    return rect
+                }
+            }
+            if let window = textView.window {
+                let point = textView.convert(window.mouseLocationOutsideOfEventStream, from: nil)
+                return NSRect(x: point.x, y: point.y, width: 1, height: 1)
+            }
+            return NSRect(x: textView.visibleRect.minX + 12, y: textView.visibleRect.minY + 12, width: 1, height: 1)
+        }
     }
 }
 
-/// Builds and presents a native AppKit NSMenu strictly on click so idle/live transcript rows carry zero
-/// NSPopUpButton views or Auto Layout constraints.
+/// Presents a transient searchable speaker assignment popover strictly on click so idle/live transcript rows
+/// carry zero NSPopUpButton or SwiftUI subviews.
 @MainActor
-private enum SpeakerMenuPresenter {
+private enum SpeakerPopoverPresenter {
     @MainActor
-    private final class ActionMenuItem: NSMenuItem {
-        private let handler: @MainActor () -> Void
-
-        init(title: String, symbol: String? = nil, enabled: Bool = true, toolTip: String? = nil,
-             handler: @escaping @MainActor () -> Void) {
-            self.handler = handler
-            super.init(title: title, action: #selector(invoke), keyEquivalent: "")
-            self.target = self // NSMenuItem.target is weak; no retain cycle.
-            self.isEnabled = enabled
-            self.toolTip = toolTip
-            if let symbol {
-                self.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
-            }
+    private final class PopoverDelegate: NSObject, NSPopoverDelegate {
+        func popoverDidClose(_ notification: Notification) {
+            guard let closed = notification.object as? NSPopover,
+                  SpeakerPopoverPresenter.activePopover === closed else { return }
+            SpeakerPopoverPresenter.activePopover = nil
+            SpeakerPopoverPresenter.activeDelegate = nil
         }
+    }
 
-        @available(*, unavailable)
-        required init(coder: NSCoder) { fatalError("init(coder:) not supported") }
+    private static var activePopover: NSPopover?
+    private static var activeDelegate: PopoverDelegate?
 
-        @MainActor @objc private func invoke() {
-            handler()
-        }
+    static func close() {
+        activePopover?.performClose(nil)
+        activePopover = nil
+        activeDelegate = nil
     }
 
     static func present(
         for paragraph: TranscriptParagraph,
         in document: MeetingDocument,
         model: AppModel,
+        relativeTo anchorRect: NSRect,
+        of sourceView: NSView,
         focusSpeaker: @escaping @MainActor (String, TranscriptSpeakerMode, TranscriptParagraph.ID?) -> Void,
         clearSpeakerFocus: @escaping @MainActor () -> Void
     ) {
-        let menu = NSMenu()
-        menu.autoenablesItems = false
+        close()
+        guard sourceView.window != nil else { return }
 
-        let speakerKey = VoiceprintStore.nameKey(paragraph.speaker)
-        let isFocusedSpeaker = document.ui.transcriptSpeakerID == speakerKey
-        if isFocusedSpeaker {
-            if document.ui.transcriptSpeakerMode == .only {
-                menu.addItem(ActionMenuItem(title: "Highlight in Full Transcript", symbol: "magnifyingglass") {
-                    focusSpeaker(paragraph.speaker, .highlight, paragraph.id)
-                })
-            } else {
-                menu.addItem(ActionMenuItem(title: "Show Only \(paragraph.speaker)",
-                                            symbol: "line.3.horizontal.decrease.circle") {
-                    focusSpeaker(paragraph.speaker, .only, paragraph.id)
-                })
-            }
-            menu.addItem(ActionMenuItem(title: "Clear Speaker Filter", symbol: "xmark.circle") {
-                clearSpeakerFocus()
-            })
-        } else {
-            menu.addItem(ActionMenuItem(title: "Highlight All by \(paragraph.speaker)", symbol: "magnifyingglass") {
-                focusSpeaker(paragraph.speaker, .highlight, paragraph.id)
-            })
-            menu.addItem(ActionMenuItem(title: "Show Only \(paragraph.speaker)",
-                                        symbol: "line.3.horizontal.decrease.circle") {
-                focusSpeaker(paragraph.speaker, .only, paragraph.id)
-            })
+        let pickerState = SpeakerPickerState()
+        let popover = NSPopover()
+        let delegate = PopoverDelegate()
+        popover.behavior = .transient
+        popover.animates = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        popover.delegate = delegate
+
+        let dismiss: @MainActor () -> Void = { [weak popover] in
+            popover?.performClose(nil)
         }
+        let rootView = TranscriptSpeakerPopoverView(
+            paragraph: paragraph,
+            document: document,
+            model: model,
+            pickerState: pickerState,
+            focusSpeaker: focusSpeaker,
+            clearSpeakerFocus: clearSpeakerFocus,
+            dismiss: dismiss
+        )
+        let controller = NSHostingController(rootView: rootView)
+        controller.sizingOptions = .preferredContentSize
+        popover.contentViewController = controller
 
-        menu.addItem(.separator())
+        activePopover = popover
+        activeDelegate = delegate
+        popover.show(relativeTo: anchorRect, of: sourceView, preferredEdge: .maxY)
+    }
+}
 
-        let canAssign = model.canLabelSpeakers && !document.editingSpeaker && !document.reanalyzing
+@MainActor
+private struct TranscriptSpeakerPopoverView: View {
+    let paragraph: TranscriptParagraph
+    let document: MeetingDocument
+    let model: AppModel
+    @Bindable var pickerState: SpeakerPickerState
+    let focusSpeaker: @MainActor (String, TranscriptSpeakerMode, TranscriptParagraph.ID?) -> Void
+    let clearSpeakerFocus: @MainActor () -> Void
+    let dismiss: @MainActor () -> Void
+
+    private var canAssign: Bool {
+        model.canLabelSpeakers && !document.editingSpeaker && !document.reanalyzing
             && !document.savingVoiceSample && !model.isFinalizing(document.manifest.meetingID)
             && !(document.manifest.endedAt == nil && model.changingRecording)
-        let selfName = model.people.first(where: \.isSelf)?.displayName
-        if paragraph.speaker != "Me" && paragraph.speaker != selfName {
-            menu.addItem(ActionMenuItem(title: "This is Me", enabled: canAssign,
-                                        toolTip: "Assign this speaker to your Me profile") {
-                document.ui.activeParticipantChip = nil
-                Task { await model.labelSpeaker(paragraph.speakerGroup, in: document) }
-            })
-        }
-        for person in model.people where !person.isSelf && person.displayName != paragraph.speaker {
-            menu.addItem(ActionMenuItem(title: person.displayName, enabled: canAssign,
-                                        toolTip: "Assign this speaker to \(person.displayName)") {
-                document.ui.activeParticipantChip = nil
-                Task { await model.labelSpeaker(paragraph.speakerGroup, in: document, person: person) }
-            })
-        }
-        menu.addItem(ActionMenuItem(title: "New Person…", enabled: canAssign,
-                                    toolTip: "Create a People profile and assign this speaker to it") {
-            document.ui.activeParticipantChip = nil
-            document.newPersonName = ""
-            document.newPersonAction = .assignSpeaker(paragraph.speakerGroup)
-        })
-
-        let hasAudio = document.manifest.endedAt != nil && document.availableAudioTracks.contains(paragraph.track)
-        if hasAudio {
-            menu.addItem(.separator())
-            let selection = MeetingAudioSelection(track: paragraph.track, startSec: paragraph.startSec,
-                                                  endSec: paragraph.endSec)
-            menu.addItem(ActionMenuItem(title: "Open in Audio & Voice Samples…", symbol: "waveform",
-                                        enabled: model.canUseMeetingAudio(in: document),
-                                        toolTip: "Open this turn’s audio and selection bounds") {
-                model.openAudioSamples(in: document, selection: selection)
-            })
-            if paragraph.endSec - paragraph.startSec >= VoiceprintStore.minSpeechDuration {
-                let sampleRoot = NSMenuItem(title: "Add Turn as Voice Sample", action: nil, keyEquivalent: "")
-                let canSave = model.canSaveMeetingSample(in: document)
-                sampleRoot.isEnabled = canSave
-                sampleRoot.toolTip = "Save audio from this turn to improve speaker identification"
-                let submenu = NSMenu()
-                submenu.autoenablesItems = false
-                submenu.addItem(ActionMenuItem(title: "This is Me", enabled: canSave,
-                                               toolTip: "Save this turn to your Me profile") {
-                    Task { await model.saveMeetingSample(selection, target: .me, in: document) }
-                })
-                for person in model.people where !person.isSelf {
-                    submenu.addItem(ActionMenuItem(title: person.displayName, enabled: canSave,
-                                                   toolTip: "Save this turn to \(person.displayName)’s profile") {
-                        Task { await model.saveMeetingSample(selection, target: .person(person.id), in: document) }
-                    })
-                }
-                submenu.addItem(ActionMenuItem(title: "New Person…", enabled: canSave,
-                                               toolTip: "Create a People profile from this voice sample") {
-                    document.newPersonName = ""
-                    document.newPersonAction = .saveSample(selection)
-                })
-                sampleRoot.submenu = submenu
-                menu.addItem(sampleRoot)
-            }
-        }
-
-        let location = popupLocation()
-        menu.popUp(positioning: nil, at: location, in: nil)
     }
 
-    private static func popupLocation() -> NSPoint {
-        if let event = NSApp.currentEvent,
-           event.type == .leftMouseDown || event.type == .leftMouseUp || event.type == .rightMouseDown {
-            return NSEvent.mouseLocation
+    var body: some View {
+        let speakerKey = VoiceprintStore.nameKey(paragraph.speaker)
+        let isFocusedSpeaker = document.ui.transcriptSpeakerID == speakerKey
+        let hasAudio = document.manifest.endedAt != nil && document.availableAudioTracks.contains(paragraph.track)
+        let selection = MeetingAudioSelection(track: paragraph.track, startSec: paragraph.startSec,
+                                              endSec: paragraph.endSec)
+        let canAddSample = hasAudio && paragraph.endSec - paragraph.startSec >= VoiceprintStore.minSpeechDuration
+
+        return VStack(alignment: .leading, spacing: 8) {
+            if pickerState.savingSampleMode {
+                HStack(spacing: 6) {
+                    Button {
+                        pickerState.query = ""
+                        pickerState.savingSampleMode = false
+                    } label: {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 11, weight: .semibold))
+                            .frame(width: 20, height: 20)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Back to speaker actions")
+                    .accessibilityLabel("Back")
+                    Text("Add Turn as Voice Sample")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(ListenTokens.inkPrimary)
+                    Spacer(minLength: 0)
+                }
+                SpeakerPickerList(
+                    people: model.people,
+                    state: pickerState,
+                    excludingSpeaker: nil,
+                    selfLabel: "Me",
+                    enabled: model.canSaveMeetingSample(in: document),
+                    onNewPerson: { quickName in
+                        dismiss()
+                        if let quickName {
+                            Task {
+                                await model.saveMeetingSample(selection, target: .newPerson,
+                                                              name: quickName, in: document)
+                            }
+                        } else {
+                            document.newPersonName = ""
+                            document.newPersonAction = .saveSample(selection)
+                        }
+                    },
+                    onSelectSelf: {
+                        dismiss()
+                        Task { await model.saveMeetingSample(selection, target: .me, in: document) }
+                    },
+                    onSelectPerson: { person in
+                        dismiss()
+                        Task { await model.saveMeetingSample(selection, target: .person(person.id), in: document) }
+                    }
+                )
+            } else {
+                VStack(alignment: .leading, spacing: 2) {
+                    if isFocusedSpeaker {
+                        if document.ui.transcriptSpeakerMode == .only {
+                            actionRow("Highlight in Full Transcript", symbol: "magnifyingglass") {
+                                dismiss()
+                                focusSpeaker(paragraph.speaker, .highlight, paragraph.id)
+                            }
+                        } else {
+                            actionRow("Show Only \(paragraph.speaker)", symbol: "line.3.horizontal.decrease.circle") {
+                                dismiss()
+                                focusSpeaker(paragraph.speaker, .only, paragraph.id)
+                            }
+                        }
+                        actionRow("Clear Speaker Filter", symbol: "xmark.circle") {
+                            dismiss()
+                            clearSpeakerFocus()
+                        }
+                    } else {
+                        actionRow("Highlight All by \(paragraph.speaker)", symbol: "magnifyingglass") {
+                            dismiss()
+                            focusSpeaker(paragraph.speaker, .highlight, paragraph.id)
+                        }
+                        actionRow("Show Only \(paragraph.speaker)", symbol: "line.3.horizontal.decrease.circle") {
+                            dismiss()
+                            focusSpeaker(paragraph.speaker, .only, paragraph.id)
+                        }
+                    }
+                }
+
+                Divider()
+
+                Text("Assign Speaker")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(ListenTokens.inkSecondary)
+
+                SpeakerPickerList(
+                    people: model.people,
+                    state: pickerState,
+                    excludingSpeaker: paragraph.speaker,
+                    selfLabel: "This is Me",
+                    enabled: canAssign,
+                    onNewPerson: { quickName in
+                        dismiss()
+                        document.ui.activeParticipantChip = nil
+                        if let quickName {
+                            Task { await model.labelSpeaker(paragraph.speakerGroup, in: document, newName: quickName) }
+                        } else {
+                            document.newPersonName = ""
+                            document.newPersonAction = .assignSpeaker(paragraph.speakerGroup)
+                        }
+                    },
+                    onSelectSelf: {
+                        dismiss()
+                        document.ui.activeParticipantChip = nil
+                        Task { await model.labelSpeaker(paragraph.speakerGroup, in: document) }
+                    },
+                    onSelectPerson: { person in
+                        dismiss()
+                        document.ui.activeParticipantChip = nil
+                        Task { await model.labelSpeaker(paragraph.speakerGroup, in: document, person: person) }
+                    }
+                )
+
+                if hasAudio {
+                    Divider()
+                    VStack(alignment: .leading, spacing: 2) {
+                        actionRow("Open in Audio & Voice Samples…", symbol: "waveform",
+                                  enabled: model.canUseMeetingAudio(in: document)) {
+                            dismiss()
+                            model.openAudioSamples(in: document, selection: selection)
+                        }
+                        if canAddSample {
+                            actionRow("Add Turn as Voice Sample", symbol: "person.wave.2",
+                                      trailingChevron: true,
+                                      enabled: model.canSaveMeetingSample(in: document)) {
+                                pickerState.query = ""
+                                pickerState.savingSampleMode = true
+                            }
+                        }
+                    }
+                }
+            }
         }
-        if let frame = NSApp.keyWindow?.frame {
-            return NSPoint(x: frame.midX, y: frame.midY)
+        .padding(12)
+        .frame(width: 268, alignment: .leading)
+    }
+
+    private func actionRow(
+        _ title: String,
+        symbol: String,
+        trailingChevron: Bool = false,
+        enabled: Bool = true,
+        action: @escaping () -> Void
+    ) -> some View {
+        let rowID = "__action__\(title)"
+        let hovered = pickerState.hoveredRowID == rowID
+        return Button(action: action) {
+            HStack(spacing: 7) {
+                Image(systemName: symbol)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(ListenTokens.inkSecondary)
+                    .frame(width: 16)
+                Text(title)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(ListenTokens.inkPrimary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                if trailingChevron {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(ListenTokens.inkTertiary)
+                }
+            }
+            .padding(.horizontal, 6)
+            .padding(.vertical, 5)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                hovered ? ListenTokens.well : .clear,
+                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         }
-        return NSEvent.mouseLocation
+        .buttonStyle(.plain)
+        .disabled(!enabled)
+        .onHover { inside in
+            if inside { pickerState.hoveredRowID = rowID }
+            else if pickerState.hoveredRowID == rowID { pickerState.hoveredRowID = nil }
+        }
     }
 }

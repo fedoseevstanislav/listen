@@ -18,7 +18,7 @@ struct AudioSamplesSheet: View {
         let canPlay = model.canUseMeetingAudio(in: document) && player.duration > 0
         let name = draft.name.trimmingCharacters(in: .whitespacesAndNewlines)
         let selectedDuration = max(0, draft.endSec - draft.startSec)
-        let offersPlaybackShortcuts = draft.target != .newPerson
+        let offersPlaybackShortcuts = draft.target != .newPerson && !draft.showingTargetPicker
 
         return VStack(alignment: .leading, spacing: 14) {
             Text("Audio & Voice Samples")
@@ -91,14 +91,58 @@ struct AudioSamplesSheet: View {
 
             Divider()
 
-            Picker("Save for", selection: $draft.target) {
-                Text("Me").tag(VoiceSampleTarget.me)
-                ForEach(model.people.filter { !$0.isSelf }) { person in
-                    Text(person.displayName).tag(VoiceSampleTarget.person(person.id))
+            HStack(spacing: 10) {
+                Text("Save for")
+                    .foregroundStyle(ListenTokens.inkSecondary)
+                Spacer(minLength: 8)
+                Button {
+                    draft.targetPickerState.reset()
+                    draft.showingTargetPicker.toggle()
+                } label: {
+                    HStack(spacing: 6) {
+                        targetLabel(for: draft.target)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(ListenTokens.inkTertiary)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(ListenTokens.well, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .strokeBorder(ListenTokens.hairline, lineWidth: 0.5)
+                    }
+                    .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                 }
-                Text("New Person…").tag(VoiceSampleTarget.newPerson)
+                .buttonStyle(.plain)
+                .disabled(document.savingVoiceSample)
+                .help("Choose the People profile that will receive the voice sample")
+                .popover(isPresented: $draft.showingTargetPicker) {
+                    SpeakerPickerList(
+                        people: model.people,
+                        state: draft.targetPickerState,
+                        excludingSpeaker: nil,
+                        selfLabel: "Me",
+                        enabled: !document.savingVoiceSample,
+                        selectedTarget: draft.target,
+                        onNewPerson: { quickName in
+                            draft.target = .newPerson
+                            if let quickName { draft.name = quickName }
+                            draft.showingTargetPicker = false
+                        },
+                        onSelectSelf: {
+                            draft.target = .me
+                            draft.showingTargetPicker = false
+                        },
+                        onSelectPerson: { person in
+                            draft.target = .person(person.id)
+                            draft.showingTargetPicker = false
+                        }
+                    )
+                    .padding(12)
+                    .frame(width: 260)
+                }
             }
-            .help("Choose the People profile that will receive the voice sample")
             if draft.target == .newPerson {
                 TextField("New person name", text: $draft.name)
                     .help("Enter a name for the new People profile")
@@ -164,6 +208,32 @@ struct AudioSamplesSheet: View {
         }
         .onDisappear {
             if document.audioSampleDraft === draft { model.closeAudioSamples(in: document) }
+        }
+    }
+
+    @ViewBuilder
+    private func targetLabel(for target: VoiceSampleTarget) -> some View {
+        switch target {
+        case .me:
+            let selfName = model.people.first(where: \.isSelf)?.displayName ?? "Me"
+            PersonMonogram(name: selfName, isSelf: true, size: 16)
+            Text("Me")
+                .font(.system(size: 12.5, weight: .medium))
+                .lineLimit(1)
+        case .person(let id):
+            let displayName = model.people.first(where: { $0.id == id })?.displayName ?? "Person"
+            PersonMonogram(name: displayName, isSelf: false, size: 16)
+            Text(displayName)
+                .font(.system(size: 12.5, weight: .medium))
+                .lineLimit(1)
+        case .newPerson:
+            Image(systemName: "person.badge.plus")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(Color.accentColor)
+            Text("New Person…")
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(Color.accentColor)
+                .lineLimit(1)
         }
     }
 

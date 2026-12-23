@@ -1129,6 +1129,8 @@ struct WorkspaceView: View {
         let hovered = ui.hoveredParticipantChip == participant.id
         let focusedInTranscript = ui.transcriptSpeakerID == participant.id
         return Button {
+            ui.participantAssigning = false
+            ui.participantPickerState.reset()
             withAnimation(ListenMotion.animation(ListenMotion.popover, reduceMotion: reduceMotion)) {
                 ui.activeParticipantChip = participant.id
             }
@@ -1171,7 +1173,13 @@ struct WorkspaceView: View {
         .animation(ListenMotion.animation(ListenMotion.micro, reduceMotion: reduceMotion), value: hovered)
         .popover(isPresented: Binding(
             get: { ui.activeParticipantChip == participant.id },
-            set: { if !$0, ui.activeParticipantChip == participant.id { ui.activeParticipantChip = nil } }
+            set: {
+                if !$0, ui.activeParticipantChip == participant.id {
+                    ui.activeParticipantChip = nil
+                    ui.participantAssigning = false
+                    ui.participantPickerState.reset()
+                }
+            }
         )) {
             participantPopover(participant, in: document)
                 .transaction {
@@ -1195,70 +1203,127 @@ struct WorkspaceView: View {
         }
 
         return VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                PersonMonogram(name: participant.name, isSelf: participant.isSelf, size: 28)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(participant.name).font(.callout.weight(.semibold))
-                    let turns = participant.turnCount == 1 ? "turn" : "turns"
-                    Text("\(participant.turnCount) \(turns) · \(elapsedTimestamp(participant.speakingDurationSec))")
-                        .font(.caption.monospacedDigit())
-                        .foregroundStyle(ListenTokens.inkSecondary)
+            if document.ui.participantAssigning, !groups.isEmpty {
+                let selectedGroup = groups.first { $0.speakerGroup == document.ui.participantPickerState.selectedGroupKey }
+                    ?? groups[0]
+                HStack(spacing: 6) {
+                    Button {
+                        document.ui.participantAssigning = false
+                        document.ui.participantPickerState.reset()
+                    } label: {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 11, weight: .semibold))
+                            .frame(width: 20, height: 20)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Back")
+                    .accessibilityLabel("Back")
+                    Text("Assign Profile")
+                        .font(.callout.weight(.semibold))
+                    Spacer(minLength: 0)
                 }
-            }
-            Divider()
-            if participant.spoke {
-                Button("Find & Highlight in Transcript", systemImage: "magnifyingglass") {
-                    focusTranscriptSpeaker(participant.name, mode: .highlight, in: document)
+                if groups.count > 1 {
+                    Picker("Segment", selection: Binding(
+                        get: { selectedGroup.speakerGroup },
+                        set: { document.ui.participantPickerState.selectedGroupKey = $0 }
+                    )) {
+                        ForEach(groups, id: \.speakerGroup) { group in
+                            let track = group.track == .mic ? "Microphone" : "System Audio"
+                            Text("\(track) · \(elapsedTimestamp(group.startSec, tenths: true))")
+                                .tag(group.speakerGroup)
+                        }
+                    }
+                    .labelsHidden()
+                    .controlSize(.small)
                 }
-                Button("Show Only in Transcript", systemImage: "line.3.horizontal.decrease.circle") {
-                    focusTranscriptSpeaker(participant.name, mode: .only, in: document)
-                }
-                if document.ui.transcriptSpeakerID == participant.id {
-                    Button("Clear Transcript Filter", systemImage: "xmark.circle") {
+                SpeakerPickerList(
+                    people: model.people,
+                    state: document.ui.participantPickerState,
+                    excludingSpeaker: selectedGroup.speaker,
+                    selfLabel: "This is Me",
+                    enabled: canAssignSpeaker(in: document),
+                    onNewPerson: { quickName in
                         document.ui.activeParticipantChip = nil
-                        clearTranscriptSpeakerFocus(in: document)
+                        document.ui.participantAssigning = false
+                        document.ui.participantPickerState.reset()
+                        if let quickName {
+                            Task { await model.labelSpeaker(selectedGroup.speakerGroup, in: document, newName: quickName) }
+                        } else {
+                            document.newPersonName = ""
+                            document.newPersonAction = .assignSpeaker(selectedGroup.speakerGroup)
+                        }
+                    },
+                    onSelectSelf: {
+                        document.ui.activeParticipantChip = nil
+                        document.ui.participantAssigning = false
+                        document.ui.participantPickerState.reset()
+                        Task { await model.labelSpeaker(selectedGroup.speakerGroup, in: document) }
+                    },
+                    onSelectPerson: { person in
+                        document.ui.activeParticipantChip = nil
+                        document.ui.participantAssigning = false
+                        document.ui.participantPickerState.reset()
+                        Task { await model.labelSpeaker(selectedGroup.speakerGroup, in: document, person: person) }
+                    }
+                )
+            } else {
+                HStack(spacing: 8) {
+                    PersonMonogram(name: participant.name, isSelf: participant.isSelf, size: 28)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(participant.name).font(.callout.weight(.semibold))
+                        let turns = participant.turnCount == 1 ? "turn" : "turns"
+                        Text("\(participant.turnCount) \(turns) · \(elapsedTimestamp(participant.speakingDurationSec))")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(ListenTokens.inkSecondary)
                     }
                 }
                 Divider()
-            }
-            Menu("Rename / Assign Profile", systemImage: "person.crop.circle") {
-                if groups.count == 1, let group = groups.first {
-                    speakerAssignments(for: group, in: document)
-                } else {
-                    ForEach(groups, id: \.speakerGroup) { group in
-                        let track = group.track == .mic ? "Microphone" : "System Audio"
-                        Menu("\(track) · \(elapsedTimestamp(group.startSec, tenths: true))") {
-                            speakerAssignments(for: group, in: document)
+                if participant.spoke {
+                    Button("Find & Highlight in Transcript", systemImage: "magnifyingglass") {
+                        focusTranscriptSpeaker(participant.name, mode: .highlight, in: document)
+                    }
+                    Button("Show Only in Transcript", systemImage: "line.3.horizontal.decrease.circle") {
+                        focusTranscriptSpeaker(participant.name, mode: .only, in: document)
+                    }
+                    if document.ui.transcriptSpeakerID == participant.id {
+                        Button("Clear Transcript Filter", systemImage: "xmark.circle") {
+                            document.ui.activeParticipantChip = nil
+                            clearTranscriptSpeakerFocus(in: document)
                         }
                     }
+                    Divider()
                 }
-            }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
-            .disabled(groups.isEmpty || !canAssignSpeaker(in: document))
+                Button("Rename / Assign Profile", systemImage: "person.crop.circle") {
+                    document.ui.participantPickerState.reset()
+                    document.ui.participantPickerState.selectedGroupKey = groups.first?.speakerGroup
+                    document.ui.participantAssigning = true
+                }
+                .disabled(groups.isEmpty || !canAssignSpeaker(in: document))
 
-            if !clips.isEmpty {
-                Button("Add Voice Sample…", systemImage: "waveform") {
-                    document.ui.activeParticipantChip = nil
-                    let target: VoiceSampleTarget = if participant.isSelf || profile?.isSelf == true {
-                        .me
-                    } else if let profile {
-                        .person(profile.id)
-                    } else {
-                        .newPerson
+                if !clips.isEmpty {
+                    Button("Add Voice Sample…", systemImage: "waveform") {
+                        document.ui.activeParticipantChip = nil
+                        let target: VoiceSampleTarget = if participant.isSelf || profile?.isSelf == true {
+                            .me
+                        } else if let profile {
+                            .person(profile.id)
+                        } else {
+                            .newPerson
+                        }
+                        model.openParticipantAudioSamples(clips, target: target, in: document)
                     }
-                    model.openParticipantAudioSamples(clips, target: target, in: document)
+                    .disabled(!model.canUseMeetingAudio(in: document))
                 }
-                .disabled(!model.canUseMeetingAudio(in: document))
-            }
-            Button("Open in People", systemImage: "person.2") {
-                document.ui.activeParticipantChip = nil
-                openPeople(profileID: profile?.id)
+                Button("Open in People", systemImage: "person.2") {
+                    document.ui.activeParticipantChip = nil
+                    openPeople(profileID: profile?.id)
+                }
             }
         }
         .buttonStyle(.borderless)
         .padding(12)
-        .frame(width: 240, alignment: .leading)
+        .frame(width: 264, alignment: .leading)
     }
 
     private func previousMeetingBrief(_ brief: PreviousMeetingBrief, document: MeetingDocument) -> some View {
@@ -1537,32 +1602,6 @@ struct WorkspaceView: View {
         model.canLabelSpeakers && !document.editingSpeaker && !document.reanalyzing
             && !document.savingVoiceSample && !model.isFinalizing(document.manifest.meetingID)
             && !(document.manifest.endedAt == nil && model.changingRecording)
-    }
-
-    private func speakerAssignments(for paragraph: TranscriptParagraph, in document: MeetingDocument) -> some View {
-        let selfName = model.people.first(where: \.isSelf)?.displayName
-        return Group {
-            if paragraph.speaker != "Me" && paragraph.speaker != selfName {
-                Button("This is Me") {
-                    document.ui.activeParticipantChip = nil
-                    Task { await model.labelSpeaker(paragraph.speakerGroup, in: document) }
-                }
-                .help("Assign this speaker to your Me profile")
-            }
-            ForEach(model.people.filter { !$0.isSelf && $0.displayName != paragraph.speaker }) { person in
-                Button(person.displayName) {
-                    document.ui.activeParticipantChip = nil
-                    Task { await model.labelSpeaker(paragraph.speakerGroup, in: document, person: person) }
-                }
-                .help("Assign this speaker to \(person.displayName)")
-            }
-            Button("New Person…") {
-                document.ui.activeParticipantChip = nil
-                document.newPersonName = ""
-                document.newPersonAction = .assignSpeaker(paragraph.speakerGroup)
-            }
-            .help("Create a People profile and assign this speaker to it")
-        }
     }
 }
 
