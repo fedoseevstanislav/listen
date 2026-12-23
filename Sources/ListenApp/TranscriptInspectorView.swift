@@ -391,19 +391,21 @@ private struct TranscriptTextView: NSViewRepresentable {
         scrollView.automaticallyAdjustsContentInsets = false
         scrollView.contentInsets = NSEdgeInsets(top: 2, left: 0, bottom: isActiveMeeting ? 68 : 8, right: 0)
 
-        let textView = TranscriptNSTextView(frame: NSRect(x: 0, y: 0, width: 320, height: 400))
+        let textView = TranscriptNSTextView(frame: .zero)
         textView.delegate = context.coordinator
         textView.isEditable = false
         textView.isSelectable = true
         textView.drawsBackground = false
         textView.isRichText = true
+        textView.minSize = .zero
+        textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         textView.isVerticallyResizable = true
         textView.isHorizontallyResizable = false
         textView.autoresizingMask = [.width]
         textView.textContainerInset = NSSize(width: 0, height: 2)
         textView.textContainer?.lineFragmentPadding = 0
         textView.textContainer?.widthTracksTextView = true
-        textView.textContainer?.containerSize = NSSize(width: 320, height: CGFloat.greatestFiniteMagnitude)
+        textView.textContainer?.containerSize = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
         textView.layoutManager?.allowsNonContiguousLayout = true
         textView.linkTextAttributes = [:]
         textView.setAccessibilityLabel("Transcript")
@@ -606,12 +608,34 @@ private struct TranscriptTextView: NSViewRepresentable {
                 MainActor.assumeIsolated {
                     guard let self, let scrollView = self.scrollView else { return }
                     self.lastClipSize = scrollView.contentView.frame.size
+                    if let textView = self.textView {
+                        self.syncTextViewWidth(in: scrollView, textView: textView)
+                    }
                     guard let view = self.currentView,
                           view.isActiveMeeting, view.followLiveTranscript,
                           !self.isUserScrolling, !self.isProgrammaticScroll else { return }
                     self.scrollToBottom(animated: false)
                 }
             })
+        }
+
+        private func syncTextViewWidth(in scrollView: NSScrollView, textView: TranscriptNSTextView) {
+            let targetWidth = scrollView.contentSize.width
+            guard targetWidth > 1 else { return }
+            var changed = false
+            if abs(textView.frame.width - targetWidth) > 0.5 {
+                let targetHeight = textView.frame.height < 1 ? scrollView.contentSize.height : textView.frame.height
+                textView.setFrameSize(NSSize(width: targetWidth, height: targetHeight))
+                changed = true
+            }
+            if let textContainer = textView.textContainer,
+               abs(textContainer.containerSize.width - targetWidth) > 0.5 {
+                textContainer.containerSize = NSSize(width: targetWidth, height: .greatestFiniteMagnitude)
+                changed = true
+            }
+            if changed {
+                textView.needsDisplay = true
+            }
         }
 
         private func isExplicitScrollEvent(_ event: NSEvent?, in scrollView: NSScrollView) -> Bool {
@@ -653,6 +677,7 @@ private struct TranscriptTextView: NSViewRepresentable {
             if scrollView.contentInsets.bottom != desiredBottomInset {
                 scrollView.contentInsets = NSEdgeInsets(top: 2, left: 0, bottom: desiredBottomInset, right: 0)
             }
+            syncTextViewWidth(in: scrollView, textView: textView)
 
             let dimmingExcludesCitation = view.selection.isActive && view.selection.mode == .highlight
                 ? view.highlightedParagraphID : nil

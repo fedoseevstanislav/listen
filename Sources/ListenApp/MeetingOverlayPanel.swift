@@ -663,7 +663,7 @@ private final class DragOrClickView: NSView {
                 stop.pointee = true
                 return
             }
-            let location = window.convertPoint(toScreen: trackedEvent.locationInWindow)
+            let location = NSEvent.mouseLocation
             let moved = hypot(location.x - start.x, location.y - start.y) >= 4
             if trackedEvent.type == .leftMouseUp {
                 if !moved { acceptedEvent = .leftMouseUp }
