@@ -21,6 +21,8 @@ final class AudioSampleDraft {
     var endSec = 0.0
     var target: VoiceSampleTarget
     var name = ""
+    var showingTargetPicker = false
+    let targetPickerState = SpeakerPickerState()
 
     init(track: AudioTrack, target: VoiceSampleTarget = .me) {
         self.track = track

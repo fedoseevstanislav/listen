@@ -85,3 +85,67 @@ public enum CaptureSurface: Equatable, Sendable {
         self = floatingEnabled ? .floating : .inWindow
     }
 }
+
+public enum SpeakerPickerFilter {
+    /// Filters and ranks non-self profiles for speaker assignment and voice-sample picking.
+    /// Prefix matches rank before substring matches while preserving existing relative order within each bucket.
+    public static func filter(
+        people: [SpeakerProfile],
+        query: String,
+        excludingSpeaker: String? = nil
+    ) -> [SpeakerProfile] {
+        let excludedKey = excludingSpeaker.map(VoiceprintStore.nameKey)
+        let eligible = people.filter { person in
+            guard !person.isSelf else { return false }
+            if let excludedKey, VoiceprintStore.nameKey(person.displayName) == excludedKey {
+                return false
+            }
+            return true
+        }
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return eligible }
+
+        var prefixMatches: [SpeakerProfile] = []
+        var substringMatches: [SpeakerProfile] = []
+        for person in eligible {
+            guard let range = person.displayName.localizedStandardRange(of: trimmed) else { continue }
+            if range.lowerBound == person.displayName.startIndex {
+                prefixMatches.append(person)
+            } else {
+                substringMatches.append(person)
+            }
+        }
+        return prefixMatches + substringMatches
+    }
+
+    public static func shouldOfferSelf(
+        query: String,
+        currentSpeaker: String? = nil,
+        selfDisplayName: String? = nil
+    ) -> Bool {
+        if let currentSpeaker {
+            let currentKey = VoiceprintStore.nameKey(currentSpeaker)
+            if currentKey == VoiceprintStore.nameKey("Me") { return false }
+            if let selfDisplayName, currentKey == VoiceprintStore.nameKey(selfDisplayName) {
+                return false
+            }
+        }
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        if "Me".localizedStandardContains(trimmed) || "This is Me".localizedStandardContains(trimmed) {
+            return true
+        }
+        if let selfDisplayName, selfDisplayName.localizedStandardContains(trimmed) {
+            return true
+        }
+        return false
+    }
+
+    public static func canQuickCreate(query: String, people: [SpeakerProfile]) -> Bool {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let key = VoiceprintStore.nameKey(trimmed)
+        guard !key.isEmpty, key != VoiceprintStore.nameKey("Me") else { return false }
+        return !people.contains { VoiceprintStore.nameKey($0.displayName) == key }
+    }
+}

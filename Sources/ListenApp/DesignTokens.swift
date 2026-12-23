@@ -398,6 +398,8 @@ struct TranscriptScrollRequest: Equatable {
 final class MeetingUIState {
     var activeParticipantChip: String?
     var hoveredParticipantChip: String?
+    var participantAssigning = false
+    let participantPickerState = SpeakerPickerState()
     var highlightedParagraphID: TranscriptParagraph.ID?
     var citationPulseID: UUID?
     var transcriptSpeakerID: String?
