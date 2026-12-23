@@ -69,7 +69,7 @@ struct HybridSpeakerResolverTests {
         let voiceprints = try VoiceprintStore(paths: paths)
         let top = try await voiceprints.createProfile(displayName: "First Speaker")
         let runnerUp = try await voiceprints.createProfile(displayName: "Second Speaker")
-        for (profile, score) in [(top, Float(0.65)), (runnerUp, 0.59)] {
+        for (profile, score) in [(top, Float(0.67)), (runnerUp, 0.59)] {
             let embedding = [score, (1 - score * score).squareRoot()]
                 + Array(repeating: 0, count: VoiceprintStore.dim - 2)
             try await voiceprints.enrollSample(profileID: profile.id, vector: embedding, durationSec: 2)

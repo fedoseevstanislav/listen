@@ -339,7 +339,9 @@ final class AppModel: ObservableObject {
     private(set) var enrollmentCountdown = 0
     private(set) var enrollmentLevel = 0.0
     private var recordingVoiceSample = false
-    @ObservationIgnored private var voiceprintMatcher: CampPlusVoiceprintMatcher?
+    @ObservationIgnored private var diarizer: FluidAudioDiarizer?
+    @ObservationIgnored private var cachedDiarizer: FluidAudioDiarizer?
+    @ObservationIgnored private var attributionLog: SpeakerAttributionLog?
     @ObservationIgnored private var peopleReloadRevision = 0
     private var voiceprints: VoiceprintStore?
     private var sweeper: AudioArchiveSweeper?
@@ -813,16 +815,29 @@ final class AppModel: ObservableObject {
         await configureDictationStorage(paths)
         voiceprints = nil
         sweeper = nil
+        diarizer = nil
+        cachedDiarizer = nil
+        attributionLog = nil
         speakerResolver = nil
         people = []
         voiceSamples = [:]
         peopleDraft.message = nil
         do {
             let voiceprints = try VoiceprintStore(paths: paths)
+            let diarizer = FluidAudioDiarizer()
+            let cachedDiarizer = FluidAudioDiarizer(cachedModelsOnly: true)
+            let attributionLog = SpeakerAttributionLog(paths: paths)
             self.voiceprints = voiceprints
+            self.diarizer = diarizer
+            self.cachedDiarizer = cachedDiarizer
+            self.attributionLog = attributionLog
             sweeper = AudioArchiveSweeper(paths: paths, store: voiceprints)
-            speakerResolver = HybridSpeakerResolver(diarizer: FluidAudioDiarizer(), voiceprints: voiceprints,
-                                                    meetings: store, zoom: zoom)
+            speakerResolver = HybridSpeakerResolver(diarizer: diarizer, voiceprints: voiceprints,
+                                                    meetings: store, zoom: zoom,
+                                                    attributionLog: attributionLog)
+            if let pruned = try? await voiceprints.pruneContaminatedSamples(), !pruned.isEmpty {
+                await attributionLog.logPrunedSamples(pruned)
+            }
             try await reloadPeople()
         } catch {
             peopleDraft.message = "The voiceprint store could not be opened."
@@ -2486,8 +2501,11 @@ final class AppModel: ObservableObject {
     private func speakerResolverForMeeting(_ document: MeetingDocument) -> HybridSpeakerResolver? {
         guard document.manifest.privacyMode else { return speakerResolver }
         guard let voiceprints, let store else { return nil }
-        return HybridSpeakerResolver(diarizer: FluidAudioDiarizer(cachedModelsOnly: true),
-                                     voiceprints: voiceprints, meetings: store, zoom: zoom)
+        let offlineDiarizer = cachedDiarizer ?? FluidAudioDiarizer(cachedModelsOnly: true)
+        cachedDiarizer = offlineDiarizer
+        return HybridSpeakerResolver(diarizer: offlineDiarizer,
+                                     voiceprints: voiceprints, meetings: store, zoom: zoom,
+                                     attributionLog: attributionLog)
     }
 
     private static func liveSpeakerPollInterval(elapsedSec: TimeInterval) -> Duration? {
@@ -2841,9 +2859,9 @@ final class AppModel: ObservableObject {
         defer { document.savingVoiceSample = false }
         do {
             guard let url = try archivedTracks(for: document)[selection.track] else { throw CocoaError(.fileNoSuchFile) }
-            let matcher = try await sampleMatcher(cachedModelsOnly: manifest.privacyMode)
-            let (vector, durationSec) = try await matcher.extractEmbedding(from: url, startSec: selection.startSec,
-                                                                            endSec: selection.endSec)
+            let extractor = sampleDiarizer(cachedModelsOnly: manifest.privacyMode)
+            let (vector, durationSec) = try await extractor.extractEmbedding(from: url, startSec: selection.startSec,
+                                                                             endSec: selection.endSec)
             try Task.checkCancellation()
             guard self.voiceprints === voiceprints, documents[id] === document,
                   !deletingMeetingIDs.contains(id) else { return }
@@ -2863,6 +2881,9 @@ final class AppModel: ObservableObject {
                   !deletingMeetingIDs.contains(id) else { return }
             try await voiceprints.enrollSample(profileID: profile.id, vector: vector, sourceMeetingID: id,
                                                durationSec: durationSec)
+            if let pruned = try? await voiceprints.pruneContaminatedSamples(), !pruned.isEmpty {
+                await attributionLog?.logPrunedSamples(pruned)
+            }
             let duration = durationSec.formatted(.number.precision(.fractionLength(1)))
             document.speakerStatusMessage = "Saved \(duration) s voice sample for \(profile.displayName)."
             document.speakerStatusOffersReidentify = true
@@ -2877,21 +2898,30 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func sampleMatcher(cachedModelsOnly: Bool = false) async throws -> CampPlusVoiceprintMatcher {
-        if let voiceprintMatcher { return voiceprintMatcher }
-        let matcher = try await CampPlusVoiceprintMatcher(profiles: [], cachedModelsOnly: cachedModelsOnly)
-        voiceprintMatcher = matcher
-        return matcher
+    private func sampleDiarizer(cachedModelsOnly: Bool = false) -> FluidAudioDiarizer {
+        if cachedModelsOnly {
+            if let cachedDiarizer { return cachedDiarizer }
+            let created = FluidAudioDiarizer(cachedModelsOnly: true)
+            cachedDiarizer = created
+            return created
+        }
+        if let diarizer { return diarizer }
+        let created = FluidAudioDiarizer()
+        diarizer = created
+        return created
     }
 
     private func enrollVoiceSample(for person: SpeakerProfile?, from url: URL, in store: VoiceprintStore) async throws {
-        let matcher = try await sampleMatcher()
-        let (vector, durationSec) = try await matcher.extractEmbedding(from: url)
+        let extractor = sampleDiarizer(cachedModelsOnly: privacyMode)
+        let (vector, durationSec) = try await extractor.extractEmbedding(from: url)
         try Task.checkCancellation()
         let profile: SpeakerProfile
         if let person { profile = person }
         else { profile = try await store.selfProfile() }
         try await store.enrollSample(profileID: profile.id, vector: vector, durationSec: durationSec)
+        if let pruned = try? await store.pruneContaminatedSamples(), !pruned.isEmpty {
+            await attributionLog?.logPrunedSamples(pruned)
+        }
         try await reloadPeople()
         let duration = durationSec.formatted(.number.precision(.fractionLength(1)))
         let name = people.first(where: { $0.id == profile.id })?.displayName ?? profile.displayName

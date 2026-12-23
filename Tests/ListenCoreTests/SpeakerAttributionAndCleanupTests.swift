@@ -1,0 +1,192 @@
+import Darwin
+import Foundation
+import Testing
+@testable import ListenCore
+
+@Suite("SpeakerAttributionAndCleanup")
+struct SpeakerAttributionAndCleanupTests {
+    private static func basis(_ index: Int, secondary: (Int, Float)? = nil) -> [Float] {
+        var v = [Float](repeating: 0, count: VoiceprintStore.dim)
+        v[index] = 1
+        if let (j, weight) = secondary {
+            v[j] = weight
+        }
+        return VoiceprintStore.normalized(v) ?? v
+    }
+
+    @Test("hybrid scoring rescues multi-mic probes that flat centroids miss")
+    func hybridScoringRescuesMultiMicProbe() async throws {
+        let fixture = TestPaths()
+        defer { fixture.remove() }
+        let store = try VoiceprintStore(paths: fixture.make())
+        let speaker = try await store.createProfile(displayName: "Remote Colleague")
+
+        // Three distinct microphones/environments along orthogonal axes.
+        try await store.enrollSample(profileID: speaker.id, vector: Self.basis(0), durationSec: 10)
+        try await store.enrollSample(profileID: speaker.id, vector: Self.basis(1), durationSec: 10)
+        try await store.enrollSample(profileID: speaker.id, vector: Self.basis(2), durationSec: 10)
+
+        // Probe matches mic #2 strongly (0.95), which would only score 0.55 against a 3-way flat centroid (< 0.58),
+        // but hybrid50 scores 0.5 * 0.548 + 0.5 * 0.95 = 0.749 -> clean match!
+        let probe = Self.basis(1, secondary: (3, 0.32))
+        let diag = try await store.matchWithDiagnostics(vector: probe, durationSec: 12)
+        #expect(diag.outcome == .matched)
+        #expect(diag.winner?.id == speaker.id)
+        #expect((diag.winnerScore ?? 0) > 0.72)
+        #expect(diag.topCandidates.first?.maxSampleScore ?? 0 > 0.90)
+        #expect(diag.topCandidates.first?.centroidScore ?? 1 < 0.58)
+    }
+
+    @Test("enrollCleanSample rejects contaminated samples, skips duplicates, fixes mislabels, and caps at 6")
+    func enrollCleanSampleGuardsContaminationAndDuplicates() async throws {
+        let fixture = TestPaths()
+        defer { fixture.remove() }
+        let store = try VoiceprintStore(paths: fixture.make())
+        let alice = try await store.createProfile(displayName: "Alice")
+        let bob = try await store.createProfile(displayName: "Bob")
+
+        let a1 = Self.basis(0)
+        let b1 = Self.basis(1)
+        let rA = try await store.enrollCleanSample(profileID: alice.id, vector: a1, durationSec: 10)
+        let rB = try await store.enrollCleanSample(profileID: bob.id, vector: b1, durationSec: 10)
+        guard case .enrolled = rA, case .enrolled = rB else {
+            Issue.record("Expected initial enrollments to succeed")
+            return
+        }
+
+        // Near-duplicate of Alice (>= 0.88) is skipped.
+        let nearDup = Self.basis(0, secondary: (10, 0.15))
+        let dupOutcome = try await store.enrollCleanSample(profileID: alice.id, vector: nearDup, durationSec: 10)
+        #expect(dupOutcome == .skippedDuplicate)
+
+        // Contaminated sample closer to Bob than Alice is rejected.
+        let contaminated = Self.basis(1, secondary: (0, 0.35))
+        let contOutcome = try await store.enrollCleanSample(profileID: alice.id, vector: contaminated, durationSec: 10)
+        if case .rejectedContaminated(let conflicting, _) = contOutcome {
+            #expect(conflicting == "Bob")
+        } else {
+            Issue.record("Expected contaminated sample to be rejected, got \(contOutcome)")
+        }
+
+        // Correcting a mislabel (moving same cluster sampleID from Bob -> Alice) must not conflict with itself.
+        let clusterSampleID = "mtg1:system:cluster:S1"
+        let mislabeledVec = Self.basis(2)
+        _ = try await store.enrollSample(profileID: bob.id, vector: mislabeledVec, durationSec: 8, id: clusterSampleID)
+        let fixedOutcome = try await store.enrollCleanSample(
+            profileID: alice.id, vector: mislabeledVec, durationSec: 8, id: clusterSampleID
+        )
+        #expect(fixedOutcome == .enrolled(sampleID: clusterSampleID))
+        let bobSamples = try await store.listSamples(profileID: bob.id)
+        #expect(!bobSamples.contains { $0.id == clusterSampleID })
+
+        // Cap at maxDiverseSamplesPerProfile (6): even if a profile already has 8 samples,
+        // enrollCleanSample restores the 6-sample cap cleanly.
+        let crowded = try await store.createProfile(displayName: "Crowded")
+        for axis in 30..<38 {
+            _ = try await store.enrollSample(profileID: crowded.id, vector: Self.basis(axis), durationSec: 8)
+        }
+        #expect(try await store.listSamples(profileID: crowded.id).count == 8)
+        _ = try await store.enrollCleanSample(profileID: crowded.id, vector: Self.basis(40), durationSec: 8)
+        #expect(try await store.listSamples(profileID: crowded.id).count == VoiceprintStore.maxDiverseSamplesPerProfile)
+    }
+
+    @Test("pruneContaminatedSamples removes samples closer to another profile while preserving clean ones")
+    func pruneContaminatedSamplesCleansPoisonedProfile() async throws {
+        let fixture = TestPaths()
+        defer { fixture.remove() }
+        let store = try VoiceprintStore(paths: fixture.make())
+        let alice = try await store.createProfile(displayName: "Alice")
+        let bob = try await store.createProfile(displayName: "Bob")
+
+        // Alice has two clean samples (axis 0 + slight variant) and one poisoned sample near Bob (axis 1).
+        let clean1 = try await store.enrollSample(profileID: alice.id, vector: Self.basis(0), durationSec: 10)
+        let clean2 = try await store.enrollSample(profileID: alice.id,
+                                                  vector: Self.basis(0, secondary: (5, 0.3)), durationSec: 10)
+        let poisoned = try await store.enrollSample(profileID: alice.id,
+                                                    vector: Self.basis(1, secondary: (0, 0.2)), durationSec: 20)
+        let bobClean = try await store.enrollSample(profileID: bob.id, vector: Self.basis(1), durationSec: 10)
+
+        let pruned = try await store.pruneContaminatedSamples()
+        #expect(pruned.count == 1)
+        #expect(pruned.first?.sampleID == poisoned)
+        #expect(pruned.first?.profileID == alice.id)
+        #expect(pruned.first?.conflictingProfileName == "Bob")
+
+        let remainingAlice = Set(try await store.listSamples(profileID: alice.id).map(\.id))
+        let remainingBob = Set(try await store.listSamples(profileID: bob.id).map(\.id))
+        #expect(remainingAlice == Set([clean1, clean2]))
+        #expect(remainingBob == Set([bobClean]))
+    }
+
+    @Test("SpeakerAttributionLog writes 0600 JSONL, refuses symlinks, and trims above maxBytes")
+    func attributionLogWritesTrimsAndRefusesSymlinks() async throws {
+        let fixture = TestPaths()
+        defer { fixture.remove() }
+        let paths = try fixture.make()
+        let log = SpeakerAttributionLog(paths: paths, maxBytes: 16_384, retainBytes: 8_192)
+        let profile = SpeakerProfile(id: "p1", displayName: "Speaker A", isSelf: false, sampleCount: 2)
+        let diag = VoiceprintMatchDiagnostics(
+            modelID: VoiceprintStore.modelID, threshold: 0.58, requiredMargin: 0.07,
+            outcome: .matched, winner: profile, winnerScore: 0.78, margin: 0.25,
+            topCandidates: [
+                VoiceprintCandidateScore(profile: profile, score: 0.78, centroidScore: 0.72,
+                                         maxSampleScore: 0.84, sampleCount: 2, hinted: false)
+            ]
+        )
+        let meetingID = MeetingID()
+        await log.logMatchAttempt(meetingID: meetingID, captureMode: .onlineSolo, track: .system,
+                                  cluster: "system:cluster:S1", durationSec: 45.2, diagnostics: diag)
+        await log.logManualRelabel(meetingID: meetingID, cluster: "system:cluster:S1",
+                                   targetProfile: "Speaker A", durationSec: 45.2,
+                                   enrollmentOutcome: .skippedDuplicate)
+
+        let url = paths.privateRoot.appendingPathComponent("speaker-attribution.jsonl")
+        let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
+        let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue
+        #expect(perms == 0o600)
+
+        let lines = try String(contentsOf: url, encoding: .utf8).split(separator: "\n")
+        #expect(lines.count == 2)
+        #expect(lines[0].contains("\"match_attempt\""))
+        #expect(lines[1].contains("\"manual_relabel\""))
+
+        // Exceed maxBytes and confirm trimming preserves valid JSONL lines.
+        for _ in 0..<80 {
+            await log.logMatchAttempt(meetingID: meetingID, captureMode: .onlineSolo, track: .system,
+                                      cluster: "system:cluster:S1", durationSec: 45.2, diagnostics: diag)
+        }
+        let trimmedData = try Data(contentsOf: url)
+        #expect(trimmedData.count <= 16_384)
+        let trimmedLines = String(decoding: trimmedData, as: UTF8.self).split(separator: "\n")
+        for line in trimmedLines {
+            #expect(line.first == "{" && line.last == "}")
+        }
+
+        // Symlink refusal: replace file with symlink pointing into exportRoot and ensure target stays untouched.
+        try FileManager.default.removeItem(at: url)
+        try FileManager.default.createDirectory(at: paths.exportRoot, withIntermediateDirectories: true)
+        let outside = paths.exportRoot.appendingPathComponent("outside.jsonl")
+        try Data("original".utf8).write(to: outside)
+        try FileManager.default.createSymbolicLink(at: url, withDestinationURL: outside)
+        await log.logMatchAttempt(meetingID: meetingID, captureMode: .onlineSolo, track: .system,
+                                  cluster: "system:cluster:S1", durationSec: 12.0, diagnostics: diag)
+        #expect(try String(contentsOf: outside, encoding: .utf8) == "original")
+
+        // Path-traversal fileName is rejected and never writes outside privateRoot.
+        let escapeLog = SpeakerAttributionLog(paths: paths, fileName: "../escape.jsonl")
+        await escapeLog.logMatchAttempt(meetingID: meetingID, captureMode: .onlineSolo, track: .system,
+                                        cluster: "system:cluster:S1", durationSec: 12.0, diagnostics: diag)
+        let escapedURL = paths.privateRoot.deletingLastPathComponent().appendingPathComponent("escape.jsonl")
+        #expect(!FileManager.default.fileExists(atPath: escapedURL.path))
+
+        // Permissive pre-existing file mode (0o644) is tightened to 0o600 on append.
+        let permURL = paths.privateRoot.appendingPathComponent("perm-check.jsonl")
+        try Data().write(to: permURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: permURL.path)
+        let permLog = SpeakerAttributionLog(paths: paths, fileName: "perm-check.jsonl")
+        await permLog.logMatchAttempt(meetingID: meetingID, captureMode: .onlineSolo, track: .system,
+                                      cluster: "system:cluster:S1", durationSec: 12.0, diagnostics: diag)
+        let tightened = (try FileManager.default.attributesOfItem(atPath: permURL.path)[.posixPermissions] as? NSNumber)?.intValue
+        #expect(tightened == 0o600)
+    }
+}
