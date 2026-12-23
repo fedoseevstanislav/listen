@@ -81,6 +81,9 @@ final class MeetingDocument {
     var copiedChatMessage: ChatActionFeedback?
     var addedChatMessage: ChatActionFeedback?
     var enhancementTask: Task<String, any Error>?
+    @ObservationIgnored var activeEnhancementRunID: UUID?
+    @ObservationIgnored var canRestartEnhancement = false
+    @ObservationIgnored var restartEnhancementForTranscriptUpdate = false
     var enhancing: Bool { enhancementTask != nil }
     var suggestingTitle = false
     var previousNotesBeforeEnhance: String?
@@ -1124,9 +1127,16 @@ final class AppModel: ObservableObject {
 
     func openActiveRecordingInWorkspace() {
         selectRecordingMeeting()
+        NSApp.unhide(nil)
         NSApp.activate(ignoringOtherApps: true)
         openWorkspaceAction?()
-        if let window = workspaceWindow, window.isVisible || window.isMiniaturized {
+        if let window = workspaceWindow {
+            if window.isMiniaturized { window.deminiaturize(nil) }
+            window.makeKeyAndOrderFront(nil)
+        }
+        DispatchQueue.main.async { [weak self] in
+            NSApp.activate(ignoringOtherApps: true)
+            guard let window = self?.workspaceWindow else { return }
             if window.isMiniaturized { window.deminiaturize(nil) }
             window.makeKeyAndOrderFront(nil)
         }
@@ -1965,57 +1975,109 @@ final class AppModel: ObservableObject {
         guard canEnhance(document) else { return }
         let original = document.notes
         let notesRevision = document.notesRevision
-        let transcriptRevision = document.transcriptRevision
         let liveTranscriptSequence = document.liveTranscriptSequence
         let recordingGeneration = document.recordingGeneration
         let privacyMode = document.manifest.privacyMode
         let localEndpoint = usesLocalLLM(forPrivacyMode: privacyMode) ? settings.localLLMEndpoint : nil
-        let transcript = document.paragraphs.isEmpty ? document.transcript
-            : TranscriptParagraph.numberedTranscript(from: document.paragraphs)
-        let title = document.manifest.title
         let template = settings.defaultEnhanceTemplate
-        let generation = Task {
-            try await llm(forPrivacyMode: privacyMode, enhanceTemplate: template).enhanceNotes(
-                rawNotes: original, transcript: transcript, title: title,
-                privacyMode: privacyMode
-            )
+        let maxTranscriptRestarts = 2
+        let runID = UUID()
+        document.activeEnhancementRunID = runID
+        defer {
+            if document.activeEnhancementRunID == runID {
+                document.enhancementTask = nil
+                document.activeEnhancementRunID = nil
+                document.canRestartEnhancement = false
+                document.restartEnhancementForTranscriptUpdate = false
+            }
         }
-        document.enhancementTask = generation
-        let result = await withTaskCancellationHandler {
-            await generation.result
-        } onCancel: {
-            generation.cancel()
-        }
-        document.enhancementTask = nil
-        guard !generation.isCancelled else { return }
-        do {
-            let updated = try result.get()
-            guard canEditNotes(in: document), document.recordingGeneration == recordingGeneration,
-                  document.transcriptRevision == transcriptRevision,
-                  document.liveTranscriptSequence == liveTranscriptSequence else { return }
-            guard document.notesRevision == notesRevision, document.notes == original else {
-                error = "Notes changed during enhancement. Run it again to include your edits."
+
+        for attempt in 0...maxTranscriptRestarts {
+            let transcript = document.paragraphs.isEmpty ? document.transcript
+                : TranscriptParagraph.numberedTranscript(from: document.paragraphs)
+            let title = document.manifest.title
+            document.restartEnhancementForTranscriptUpdate = false
+            document.canRestartEnhancement = attempt < maxTranscriptRestarts
+            let generation = Task {
+                try await llm(forPrivacyMode: privacyMode, enhanceTemplate: template).enhanceNotes(
+                    rawNotes: original, transcript: transcript, title: title,
+                    privacyMode: privacyMode
+                )
+            }
+            document.enhancementTask = generation
+            let result = await withTaskCancellationHandler {
+                await generation.result
+            } onCancel: {
+                generation.cancel()
+            }
+            if document.activeEnhancementRunID == runID {
+                document.canRestartEnhancement = false
+            }
+
+            if generation.isCancelled {
+                if document.activeEnhancementRunID == runID,
+                   document.restartEnhancementForTranscriptUpdate,
+                   !Task.isCancelled,
+                   attempt < maxTranscriptRestarts,
+                   canEditNotes(in: document),
+                   document.recordingGeneration == recordingGeneration,
+                   document.liveTranscriptSequence == liveTranscriptSequence {
+                    guard document.notesRevision == notesRevision, document.notes == original else {
+                        error = "Notes changed during enhancement. Run it again to include your edits."
+                        return
+                    }
+                    continue
+                }
                 return
             }
-            document.previousNotesBeforeEnhance = original
-            document.dismissCitationPopover()
-            setNotes(updated, in: document)
-            document.editingNotes = false
+
             do {
-                try await flushNotes(in: document)
-                if let store, !Task.isCancelled, documents[document.manifest.meetingID] === document,
-                   document.manifest.titleSource == .placeholder {
-                    await applyAutomaticTitle(to: document, store: store)
+                let updated = try result.get()
+                guard canEditNotes(in: document), document.recordingGeneration == recordingGeneration,
+                      document.liveTranscriptSequence == liveTranscriptSequence else { return }
+                guard document.notesRevision == notesRevision, document.notes == original else {
+                    error = "Notes changed during enhancement. Run it again to include your edits."
+                    return
                 }
+                let latestTranscript = document.paragraphs.isEmpty ? document.transcript
+                    : TranscriptParagraph.numberedTranscript(from: document.paragraphs)
+                if latestTranscript != transcript {
+                    if attempt < maxTranscriptRestarts {
+                        continue
+                    }
+                    error = "Transcript speakers changed during enhancement. Run it again to use the latest names."
+                    return
+                }
+                if document.activeEnhancementRunID == runID {
+                    document.enhancementTask = nil
+                    document.activeEnhancementRunID = nil
+                    document.canRestartEnhancement = false
+                    document.restartEnhancementForTranscriptUpdate = false
+                }
+                document.previousNotesBeforeEnhance = original
+                document.dismissCitationPopover()
+                setNotes(updated, in: document)
+                document.editingNotes = false
+                do {
+                    try await flushNotes(in: document)
+                    if let store, !Task.isCancelled, documents[document.manifest.meetingID] === document,
+                       document.manifest.titleSource == .placeholder {
+                        await applyAutomaticTitle(to: document, store: store)
+                    }
+                } catch {
+                    self.error = "The notes could not be saved."
+                }
+                return
             } catch {
-                self.error = "The notes could not be saved."
+                self.error = aiFailure(error, localEndpoint: localEndpoint)
+                return
             }
-        } catch {
-            self.error = aiFailure(error, localEndpoint: localEndpoint)
         }
     }
 
     func cancelEnhancement(in document: MeetingDocument) {
+        document.canRestartEnhancement = false
+        document.restartEnhancementForTranscriptUpdate = false
         document.enhancementTask?.cancel()
     }
 
@@ -2994,12 +3056,21 @@ final class AppModel: ObservableObject {
     private func updateTranscript(_ details: MeetingDetails, in document: MeetingDocument) {
         guard documents[details.manifest.meetingID] === document,
               details.manifest.revision >= document.transcriptRevision else { return }
+        let previousLiveSequence = document.liveTranscriptSequence
         document.transcriptRevision = details.manifest.revision
         document.liveTranscriptSequence = details.liveTranscriptSequence
         if details.manifest.revision > document.manifest.revision {
             updateManifest(details.manifest, in: document)
         }
-        if document.turns != details.turns { document.turns = details.turns }
+        if document.turns != details.turns {
+            document.turns = details.turns
+            if document.enhancing, document.canRestartEnhancement,
+               document.manifest.endedAt != nil,
+               details.liveTranscriptSequence == previousLiveSequence {
+                document.restartEnhancementForTranscriptUpdate = true
+                document.enhancementTask?.cancel()
+            }
+        }
     }
 
     private func refreshMeetings() async {

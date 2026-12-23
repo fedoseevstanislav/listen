@@ -90,6 +90,7 @@ struct ListenApp: App {
 @MainActor
 private struct ListenMenuBarLabel: View {
     let model: AppModel
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         let activelyRecording = model.recordingMeetingID != nil && !model.isPaused
@@ -105,6 +106,11 @@ private struct ListenMenuBarLabel: View {
             : Image(systemName: menuIcon)
         return icon
             .accessibilityLabel(accessibilityLabel)
+            .onAppear {
+                if model.openWorkspaceAction == nil {
+                    model.openWorkspaceAction = { [openWindow] in openWindow(id: "workspace") }
+                }
+            }
     }
 
     private static func recordingMenuIcon(elapsed: String?, isPrivate: Bool) -> Image {
@@ -298,6 +304,7 @@ private struct ListenMenu: View {
     }
 
     private func openWorkspace() {
+        NSApp.unhide(nil)
         NSApp.activate(ignoringOtherApps: true)
         openWindow(id: "workspace")
     }
