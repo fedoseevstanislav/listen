@@ -54,13 +54,16 @@ public struct HybridSpeakerResolver: Sendable {
     private let voiceprints: VoiceprintStore
     private let meetings: MeetingStore
     private let zoom: (any ZoomSpeakerHintProviding)?
+    private let attributionLog: SpeakerAttributionLog?
 
     public init(diarizer: any DiarizationProvider, voiceprints: VoiceprintStore, meetings: MeetingStore,
-                zoom: (any ZoomSpeakerHintProviding)? = nil) {
+                zoom: (any ZoomSpeakerHintProviding)? = nil,
+                attributionLog: SpeakerAttributionLog? = nil) {
         self.diarizer = diarizer
         self.voiceprints = voiceprints
         self.meetings = meetings
         self.zoom = zoom
+        self.attributionLog = attributionLog
     }
 
     public struct Resolution: Sendable {
@@ -179,7 +182,8 @@ public struct HybridSpeakerResolver: Sendable {
                                            precomputedSkipped: precomputedSkipped,
                                            precomputedFailed: precomputedFailed,
                                            turns: turns, attendeeHints: attendeeHints,
-                                           zoomHints: zoomHints, threshold: threshold)
+                                           zoomHints: zoomHints, threshold: threshold,
+                                           meetingID: meeting.manifest.meetingID)
         try Task.checkCancellation()
         let updated = try await meetings.applyResolvedSpeakers(resolution.replacements, to: meeting.manifest.meetingID,
             privacyMode: meeting.manifest.privacyMode, basedOn: turns)
@@ -199,7 +203,8 @@ public struct HybridSpeakerResolver: Sendable {
                          precomputedSkipped: Set<AudioTrack>,
                          precomputedFailed: Set<AudioTrack>,
                          turns: [TranscriptTurn], attendeeHints: [String] = [], zoomHints: [String]? = nil,
-                         threshold: Double = VoiceprintStore.defaultMatchThreshold) async throws -> Resolution {
+                         threshold: Double = VoiceprintStore.defaultMatchThreshold,
+                         meetingID: MeetingID? = nil) async throws -> Resolution {
         var assignments: [String: (name: String, source: SpeakerSource)] = [:]
         var embeddings: [String: DiarizationResult.Embedding] = [:]
         var piecesByTurnID: [String: [(TranscriptTurn, String)]] = [:]
@@ -239,10 +244,32 @@ public struct HybridSpeakerResolver: Sendable {
             for (label, embedding) in result.clusterEmbeddings {
                 let key = Self.clusterKey(track, label)
                 embeddings[key] = embedding
-                guard embedding.durationSec >= Self.minAutoMatchDurationSec else { continue }
-                if let match = try await voiceprints.match(vector: embedding.vector, durationSec: embedding.durationSec,
-                                                            attendeeHints: attendeeHints, threshold: threshold) {
-                    assignments[key] = (match.profile.displayName, .voiceprint)
+                guard embedding.durationSec >= Self.minAutoMatchDurationSec else {
+                    if let attributionLog {
+                        await attributionLog.logMatchAttempt(
+                            meetingID: meetingID, captureMode: mode, track: track, cluster: key,
+                            durationSec: embedding.durationSec,
+                            diagnostics: VoiceprintMatchDiagnostics(
+                                modelID: VoiceprintStore.modelID, threshold: threshold,
+                                requiredMargin: Double(VoiceprintStore.defaultMatchMargin),
+                                outcome: .tooShort, winner: nil, winnerScore: nil, margin: nil, topCandidates: []
+                            )
+                        )
+                    }
+                    continue
+                }
+                let diag = try await voiceprints.matchWithDiagnostics(
+                    vector: embedding.vector, durationSec: embedding.durationSec,
+                    attendeeHints: attendeeHints, threshold: threshold
+                )
+                if let attributionLog {
+                    await attributionLog.logMatchAttempt(
+                        meetingID: meetingID, captureMode: mode, track: track, cluster: key,
+                        durationSec: embedding.durationSec, diagnostics: diag
+                    )
+                }
+                if let winner = diag.winner {
+                    assignments[key] = (winner.displayName, .voiceprint)
                 }
             }
             let segments = result.segments.sorted { $0.startSec < $1.startSec }
@@ -392,10 +419,30 @@ public struct HybridSpeakerResolver: Sendable {
         }
         let updated = try await meetings.relabelSpeaker(in: meetingID, privacyMode: privacyMode,
                                                         clusterLabel: clusterLabel, name: targetProfile.displayName)
+        let sampleID = "\(meetingID):\(clusterLabel)"
+        let outcome: VoiceprintEnrollmentOutcome
         if let embedding, durationSec >= VoiceprintStore.minSpeechDuration {
-            // A correction of the same cluster replaces its enrollment, including after retry.
-            try await voiceprints.enrollSample(profileID: targetProfile.id, vector: embedding, sourceMeetingID: meetingID,
-                                              durationSec: durationSec, id: "\(meetingID):\(clusterLabel)")
+            // A correction of the same cluster replaces its enrollment, while guarding against contaminated
+            // shared-mic clusters and redundant near-duplicates.
+            outcome = try await voiceprints.enrollCleanSample(
+                profileID: targetProfile.id, vector: embedding, sourceMeetingID: meetingID,
+                durationSec: durationSec, id: sampleID
+            )
+        } else {
+            // Remove any prior enrollment for this cluster so a relabel without a fresh embedding never leaves
+            // a stale vector attached to the previous profile.
+            try await voiceprints.deleteSample(id: sampleID)
+            outcome = .skippedNoEmbedding
+        }
+        if let attributionLog {
+            await attributionLog.logManualRelabel(
+                meetingID: meetingID, cluster: clusterLabel, targetProfile: targetProfile.displayName,
+                durationSec: durationSec, enrollmentOutcome: outcome
+            )
+        }
+        let pruned = try await voiceprints.pruneContaminatedSamples()
+        if let attributionLog, !pruned.isEmpty {
+            await attributionLog.logPrunedSamples(pruned)
         }
         return updated
     }

@@ -34,13 +34,72 @@ public struct VoiceEmbeddingSample: Identifiable, Equatable, Sendable {
     }
 }
 
+public struct VoiceprintCandidateScore: Equatable, Sendable {
+    public let profile: SpeakerProfile
+    public let score: Double
+    public let centroidScore: Double
+    public let maxSampleScore: Double
+    public let sampleCount: Int
+    public let hinted: Bool
+}
+
+public enum VoiceprintMatchOutcome: String, Equatable, Sendable {
+    case matched
+    case tooShort = "too_short"
+    case invalidVector = "invalid_vector"
+    case noProfiles = "no_profiles"
+    case belowThreshold = "below_threshold"
+    case ambiguousMargin = "ambiguous_margin"
+}
+
+public struct VoiceprintMatchDiagnostics: Equatable, Sendable {
+    public let modelID: String
+    public let threshold: Double
+    public let requiredMargin: Double
+    public let outcome: VoiceprintMatchOutcome
+    public let winner: SpeakerProfile?
+    public let winnerScore: Double?
+    public let margin: Double?
+    public let topCandidates: [VoiceprintCandidateScore]
+}
+
+public enum VoiceprintEnrollmentOutcome: Equatable, Sendable {
+    case enrolled(sampleID: String)
+    case skippedDuplicate
+    case skippedNoEmbedding
+    case rejectedContaminated(conflictingProfile: String, score: Double)
+
+    public var logLabel: String {
+        switch self {
+        case .enrolled: return "enrolled"
+        case .skippedDuplicate: return "skipped_duplicate"
+        case .skippedNoEmbedding: return "skipped_no_embedding"
+        case .rejectedContaminated(let name, let score):
+            return String(format: "rejected_contaminated(%@:%.3f)", name, score)
+        }
+    }
+}
+
+public struct PrunedVoiceSample: Equatable, Sendable {
+    public let profileID: String
+    public let profileName: String
+    public let sampleID: String
+    public let sourceMeetingID: String?
+    public let ownMaxScore: Double
+    public let conflictingProfileName: String
+    public let conflictingScore: Double
+}
+
 public actor VoiceprintStore {
-    public static let modelID = "campplus-192"
-    public static let dim = 192
+    public static let modelID = "wespeaker-256"
+    public static let dim = 256
     public static let minSpeechDuration = 2.0
     public static let defaultMatchThreshold = 0.58
-    public static let defaultMatchMargin: Float = 0.05
+    public static let defaultMatchMargin: Float = 0.07
     public static let thresholdRange = 0.35...0.75
+    public static let maxDiverseSamplesPerProfile = 6
+    public static let duplicateSampleSimilarityThreshold = 0.88
+    public static let contaminationSimilarityThreshold = 0.58
 
     private let matchThreshold: Double
     private let db: Database
@@ -155,6 +214,141 @@ public actor VoiceprintStore {
         }
     }
 
+    /// Enrolls a sample with automatic cross-profile contamination rejection, near-duplicate skipping,
+    /// and a diverse per-profile cap (`maxDiverseSamplesPerProfile`).
+    @discardableResult
+    public func enrollCleanSample(
+        profileID: String,
+        vector: [Float],
+        modelID: String = VoiceprintStore.modelID,
+        sourceMeetingID: MeetingID? = nil,
+        durationSec: Double,
+        id: String = UUID().uuidString.lowercased()
+    ) throws -> VoiceprintEnrollmentOutcome {
+        guard durationSec.isFinite, durationSec >= Self.minSpeechDuration else {
+            throw VoiceprintStoreError.insufficientSpeech
+        }
+        guard let unit = Self.normalized(vector) else { throw VoiceprintStoreError.invalidVector }
+
+        return try db.transaction {
+            let rows = try loadModelSamples(modelID: modelID)
+            let hadPriorOtherProfileSample = rows.contains { $0.sampleID == id && $0.profile.id != profileID }
+            let ownSamples = rows.filter { $0.profile.id == profileID && $0.sampleID != id }
+            let otherGroups = Dictionary(grouping: rows.filter {
+                $0.profile.id != profileID && $0.sampleID != id
+            }) { $0.profile.id }
+
+            let ownMax = ownSamples.map { Self.cosine(unit, $0.vector) }.max()
+            var bestOther: (name: String, score: Double)?
+            for otherID in otherGroups.keys.sorted() {
+                guard let group = otherGroups[otherID], let profile = group.first?.profile else { continue }
+                let vectors = group.map(\.vector)
+                guard let score = Self.hybridScore(probe: unit, cluster: vectors)?.score else { continue }
+                if bestOther == nil || score > bestOther!.score {
+                    bestOther = (profile.displayName, score)
+                }
+            }
+
+            if let other = bestOther {
+                let isContaminated: Bool
+                if let ownMax, other.score > ownMax {
+                    isContaminated = true
+                } else if other.score >= Self.contaminationSimilarityThreshold,
+                          ownMax == nil || other.score >= (ownMax! - 0.03) {
+                    isContaminated = true
+                } else {
+                    isContaminated = false
+                }
+                if isContaminated {
+                    if hadPriorOtherProfileSample {
+                        try db.change("DELETE FROM voice_embeddings WHERE id = ?", [.text(id)])
+                    }
+                    return .rejectedContaminated(conflictingProfile: other.name, score: other.score)
+                }
+            }
+
+            if let ownMax, ownMax >= Self.duplicateSampleSimilarityThreshold {
+                if hadPriorOtherProfileSample {
+                    try db.change("DELETE FROM voice_embeddings WHERE id = ?", [.text(id)])
+                }
+                return .skippedDuplicate
+            }
+
+            var remainingOwn = ownSamples
+            while remainingOwn.count >= Self.maxDiverseSamplesPerProfile {
+                guard let evictID = Self.mostRedundantSampleID(in: remainingOwn) else { break }
+                try db.change("DELETE FROM voice_embeddings WHERE id = ?", [.text(evictID)])
+                remainingOwn.removeAll { $0.sampleID == evictID }
+            }
+
+            let enrolledID = try insertNormalizedSample(
+                id: id, profileID: profileID, unit: unit, modelID: modelID,
+                sourceMeetingID: sourceMeetingID, durationSec: durationSec
+            )
+            return .enrolled(sampleID: enrolledID)
+        }
+    }
+
+    /// Scans all multi-sample profiles for `modelID` and deletes samples that are strictly closer to
+    /// another profile than to any other sample of their own profile.
+    @discardableResult
+    public func pruneContaminatedSamples(modelID: String = VoiceprintStore.modelID) throws -> [PrunedVoiceSample] {
+        try db.transaction {
+            var rows = try loadModelSamples(modelID: modelID)
+            var pruned: [PrunedVoiceSample] = []
+
+            while true {
+                let byProfile = Dictionary(grouping: rows) { $0.profile.id }
+                var worstCandidate: (sample: StoredSample, ownMax: Double, otherName: String, otherScore: Double)?
+
+                for pid in byProfile.keys.sorted() {
+                    guard let own = byProfile[pid], own.count >= 2 else { continue }
+                    for sample in own {
+                        let ownOthers = own.filter { $0.sampleID != sample.sampleID }
+                        guard let ownMax = ownOthers.map({ Self.cosine(sample.vector, $0.vector) }).max() else {
+                            continue
+                        }
+                        var topOther: (name: String, score: Double)?
+                        for otherPID in byProfile.keys.sorted() where otherPID != pid {
+                            guard let otherGroup = byProfile[otherPID],
+                                  let otherProfile = otherGroup.first?.profile else { continue }
+                            let vectors = otherGroup.map(\.vector)
+                            guard let score = Self.hybridScore(probe: sample.vector, cluster: vectors)?.score else {
+                                continue
+                            }
+                            if topOther == nil || score > topOther!.score {
+                                topOther = (otherProfile.displayName, score)
+                            }
+                        }
+                        guard let other = topOther, other.score > ownMax else { continue }
+                        let excess = other.score - ownMax
+                        if let current = worstCandidate {
+                            if excess > (current.otherScore - current.ownMax) {
+                                worstCandidate = (sample, ownMax, other.name, other.score)
+                            }
+                        } else {
+                            worstCandidate = (sample, ownMax, other.name, other.score)
+                        }
+                    }
+                }
+
+                guard let victim = worstCandidate else { break }
+                try db.change("DELETE FROM voice_embeddings WHERE id = ?", [.text(victim.sample.sampleID)])
+                pruned.append(PrunedVoiceSample(
+                    profileID: victim.sample.profile.id,
+                    profileName: victim.sample.profile.displayName,
+                    sampleID: victim.sample.sampleID,
+                    sourceMeetingID: victim.sample.sourceMeetingID,
+                    ownMaxScore: victim.ownMax,
+                    conflictingProfileName: victim.otherName,
+                    conflictingScore: victim.otherScore
+                ))
+                rows.removeAll { $0.sampleID == victim.sample.sampleID }
+            }
+            return pruned
+        }
+    }
+
     @discardableResult
     public func enrollSample(profileID: String, vector: [Float], modelID: String = VoiceprintStore.modelID,
                              sourceMeetingID: MeetingID? = nil, durationSec: Double,
@@ -163,7 +357,22 @@ public actor VoiceprintStore {
             throw VoiceprintStoreError.insufficientSpeech
         }
         guard let unit = Self.normalized(vector) else { throw VoiceprintStoreError.invalidVector }
+        return try insertNormalizedSample(
+            id: id, profileID: profileID, unit: unit, modelID: modelID,
+            sourceMeetingID: sourceMeetingID, durationSec: durationSec
+        )
+    }
+
+    private func insertNormalizedSample(
+        id: String,
+        profileID: String,
+        unit: [Float],
+        modelID: String,
+        sourceMeetingID: MeetingID?,
+        durationSec: Double
+    ) throws -> String {
         var blob = Data()
+        blob.reserveCapacity(unit.count * 4)
         for component in unit {
             var bits = component.bitPattern.littleEndian
             withUnsafeBytes(of: &bits) { blob.append(contentsOf: $0) }
@@ -211,42 +420,154 @@ public actor VoiceprintStore {
                       attendeeHints: [String] = [], threshold: Double? = nil,
                       margin: Float = VoiceprintStore.defaultMatchMargin) throws
         -> (profile: SpeakerProfile, score: Double)? {
+        let diag = try matchWithDiagnostics(
+            vector: vector, durationSec: durationSec, modelID: modelID,
+            attendeeHints: attendeeHints, threshold: threshold, margin: margin
+        )
+        guard let winner = diag.winner, let score = diag.winnerScore else { return nil }
+        return (winner, score)
+    }
+
+    public func matchWithDiagnostics(
+        vector: [Float],
+        durationSec: Double,
+        modelID: String = VoiceprintStore.modelID,
+        attendeeHints: [String] = [],
+        threshold: Double? = nil,
+        margin: Float = VoiceprintStore.defaultMatchMargin
+    ) throws -> VoiceprintMatchDiagnostics {
         let threshold = threshold ?? matchThreshold
         guard Self.thresholdRange.contains(threshold) else { throw VoiceprintStoreError.invalidThreshold }
-        guard durationSec.isFinite, durationSec >= Self.minSpeechDuration,
-              let probe = Self.normalized(vector) else { return nil }
-
-        // Derive centroids from the current database snapshot so deletes and enrollments take effect immediately.
-        let samples = try db.query("""
-            SELECT p.id, p.display_name, p.is_self,
-                   (SELECT COUNT(*) FROM voice_embeddings WHERE profile_id = p.id), e.vector_f32
-            FROM voice_embeddings e JOIN speaker_profiles p ON e.profile_id = p.id
-            WHERE e.model_id = ? AND e.dim = ? ORDER BY p.id, e.id
-            """, [.text(modelID), .integer(Int64(Self.dim))]) { row in
-            (profile: Self.profile(row), vector: try Self.vector(row, 4))
+        guard durationSec.isFinite, durationSec >= Self.minSpeechDuration else {
+            return VoiceprintMatchDiagnostics(
+                modelID: modelID, threshold: threshold, requiredMargin: Double(margin),
+                outcome: .tooShort, winner: nil, winnerScore: nil, margin: nil, topCandidates: []
+            )
         }
+        guard let probe = Self.normalized(vector) else {
+            return VoiceprintMatchDiagnostics(
+                modelID: modelID, threshold: threshold, requiredMargin: Double(margin),
+                outcome: .invalidVector, winner: nil, winnerScore: nil, margin: nil, topCandidates: []
+            )
+        }
+
+        // Derive profile scores from the current database snapshot so deletes and enrollments take effect immediately.
+        let samples = try loadModelSamples(modelID: modelID)
         let hints = Set(attendeeHints.map(Self.nameKey))
-        var scored: [(profile: SpeakerProfile, score: Double, hinted: Bool)] = []
+        var scored: [VoiceprintCandidateScore] = []
         let clusters = Dictionary(grouping: samples) { $0.profile.id }
         for id in clusters.keys.sorted() {
-            var sum = [Float](repeating: 0, count: Self.dim)
             guard let cluster = clusters[id], let profile = cluster.first?.profile else { continue }
-            for sample in cluster {
-                for index in sum.indices { sum[index] += sample.vector[index] }
-            }
-            guard let centroid = Self.normalized(sum) else { continue }
-            let score = min(1, zip(probe, centroid).reduce(0.0) { $0 + Double($1.0) * Double($1.1) })
-            scored.append((profile, score, hints.contains(Self.nameKey(profile.displayName))))
+            let vectors = cluster.map(\.vector)
+            guard let hybrid = Self.hybridScore(probe: probe, cluster: vectors) else { continue }
+            scored.append(VoiceprintCandidateScore(
+                profile: profile,
+                score: hybrid.score,
+                centroidScore: hybrid.centroidScore,
+                maxSampleScore: hybrid.maxSampleScore,
+                sampleCount: vectors.count,
+                hinted: hints.contains(Self.nameKey(profile.displayName))
+            ))
         }
         let ranked = scored.sorted {
             if $0.score == $1.score { return $0.hinted && !$1.hinted }
             return $0.score > $1.score
         }
-        guard let best = ranked.first, best.score >= threshold else { return nil }
+        guard let best = ranked.first else {
+            return VoiceprintMatchDiagnostics(
+                modelID: modelID, threshold: threshold, requiredMargin: Double(margin),
+                outcome: .noProfiles, winner: nil, winnerScore: nil, margin: nil, topCandidates: []
+            )
+        }
+        let runnerUpMargin = ranked.count > 1 ? best.score - ranked[1].score : nil
+        guard best.score >= threshold else {
+            return VoiceprintMatchDiagnostics(
+                modelID: modelID, threshold: threshold, requiredMargin: Double(margin),
+                outcome: .belowThreshold, winner: nil, winnerScore: nil,
+                margin: runnerUpMargin, topCandidates: Array(ranked.prefix(3))
+            )
+        }
         // Any close runner-up (even below threshold) makes the match ambiguous unless attendee hints uniquely pick best.
         let closeRunnersUp = ranked.dropFirst().prefix { best.score - $0.score < Double(margin) }
-        if !closeRunnersUp.isEmpty, !(best.hinted && closeRunnersUp.allSatisfy { !$0.hinted }) { return nil }
-        return (best.profile, best.score)
+        if !closeRunnersUp.isEmpty, !(best.hinted && closeRunnersUp.allSatisfy { !$0.hinted }) {
+            return VoiceprintMatchDiagnostics(
+                modelID: modelID, threshold: threshold, requiredMargin: Double(margin),
+                outcome: .ambiguousMargin, winner: nil, winnerScore: nil,
+                margin: runnerUpMargin, topCandidates: Array(ranked.prefix(3))
+            )
+        }
+        return VoiceprintMatchDiagnostics(
+            modelID: modelID, threshold: threshold, requiredMargin: Double(margin),
+            outcome: .matched, winner: best.profile, winnerScore: best.score,
+            margin: runnerUpMargin, topCandidates: Array(ranked.prefix(3))
+        )
+    }
+
+    private struct StoredSample {
+        let sampleID: String
+        let profile: SpeakerProfile
+        let vector: [Float]
+        let sourceMeetingID: String?
+    }
+
+    private func loadModelSamples(modelID: String) throws -> [StoredSample] {
+        try db.query("""
+            SELECT p.id, p.display_name, p.is_self,
+                   (SELECT COUNT(*) FROM voice_embeddings WHERE profile_id = p.id),
+                   e.id, e.vector_f32, e.source_meeting_id
+            FROM voice_embeddings e JOIN speaker_profiles p ON e.profile_id = p.id
+            WHERE e.model_id = ? AND e.dim = ? ORDER BY p.id, e.created_at, e.id
+            """, [.text(modelID), .integer(Int64(Self.dim))]) { row in
+            let sourceMeetingID = sqlite3_column_text(row, 6).map { String(cString: $0) }
+            return StoredSample(
+                sampleID: Self.text(row, 4),
+                profile: Self.profile(row),
+                vector: try Self.vector(row, 5),
+                sourceMeetingID: sourceMeetingID
+            )
+        }
+    }
+
+    private static func cosine(_ a: [Float], _ b: [Float]) -> Double {
+        min(1.0, zip(a, b).reduce(0.0) { $0 + Double($1.0) * Double($1.1) })
+    }
+
+    /// Hybrid multi-sample score (`0.5 * centroid + 0.5 * maxSample`) handles multiple microphones/codecs
+    /// per speaker while remaining anchored by the profile centroid. For single-sample profiles, equals cosine.
+    private static func hybridScore(
+        probe: [Float],
+        cluster: [[Float]]
+    ) -> (score: Double, centroidScore: Double, maxSampleScore: Double)? {
+        guard !cluster.isEmpty else { return nil }
+        var sum = [Float](repeating: 0, count: Self.dim)
+        var maxSample = -Double.infinity
+        for sample in cluster {
+            for index in sum.indices { sum[index] += sample[index] }
+            let sim = Self.cosine(probe, sample)
+            if sim > maxSample { maxSample = sim }
+        }
+        guard let centroid = Self.normalized(sum) else { return nil }
+        let centroidScore = Self.cosine(probe, centroid)
+        let combined = min(1.0, 0.5 * centroidScore + 0.5 * maxSample)
+        return (combined, centroidScore, maxSample)
+    }
+
+    private static func mostRedundantSampleID(in samples: [StoredSample]) -> String? {
+        guard samples.count >= 2 else { return nil }
+        var bestID: String?
+        var highestSiblingSim = -Double.infinity
+        for i in samples.indices {
+            var maxOther = -Double.infinity
+            for j in samples.indices where j != i {
+                let sim = Self.cosine(samples[i].vector, samples[j].vector)
+                if sim > maxOther { maxOther = sim }
+            }
+            if maxOther > highestSiblingSim {
+                highestSiblingSim = maxOther
+                bestID = samples[i].sampleID
+            }
+        }
+        return bestID
     }
 
     private static func validatedName(_ displayName: String) throws -> String {

@@ -1,9 +1,10 @@
 import AVFoundation
+import CoreML
 import FluidAudio
 import Foundation
 import ListenCore
 
-/// Matches a diarized track against already enrolled 192-dimensional profiles.
+/// Legacy CAM++ 192-dimensional voiceprint matcher kept for explicit callers.
 public struct CampPlusVoiceprintMatcher: SpeakerVoiceprintMatching {
     private let profiles: [VoiceprintProfile]
     private let embedder: CampPlusEmbedder
@@ -12,7 +13,34 @@ public struct CampPlusVoiceprintMatcher: SpeakerVoiceprintMatching {
     public init(profiles: [VoiceprintProfile], threshold: Float = 0.48, cachedModelsOnly: Bool = false) async throws {
         self.profiles = profiles
         self.threshold = max(0.35, min(0.75, threshold))
-        embedder = try await FluidAudioDiarizer.loadCampPlusEmbedder(cachedModelsOnly: cachedModelsOnly)
+        embedder = try await Self.loadCampPlusEmbedder(cachedModelsOnly: cachedModelsOnly)
+    }
+
+    private static func loadCampPlusEmbedder(cachedModelsOnly: Bool) async throws -> CampPlusEmbedder {
+        let directory: URL
+        if cachedModelsOnly {
+            directory = MLModelConfigurationUtils.defaultModelsDirectory(for: .campPlus)
+        } else {
+            directory = try await CampPlusModels.download()
+        }
+        let cpu = MLModelConfiguration()
+        cpu.computeUnits = .cpuOnly
+        func loadModel(named name: String) throws -> MLModel {
+            let compiled = directory.appendingPathComponent("\(name).mlmodelc")
+            let pkg = directory.appendingPathComponent("\(name).mlpackage")
+            let url: URL
+            if FileManager.default.fileExists(atPath: compiled.path) {
+                url = compiled
+            } else if FileManager.default.fileExists(atPath: pkg.path) {
+                url = try MLModel.compileModel(at: pkg)
+            } else {
+                throw CocoaError(.fileNoSuchFile)
+            }
+            return try MLModel(contentsOf: url, configuration: cpu)
+        }
+        let preprocessor = try loadModel(named: ModelNames.CampPlus.preprocessor)
+        let model = try loadModel(named: ModelNames.CampPlus.model)
+        return CampPlusEmbedder(models: CampPlusModels(preprocessor: preprocessor, model: model))
     }
 
     public func extractEmbedding(from wavURL: URL, startSec: Double? = nil,
@@ -45,7 +73,9 @@ public struct CampPlusVoiceprintMatcher: SpeakerVoiceprintMatching {
         try Task.checkCancellation()
         let embedding = try await embedder.embed(audio: sampleCount == samples.count
                                                  ? samples : Array(samples.prefix(sampleCount)))
-        guard let vector = VoiceprintStore.normalized(embedding) else { throw VoiceprintStoreError.invalidVector }
+        let norm = embedding.reduce(0.0) { $0 + Double($1) * Double($1) }.squareRoot()
+        guard norm.isFinite, norm > 0 else { throw VoiceprintStoreError.invalidVector }
+        let vector = embedding.map { Float(Double($0) / norm) }
         return (vector, durationSec)
     }
 
