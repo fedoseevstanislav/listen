@@ -280,9 +280,10 @@ public enum SpeechCompactor {
         baseOffsetBytes: Int
     ) -> Compacted? {
         let bytesPerFrame = EnergyVAD.frameSamples * 2
-        let fullFrameCount = min(energies.count, cut / bytesPerFrame)
+        let boundedCut = min(cut, pcm.count) & ~1
+        let fullFrameCount = min(energies.count, boundedCut / bytesPerFrame)
         let boundedFrames = min(energies.count, frameCount)
-        guard boundedFrames > 0, cut > 0 else { return nil }
+        guard boundedFrames > 0, boundedCut > 0 else { return nil }
 
         // Single pass: count voiced full frames for the chunk-level VAD gate and group every voiced
         // frame into islands bridging gaps <= maxBridgeGapFrames (1.5s) so short isolated speech
@@ -309,12 +310,12 @@ public enum SpeechCompactor {
         }
         guard totalFullVoiced >= minVoicedFrames, !islands.isEmpty else { return nil }
 
-        // Pad each island by +/- 15 frames (0.30s), clamp to [0, cut], and merge overlapping/touching byte ranges.
+        // Pad each island by +/- 15 frames (0.30s), clamp to [0, boundedCut], and merge overlapping/touching byte ranges.
         var byteRanges: [Range<Int>] = []
         byteRanges.reserveCapacity(islands.count)
         for island in islands {
             let startByte = max(0, island.start - paddingFrames) * bytesPerFrame
-            let endByte = min(cut, (island.end + paddingFrames) * bytesPerFrame) & ~1
+            let endByte = min(boundedCut, (island.end + paddingFrames) * bytesPerFrame) & ~1
             guard endByte > startByte else { continue }
             if let prev = byteRanges.last, startByte <= prev.upperBound {
                 byteRanges[byteRanges.count - 1] = prev.lowerBound..<max(prev.upperBound, endByte)
@@ -325,7 +326,7 @@ public enum SpeechCompactor {
         guard !byteRanges.isEmpty else { return nil }
 
         let bytesPerSec = Double(FlushedWAV.bytesPerSecond)
-        // Fast path: unchanged full buffer requires zero allocation and zero byte copy.
+        // Fast path: unchanged full buffer reuses the original PCM buffer without copying PCM bytes.
         if byteRanges.count == 1, let single = byteRanges.first,
            single.lowerBound == 0, single.upperBound == pcm.count {
             return Compacted(
@@ -365,7 +366,11 @@ public enum SpeechCompactor {
             return (segments[0].originalStartSec, 0)
         }
         for (index, seg) in segments.enumerated() {
-            let segEnd = seg.compactStartSec + seg.durationSec
+            // Use the next segment's compactStartSec as the canonical interior boundary to avoid
+            // floating-point drift from `compactStartSec + durationSec`.
+            let segEnd = (index + 1 < segments.count)
+                ? segments[index + 1].compactStartSec
+                : (seg.compactStartSec + seg.durationSec)
             let matchesSegment = isEnd ? (compactSec <= segEnd) : (compactSec < segEnd)
             if matchesSegment || index == segments.count - 1 {
                 let offset = min(max(0, compactSec - seg.compactStartSec), seg.durationSec)
@@ -459,16 +464,18 @@ public enum SpeechCompactor {
                     // so no turn bridges removed silence.
                     let lo = min(mappedStart.segmentIndex, mappedEnd.segmentIndex)
                     let hi = max(mappedStart.segmentIndex, mappedEnd.segmentIndex)
-                    let overlaps: [(origStart: Double, origEnd: Double, duration: Double)] = (lo...hi).compactMap { i in
+                    let overlaps: [(segIndex: Int, origStart: Double, origEnd: Double, duration: Double)] = (lo...hi).compactMap { i in
                         let seg = segments[i]
-                        let segEnd = seg.compactStartSec + seg.durationSec
+                        let segEnd = (i + 1 < segments.count)
+                            ? segments[i + 1].compactStartSec
+                            : (seg.compactStartSec + seg.durationSec)
                         let cStart = max(turn.startSec, seg.compactStartSec)
                         let cEnd = min(turn.endSec, segEnd)
                         let dur = cEnd - cStart
                         guard dur > 0 else { return nil }
-                        let oStart = seg.originalStartSec + (cStart - seg.compactStartSec)
-                        let oEnd = seg.originalStartSec + (cEnd - seg.compactStartSec)
-                        return (origStart: oStart, origEnd: max(oStart, oEnd), duration: dur)
+                        let oStart = seg.originalStartSec + min(max(0, cStart - seg.compactStartSec), seg.durationSec)
+                        let oEnd = seg.originalStartSec + min(max(0, cEnd - seg.compactStartSec), seg.durationSec)
+                        return (segIndex: i, origStart: oStart, origEnd: max(oStart, oEnd), duration: dur)
                     }
                     let tokens = turn.text.split(whereSeparator: \.isWhitespace).map(String.init)
                     if overlaps.count <= 1 || tokens.count <= 1 {
@@ -482,15 +489,28 @@ public enum SpeechCompactor {
                             text: turn.text, speakerCluster: cluster, words: nil
                         ))
                     } else {
-                        let totalDuration = overlaps.reduce(0.0) { $0 + $1.duration }
+                        // When fewer tokens exist than overlapping segments, pick the most representative
+                        // overlaps by duration while preserving chronological order.
+                        let targetOverlaps: [(segIndex: Int, origStart: Double, origEnd: Double, duration: Double)]
+                        if tokens.count < overlaps.count {
+                            targetOverlaps = overlaps
+                                .sorted { lhs, rhs in
+                                    lhs.duration != rhs.duration ? lhs.duration > rhs.duration : lhs.segIndex < rhs.segIndex
+                                }
+                                .prefix(tokens.count)
+                                .sorted { $0.segIndex < $1.segIndex }
+                        } else {
+                            targetOverlaps = overlaps
+                        }
+                        let totalDuration = targetOverlaps.reduce(0.0) { $0 + $1.duration }
                         var tokenCursor = 0
                         var partIndex = 0
-                        for (idx, ov) in overlaps.enumerated() {
+                        for (idx, ov) in targetOverlaps.enumerated() {
                             guard tokenCursor < tokens.count else { break }
                             let remainingTokens = tokens.count - tokenCursor
-                            let remainingSegs = overlaps.count - idx
+                            let remainingSegs = targetOverlaps.count - idx
                             let count: Int
-                            if idx == overlaps.count - 1 {
+                            if idx == targetOverlaps.count - 1 {
                                 count = remainingTokens
                             } else {
                                 let proportional = Int((Double(tokens.count) * (ov.duration / totalDuration)).rounded())
