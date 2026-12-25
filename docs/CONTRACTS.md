@@ -103,10 +103,10 @@ Stored strictly under `Application Support/Listen/voiceprints.sqlite` (SQLite WA
 - `audio_archives(meeting_id TEXT PRIMARY KEY, dir_path TEXT NOT NULL, bytes INTEGER NOT NULL, created_at TEXT NOT NULL, expires_at TEXT)` (`NULL` = retain forever)
 
 ### 4.2 Embedding Model & Matching Contract
-- **Model:** `CAM++` (`model_id = 'campplus-192'`, `dim = 192`, `FluidAudio CampPlusEmbedder` CoreML ANE). Embeddings MUST be L2-normalized (`||v||_2 == 1.0`) before persistence.
-- **Multi-sample aggregation:** Compute each profile's match vector as the **L2-normalized centroid** (`centroid_cosine`) of all stored `voice_embeddings` matching `model_id` — NEVER `max_cosine` across samples (Track A measured `0.0% EER` / `100.0% TMR` for `centroid_cosine` at `k = 3` vs `5.6% EER` degradation for `max_cosine`).
-- **Auto-match threshold:** Default `voiceprint_match_threshold = 0.58` (configurable `0.35..0.75`). The winner needs a score advantage of at least `0.05` over the runner-up, including runners-up below threshold, unless only the winner matches a calendar attendee. Automatic cluster matching requires `4.0 s` of speech. Manual enrollment requires `2.0 s`.
-- **Incremental learning ("this is also Me / Name"):** Tagging a diarized cluster appends its normalized 192-d embedding row to `voice_embeddings` inside a transaction and re-labels the current meeting's `meeting.md`. Deleting a sample or profile cascades cleanly and immediately recomputes the centroid.
+- **Model:** `WeSpeaker` (`model_id = 'wespeaker-256'`, `dim = 256`, reusing `FluidAudio OfflineDiarizerManager` CoreML ANE with zero duplicate embedding models). Embeddings MUST be L2-normalized (`||v||_2 == 1.0`) before persistence.
+- **Multi-sample scoring:** Score each profile with hybrid `0.5 * centroid_cosine + 0.5 * max_sample_cosine` across diverse clean samples (capped at 6 diverse samples/profile with automatic contamination guarding and pruning).
+- **Auto-match threshold:** Default `voiceprint_match_threshold = 0.58` (configurable `0.35..0.75`). The winner needs a score margin of at least `0.07` over the runner-up, including runners-up below threshold, unless only the winner matches a calendar attendee. Automatic cluster matching requires `4.0 s` of speech. Manual enrollment requires `2.0 s`.
+- **Incremental learning ("this is also Me / Name"):** Tagging a diarized cluster appends its normalized 256-d embedding row to `voice_embeddings` inside a transaction (rejecting cross-profile contaminated clusters and near-duplicates) and re-labels the current meeting's `meeting.md`. Deleting a sample or profile cascades cleanly and immediately recomputes affected scores.
 - **Raw audio TTL sweeper:** Runs on app launch and every `6 hours` (low-priority background QoS); deletes any `audio_archives` directory whose `expires_at <= now` and removes its row. Retention setting defaults to `90 days` (`7`, `30`, `90`, `365`, or `forever`).
 
 ---
@@ -122,6 +122,39 @@ Stored strictly under `Application Support/Listen/voiceprints.sqlite` (SQLite WA
 7. `IF` the default audio output device or Bluetooth HFP sample rate changes OR the silence watchdog observes `>= 5 s` of zero-buffers while system audio is active during `RecordingTap`, `THEN` the system `SHALL` keep `mic` recording uninterrupted and transition to `ReconnectingTap` to rebuild the tap (or fall back to `RecordingSCKit` / `DegradedMicOnly`) within `5 s`.
 8. `WHILE` recording, the system `SHALL` flush audio chunks to `Application Support/Listen/audio/<meeting_id>/` at intervals `<= 2.0 s` and `SHALL` never write audio bytes into `<export_root>`.
 9. `WHEN` transcribing in `online_solo`, the system `SHALL` label `mic` as `Me` and diarize `system`; in `online_shared_mic`, the system `SHALL` acoustically diarize and voiceprint-match both `mic` and `system`; in `offline_room`, the system `SHALL` acoustically diarize and voiceprint-match `mic`.
-10. `WHEN` a user assigns a diarized speaker cluster (`>= 2.0 s` speech) to a profile, the system `SHALL` persist its L2-normalized `campplus-192` embedding to `voiceprints.sqlite` and score future probes using L2-normalized `centroid_cosine` against `voiceprint_match_threshold` (default `0.58`).
+10. `WHEN` a user assigns a diarized speaker cluster (`>= 2.0 s` speech) to a profile, the system `SHALL` persist its L2-normalized `wespeaker-256` embedding to `voiceprints.sqlite` (guarded against cross-profile contamination and near-duplicates) and score future probes using hybrid `0.5 * centroid_cosine + 0.5 * max_sample_cosine` against `voiceprint_match_threshold` (default `0.58`, margin `0.07`).
 11. `WHEN` a user deletes a voice sample or a speaker profile, the system `SHALL` remove the sample (or cascade-delete the profile's `voice_embeddings` rows) inside a transaction and immediately recompute affected centroids.
 12. `WHEN` the TTL sweeper runs, `IF` `audio_archives.expires_at IS NOT NULL` and `expires_at <= now`, `THEN` the system `SHALL` delete the expired audio directory and its `audio_archives` row while preserving `meeting.md` and `screenshots/`; `IF` `expires_at IS NULL` (`forever`), `THEN` the system `SHALL` retain the audio directory indefinitely.
+
+---
+
+## 6. Performance & Responsiveness Budgets (`P1`–`P6`)
+
+Every substantive change is verified against six measurable efficiency and responsiveness budgets:
+
+- **P1 — CPU, Wakeups & Power Draw:**
+  - Idle: `<= 0.1%` CPU, `0.0` `top` Power impact, `<= 25 mW` package draw, `<= 0.5` wakeups/sec.
+  - Active cloud-STT recording: `<= 3%` avg CPU, `<= 15` `top` Power, `<= 1.0 W` avg / `<= 2.5 W` max power draw, `<= 15` wakeups/sec.
+  - Active local Privacy Mode (Parakeet + Diarizer on ANE): `<= 1.5 W` avg / `<= 6.0 W` max burst draw, returning to idle floor within `<= 180 s`.
+  - Core Audio IOProc: `0` heap allocations, `0` blocking locks, `0` syscalls.
+- **P2 — RAM (Idle, Drift & Peak):**
+  - Idle physical footprint `<= 80 MB` after ML idle eviction (`<= 180 s`), with `<= +15 MB` drift across 5 consecutive meetings.
+  - Peak physical footprint `<= 350 MB` on 2+ hour cloud-STT meetings (`<= 900 MB` in local Privacy Mode).
+  - Bounded LRU caches for open meetings/documents; streaming/chunked audio reads (never load multi-hour WAVs whole into RAM).
+- **P3 — GPU & ANE:**
+  - `0%` GPU active time while idle; `<= 1%` GPU during recording (`0%` when window is hidden).
+  - `IOAccelerator + IOSurface <= 20 MB` idle with `0` monotonic growth across sessions.
+  - Local ML pinned to `cpuAndNeuralEngine` (`0` Metal GPU fallback).
+- **P4 — SSD Write Amplification & Storage:**
+  - Active recording disk writes `<= 1.05x` raw PCM (in-memory cloud upload, zero per-chunk temp `.wav` churn); total lifecycle writes `<= 1.25x` raw PCM.
+  - Archived audio target `<= 45 MB/hr` dual-track (`<= 5 GB` per 90d when compressed archival is enabled); logs capped `<= 2 MB` each.
+- **P5 — UI Responsiveness (`@MainActor` & Frame Pacing):**
+  - `@MainActor` work `<= 8 ms` p95 / `<= 16 ms` p99 on live turn arrival, window resize drag, and speaker relabel.
+  - 20k-word meeting switch `<= 30 ms` cached / `<= 100 ms` uncached.
+  - 20k-word transcript scroll: `0` dropped frames (`< 16.6 ms` p99) and `0` SwiftUI body evaluations per scroll tick.
+  - Recording redraws: `<= 1` SwiftUI body evaluation/sec (Core Animation meters, isolated leaf hover states).
+  - Static rule: `0` synchronous disk I/O, `0` `O(N)` text/bleed/Markdown/regex transforms, and `0` `CallDetector` probes on `@MainActor`.
+- **P6 — Simplicity & Zero Quality Regression:**
+  - `100%` unit and contract test pass; `0` dropped `>= 35`-word speech blocks; `0%` speaker false positives; `>= 95%` known-speaker recall.
+  - `0` new third-party dependencies without explicit approval; `<= 8` idle threads; explicit max count or TTL on every new cache; `>= 20%` measured win required to justify optimization complexity.
+- **Calibration Rule:** If real-world measurement on target Apple Silicon hardware shows a threshold is tighter than macOS/hardware physics allow without hurting quality or adding bloat, recalibrate that threshold explicitly with measured evidence rather than gaming it.

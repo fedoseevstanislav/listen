@@ -28,18 +28,55 @@ public actor FluidAudioDiarizer: IncrementalDiarizationProvider {
         idleEvictionTask?.cancel()
     }
 
+    private static let chunkedFinalThresholdSec: Double = 180.0
+    private static let chunkedFinalWindowSec: Double = 180.0
+    private static let chunkedFinalOverlapSec: Double = 10.0
+
     public func diarize(wavURL: URL, track: AudioTrack) async throws -> ListenCore.DiarizationResult {
         try await withExclusiveAccess {
             try Task.checkCancellation()
-            let samples: [Float]
-            if let direct = try? WavChunkWriter.readFlushed16kMonoSamples(from: wavURL) {
-                samples = direct
-            } else {
-                samples = try AudioConverter(sampleRate: 16_000).resampleAudioFile(wavURL)
+            if let wav = try? FlushedWAV(wavURL) {
+                let durationSec = Double(wav.byteCount) / Double(FlushedWAV.bytesPerSecond)
+                guard durationSec > 0 else { return .init(segments: []) }
+                if durationSec > Self.chunkedFinalThresholdSec {
+                    return try await diarizeChunkedFlushedWAV(wav, durationSec: durationSec)
+                }
+                let samples = try wav.readSamples(fromSec: 0, toSec: durationSec)
+                guard !samples.isEmpty else { return .init(segments: []) }
+                return try await diarizeSamples(samples)
             }
+            let samples = try AudioConverter(sampleRate: 16_000).resampleAudioFile(wavURL)
             guard !samples.isEmpty else { return .init(segments: []) }
             return try await diarizeSamples(samples)
         }
+    }
+
+    private func diarizeChunkedFlushedWAV(_ wav: FlushedWAV, durationSec: Double) async throws
+        -> ListenCore.DiarizationResult {
+        var session = LiveDiarizationSession(
+            startingAt: 0,
+            config: .init(overlapSec: Self.chunkedFinalOverlapSec, maxWindowSec: Self.chunkedFinalWindowSec)
+        )
+        let windows = LiveDiarizationSession.planChunkedArchiveWindows(
+            durationSec: durationSec,
+            windowSec: Self.chunkedFinalWindowSec,
+            overlapSec: Self.chunkedFinalOverlapSec
+        )
+        for window in windows {
+            try Task.checkCancellation()
+            let samples = try wav.readSamples(fromSec: window.windowStartSec, toSec: window.windowEndSec)
+            let chunkResult: ListenCore.DiarizationResult = samples.isEmpty
+                ? .init(segments: [])
+                : try await diarizeSamples(samples, includeStitchEmbeddings: true)
+            _ = session.ingest(window: window, chunkResult: chunkResult)
+        }
+        let stitched = session.currentResult()
+        return ListenCore.DiarizationResult(
+            segments: stitched.segments,
+            clusterEmbeddings: stitched.clusterEmbeddings,
+            stitchEmbeddings: nil,
+            coveredUntilSec: nil
+        )
     }
 
     public func diarizeLiveChunk(

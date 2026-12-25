@@ -395,38 +395,67 @@ enum MicBleedFilter {
 
     static func filter(_ turns: [TranscriptTurn]) -> [TranscriptTurn] {
         var hasMic = false
-        var systemWords: [TimedToken] = []
-        var systemTurnTokens: [SystemTurnTokens] = []
-
+        var hasSystem = false
+        var hasUntimedMic = false
+        var totalTimedSystemWords = 0
         for turn in turns {
             switch turn.track {
             case .mic:
                 hasMic = true
+                if turn.words?.isEmpty != false { hasUntimedMic = true }
             case .system:
-                if let words = turn.words, !words.isEmpty {
-                    for word in words {
-                        let token = normalizeToken(word.text)
-                        if !token.isEmpty {
-                            systemWords.append(TimedToken(startSec: word.startSec, endSec: word.endSec, token: token))
-                        }
-                    }
-                }
-                let tokens = tokenize(turn.text)
-                if !tokens.isEmpty {
-                    systemTurnTokens.append(SystemTurnTokens(startSec: turn.startSec, endSec: turn.endSec, tokens: tokens))
-                }
+                hasSystem = true
+                if let words = turn.words { totalTimedSystemWords += words.count }
             case .mixed:
                 break
             }
         }
+        guard hasMic && hasSystem else { return turns }
 
-        guard hasMic, !systemTurnTokens.isEmpty else { return turns }
+        var systemWords: [TimedToken] = []
+        systemWords.reserveCapacity(totalTimedSystemWords)
+        var systemTurnTokens: [SystemTurnTokens] = []
+
+        for turn in turns where turn.track == .system {
+            if let words = turn.words, !words.isEmpty {
+                for word in words {
+                    let token = normalizeToken(word.text)
+                    if !token.isEmpty {
+                        systemWords.append(TimedToken(startSec: word.startSec, endSec: word.endSec, token: token))
+                    }
+                }
+            }
+        }
+
+        let needUntimedFallback = hasUntimedMic || systemWords.isEmpty
+        if needUntimedFallback {
+            for turn in turns where turn.track == .system {
+                let tokens = tokenize(turn.text)
+                if !tokens.isEmpty {
+                    systemTurnTokens.append(SystemTurnTokens(startSec: turn.startSec, endSec: turn.endSec, tokens: tokens))
+                }
+            }
+            guard !systemTurnTokens.isEmpty else { return turns }
+            systemTurnTokens.sort {
+                if $0.startSec != $1.startSec { return $0.startSec < $1.startSec }
+                return $0.endSec < $1.endSec
+            }
+        } else if systemWords.isEmpty {
+            return turns
+        }
+
         systemWords.sort { $0.startSec < $1.startSec }
-        systemTurnTokens.sort { $0.startSec < $1.startSec }
 
-        var usedIDs = Set(turns.map(\.turnID))
+        var usedIDs = Set<String>()
+        usedIDs.reserveCapacity(turns.count)
+        for turn in turns { usedIDs.insert(turn.turnID) }
+
         var result: [TranscriptTurn] = []
         result.reserveCapacity(turns.count)
+
+        // Advance chronological cursor for untimed turns when input is already sorted (the common case).
+        var sysTurnCursor = 0
+        var lastUntimedMicStart = -Double.infinity
 
         for turn in turns {
             guard turn.track == .mic else {
@@ -435,7 +464,15 @@ enum MicBleedFilter {
             }
             if let words = turn.words, !words.isEmpty, !systemWords.isEmpty {
                 result.append(contentsOf: filterTimedMicTurn(turn, words: words, systemWords: systemWords, usedIDs: &usedIDs))
-            } else if !isUntimedEcho(turn, systemTurnTokens: systemTurnTokens) {
+            } else if needUntimedFallback {
+                if turn.startSec < lastUntimedMicStart {
+                    sysTurnCursor = 0
+                }
+                lastUntimedMicStart = turn.startSec
+                if !isUntimedEcho(turn, systemTurnTokens: systemTurnTokens, cursor: &sysTurnCursor) {
+                    result.append(turn)
+                }
+            } else {
                 result.append(turn)
             }
         }
@@ -535,18 +572,14 @@ enum MicBleedFilter {
             if !isEcho[i] {
                 if keptStart == nil { keptStart = i }
             } else if let start = keptStart {
-                let candidate = Array(words[start..<i])
-                if candidate.contains(where: { !normalizeToken($0.text).isEmpty }) {
-                    slices.append(candidate)
+                if (start..<i).contains(where: { !normalized[$0].isEmpty }) {
+                    slices.append(Array(words[start..<i]))
                 }
                 keptStart = nil
             }
         }
-        if let start = keptStart {
-            let candidate = Array(words[start..<count])
-            if candidate.contains(where: { !normalizeToken($0.text).isEmpty }) {
-                slices.append(candidate)
-            }
+        if let start = keptStart, (start..<count).contains(where: { !normalized[$0].isEmpty }) {
+            slices.append(Array(words[start..<count]))
         }
         guard !slices.isEmpty else { return [] }
 
@@ -567,26 +600,49 @@ enum MicBleedFilter {
         }
     }
 
-    private static func isUntimedEcho(_ turn: TranscriptTurn, systemTurnTokens: [SystemTurnTokens]) -> Bool {
+    private static func isUntimedEcho(
+        _ turn: TranscriptTurn,
+        systemTurnTokens: [SystemTurnTokens],
+        cursor: inout Int
+    ) -> Bool {
         let micTokens = tokenize(turn.text)
         guard micTokens.count >= 4 else { return false }
-        var overlappingSystemTokens: [String] = []
-        for sys in systemTurnTokens {
-            if sys.startSec > turn.endSec + timeToleranceSec { break }
-            if sys.endSec >= turn.startSec - timeToleranceSec {
-                overlappingSystemTokens.append(contentsOf: sys.tokens)
-            }
+
+        let windowStart = turn.startSec - timeToleranceSec
+        let windowEnd = turn.endSec + timeToleranceSec
+        while cursor < systemTurnTokens.count && systemTurnTokens[cursor].endSec < windowStart {
+            cursor += 1
         }
-        guard !overlappingSystemTokens.isEmpty else { return false }
-        var matched = 0
+
+        // Count overlapping system tokens first so longer genuine mic turns short-circuit immediately.
+        var totalOverlapTokens = 0
+        var scan = cursor
+        while scan < systemTurnTokens.count && systemTurnTokens[scan].startSec <= windowEnd {
+            if systemTurnTokens[scan].endSec >= windowStart {
+                totalOverlapTokens += systemTurnTokens[scan].tokens.count
+            }
+            scan += 1
+        }
+        guard totalOverlapTokens >= micTokens.count else { return false }
+
+        // Ordered 1-to-1 subsequence match across overlapping system turns (no token reuse, linear time).
+        var micIndex = 0
         var distinct = Set<String>()
-        for token in micTokens {
-            if overlappingSystemTokens.contains(where: { tokensMatch(token, $0) }) {
-                matched += 1
-                distinct.insert(token)
+        var idx = cursor
+        while idx < scan && micIndex < micTokens.count {
+            let sys = systemTurnTokens[idx]
+            if sys.endSec >= windowStart {
+                for sysToken in sys.tokens {
+                    if tokensMatch(micTokens[micIndex], sysToken) {
+                        distinct.insert(micTokens[micIndex])
+                        micIndex += 1
+                        if micIndex == micTokens.count { break }
+                    }
+                }
             }
+            idx += 1
         }
-        return matched == micTokens.count && matched >= 4 && distinct.count >= 3
+        return micIndex == micTokens.count && distinct.count >= 3
     }
 
     private static func lowerBound(in words: [TimedToken], targetStart: Double, from start: Int = 0) -> Int {

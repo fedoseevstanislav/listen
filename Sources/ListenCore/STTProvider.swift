@@ -9,6 +9,8 @@ public protocol STTProvider: Sendable {
                     privacyMode: Bool) async throws -> [TranscriptTurn]
     func transcription(wavURL: URL, track: AudioTrack, captureMode: CaptureMode,
                        privacyMode: Bool) async throws -> STTResult
+    func transcription(wavData: Data, track: AudioTrack, captureMode: CaptureMode,
+                       privacyMode: Bool) async throws -> STTResult?
     func transcription(pcm16kSamples: [Float], track: AudioTrack, captureMode: CaptureMode,
                        privacyMode: Bool) async throws -> STTResult?
 }
@@ -24,6 +26,11 @@ public extension STTProvider {
             wavURL: wavURL, track: track, captureMode: captureMode, privacyMode: privacyMode
         )
         return STTResult(turns: turns)
+    }
+
+    func transcription(wavData: Data, track: AudioTrack, captureMode: CaptureMode,
+                       privacyMode: Bool) async throws -> STTResult? {
+        nil
     }
 
     func transcription(pcm16kSamples: [Float], track: AudioTrack, captureMode: CaptureMode,
@@ -58,6 +65,16 @@ public struct STTDispatcher: Sendable {
         }
         return try await provider.transcription(
             wavURL: wavURL, track: track, captureMode: captureMode, privacyMode: privacyMode
+        )
+    }
+
+    public func transcribe(wavData: Data, track: AudioTrack = .mic, captureMode: CaptureMode,
+                           privacyMode: Bool) async throws -> STTResult? {
+        if provider.isCloud {
+            try PrivacyGuard.assertCloudAllowed(privacyMode: privacyMode, operation: "STT:\(provider.id)")
+        }
+        return try await provider.transcription(
+            wavData: wavData, track: track, captureMode: captureMode, privacyMode: privacyMode
         )
     }
 

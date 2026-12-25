@@ -22,6 +22,14 @@ public struct PersonalDictionary: Codable, Equatable, Sendable {
     }
 
     public func assemblyAIKeyterms(extraTerms: [String] = [], limit: Int = 100) -> [String] {
+        assemblyAIKeyterms(attendees: extraTerms, people: EmptyCollection<String>(), limit: limit)
+    }
+
+    public func assemblyAIKeyterms<S1: Sequence, S2: Sequence>(
+        attendees: S1,
+        people: S2,
+        limit: Int = 100
+    ) -> [String] where S1.Element == String, S2.Element == String {
         guard limit > 0 else { return [] }
         var seen = Set<String>()
         var keyterms: [String] = []
@@ -37,7 +45,10 @@ public struct PersonalDictionary: Codable, Equatable, Sendable {
         for term in terms {
             if appendIfValid(term, minLength: 1, skipGeneric: false) { return keyterms }
         }
-        for term in extraTerms {
+        for term in attendees {
+            if appendIfValid(term, minLength: 3, skipGeneric: true) { return keyterms }
+        }
+        for term in people {
             if appendIfValid(term, minLength: 3, skipGeneric: true) { return keyterms }
         }
         return keyterms

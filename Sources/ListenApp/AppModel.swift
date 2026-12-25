@@ -61,10 +61,10 @@ final class MeetingDocument {
     var hasUnsavedNotes = false
     @ObservationIgnored var notesRevision = 0
     @ObservationIgnored var recordingGeneration = 0
-    var turns: [TranscriptTurn] {
-        didSet { paragraphs = TranscriptParagraph.coalescing(turns) }
-    }
+    private(set) var turns: [TranscriptTurn]
     private(set) var paragraphs: [TranscriptParagraph]
+    @ObservationIgnored private var coalescingTask: Task<Void, Never>?
+    @ObservationIgnored private(set) var coalescingGeneration: UInt64 = 0
     var followLiveTranscript = true
     private(set) var activeCitationKey: String?
     private var citationPopoverPinned = false
@@ -107,13 +107,58 @@ final class MeetingDocument {
     @ObservationIgnored var liveTranscriptSequence = 0
     @ObservationIgnored var transcriptScrollStart: CGFloat?
 
-    init(manifest: MeetingManifest, notes: String = "", turns: [TranscriptTurn] = [], screenshotURLs: [URL] = []) {
+    init(manifest: MeetingManifest, notes: String = "", turns: [TranscriptTurn] = [],
+         paragraphs: [TranscriptParagraph]? = nil, screenshotURLs: [URL] = []) {
         self.manifest = manifest
         self.notes = notes
         self.turns = turns
-        self.paragraphs = TranscriptParagraph.coalescing(turns)
+        self.paragraphs = paragraphs ?? []
         self.screenshotURLs = screenshotURLs
         transcriptRevision = manifest.revision
+        if paragraphs == nil && !turns.isEmpty {
+            scheduleCoalescing(for: turns)
+        }
+    }
+
+    func applyTurns(_ newTurns: [TranscriptTurn], precomputedParagraphs: [TranscriptParagraph]? = nil) {
+        turns = newTurns
+        coalescingGeneration &+= 1
+        coalescingTask?.cancel()
+        coalescingTask = nil
+        if let precomputedParagraphs {
+            paragraphs = precomputedParagraphs
+        } else if newTurns.isEmpty {
+            paragraphs = []
+        } else {
+            scheduleCoalescing(for: newTurns)
+        }
+    }
+
+    func cancelCoalescing() {
+        coalescingGeneration &+= 1
+        coalescingTask?.cancel()
+        coalescingTask = nil
+    }
+
+    func latestParagraphs() async -> [TranscriptParagraph] {
+        while let pending = coalescingTask {
+            await pending.value
+        }
+        return paragraphs
+    }
+
+    private func scheduleCoalescing(for snapshot: [TranscriptTurn]) {
+        let generation = coalescingGeneration
+        coalescingTask = Task.detached(priority: .userInitiated) { [weak self] in
+            guard !Task.isCancelled else { return }
+            let next = TranscriptParagraph.coalescing(snapshot)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard let self, self.coalescingGeneration == generation else { return }
+                self.paragraphs = next
+                self.coalescingTask = nil
+            }
+        }
     }
 
     func sampleClips(from paragraphs: [TranscriptParagraph]) -> [TranscriptParagraph] {
@@ -254,6 +299,10 @@ final class AppModel: ObservableObject {
                 document.ui.activeParticipantChip = nil
                 document.dismissCitationPopover()
             }
+            if let id = selectedID, documents[id] != nil {
+                touchDocument(id)
+            }
+            evictStaleDocuments()
             audioPlayer.unload()
         }
     }
@@ -351,6 +400,7 @@ final class AppModel: ObservableObject {
     private var store: MeetingStore?
     private var engine: AudioCaptureEngine?
     private var documents: [MeetingID: MeetingDocument] = [:]
+    @ObservationIgnored private var documentAccessOrder: [MeetingID] = []
     @ObservationIgnored private var selectedMeetingLoad: Task<Void, Never>?
     @ObservationIgnored private var peopleNavigationTask: Task<Void, Never>?
     @ObservationIgnored private var pendingAfterAudioDismiss: (meetingID: MeetingID, intent: PeopleNavigationIntent?)?
@@ -699,7 +749,7 @@ final class AppModel: ObservableObject {
     }
 
     private func speechKeyterms(attendees: [String] = []) -> [String] {
-        dictionary.assemblyAIKeyterms(extraTerms: attendees + people.map(\.displayName))
+        dictionary.assemblyAIKeyterms(attendees: attendees, people: people.lazy.map(\.displayName))
     }
 
     private func dictationDispatcher(privateSession: Bool) async throws -> STTDispatcher {
@@ -808,7 +858,10 @@ final class AppModel: ObservableObject {
         cancelPeopleNavigation()
         pendingAfterAudioDismiss = nil
         closeAudioSamples(in: currentDocument)
-        for document in documents.values { cancelEnhancement(in: document) }
+        for document in documents.values {
+            document.cancelCoalescing()
+            cancelEnhancement(in: document)
+        }
         searchedMeetings = nil
         self.paths = paths
         await loadLanguageSettings(paths)
@@ -846,7 +899,9 @@ final class AppModel: ObservableObject {
         } catch {
             peopleDraft.message = "The voiceprint store could not be opened."
         }
+        for document in documents.values { document.cancelCoalescing() }
         documents.removeAll()
+        documentAccessOrder.removeAll()
         meetings.removeAll()
         selectedID = nil
         pendingDeleteMeeting = nil
@@ -988,8 +1043,56 @@ final class AppModel: ObservableObject {
         await load.value
     }
 
+    private static func coalesceParagraphsOffMain(_ turns: [TranscriptTurn]) async -> [TranscriptParagraph] {
+        guard !turns.isEmpty else { return [] }
+        return await Task.detached(priority: .userInitiated) {
+            TranscriptParagraph.coalescing(turns)
+        }.value
+    }
+
+    private static func formatTranscriptOffMain(
+        paragraphs: [TranscriptParagraph],
+        turns: [TranscriptTurn]
+    ) async -> String {
+        await Task.detached(priority: .userInitiated) {
+            if !paragraphs.isEmpty {
+                return TranscriptParagraph.numberedTranscript(from: paragraphs)
+            }
+            return turns.filter(\.isFinal).sorted { $0.startSec < $1.startSec }
+                .map { "\($0.speaker): \($0.text)" }.joined(separator: "\n")
+        }.value
+    }
+
+    private func touchDocument(_ id: MeetingID) {
+        DocumentCachePolicy.touch(id, in: &documentAccessOrder)
+    }
+
+    private func evictStaleDocuments(pinning extraPinned: Set<MeetingID> = []) {
+        var pinned = extraPinned
+        if let selectedID { pinned.insert(selectedID) }
+        if let activeID { pinned.insert(activeID) }
+        pinned.formUnion(finalizingMeetingIDs)
+        pinned.formUnion(deletingMeetingIDs)
+        for (id, doc) in documents where doc.hasUnsavedNotes || doc.enhancing || doc.reanalyzing
+            || doc.audioSampleDraft != nil || doc.titleDraft != nil {
+            pinned.insert(id)
+        }
+        let evictable = DocumentCachePolicy.evictableIDs(
+            accessOrder: documentAccessOrder,
+            cachedIDs: Set(documents.keys),
+            pinnedIDs: pinned
+        )
+        guard !evictable.isEmpty else { return }
+        let evictedSet = Set(evictable)
+        for id in evictable {
+            documents.removeValue(forKey: id)?.cancelCoalescing()
+        }
+        documentAccessOrder.removeAll { evictedSet.contains($0) }
+    }
+
     private func loadMeetingDocument(for id: MeetingID) async {
         if let document = documents[id] {
+            touchDocument(id)
             await refreshAudioArchive(for: document)
             if let store { await refreshPreviousBrief(for: document, store: store) }
             return
@@ -1007,9 +1110,14 @@ final class AppModel: ObservableObject {
                 returnToMeetings()
                 return
             }
+            let paragraphs = await Self.coalesceParagraphsOffMain(details.turns)
+            guard selectedID == id, !Task.isCancelled, self.store === store, !deletingMeetingIDs.contains(id),
+                  meetings.contains(where: { $0.meetingID == id }) else { return }
             let document = documents[id] ?? MeetingDocument(manifest: details.manifest, notes: details.notes,
-                turns: details.turns, screenshotURLs: details.screenshotURLs)
+                turns: details.turns, paragraphs: paragraphs, screenshotURLs: details.screenshotURLs)
             documents[id] = document
+            touchDocument(id)
+            evictStaleDocuments(pinning: [id])
             await refreshAudioArchive(for: document)
             await refreshPreviousBrief(for: document, store: store)
         } catch {
@@ -1231,10 +1339,14 @@ final class AppModel: ObservableObject {
             return
         }
         if self.store === store {
-            if let document = documents[id] { cancelEnhancement(in: document) }
+            if let document = documents[id] {
+                document.cancelCoalescing()
+                cancelEnhancement(in: document)
+            }
             noteWrites.removeValue(forKey: id)?.cancel()
             titleWrites.removeValue(forKey: id)?.cancel()
             documents.removeValue(forKey: id)
+            documentAccessOrder.removeAll { $0 == id }
             meetings.removeAll { $0.meetingID == id }
             for document in documents.values where document.previousBrief?.meetingID == id {
                 document.previousBrief = nil
@@ -1346,6 +1458,8 @@ final class AppModel: ObservableObject {
             if existing == nil { document.recordingGeneration += 1 }
             documents[id] = document
             activeID = id
+            touchDocument(id)
+            evictStaleDocuments(pinning: [id])
             startCallEndMonitoring(for: id)
             if let previous {
                 updateTranscript(previous, in: document)
@@ -1371,7 +1485,7 @@ final class AppModel: ObservableObject {
             startRecordingLevels(for: id, engine: engine)
             await startScreenshots(for: document, store: store)
             let dictionary = self.dictionary
-            let keyterms = speechKeyterms(attendees: document.attendeeNames)
+            let keyterms = key != nil ? speechKeyterms(attendees: document.attendeeNames) : []
             let languageCodes = settings.resolvedSpeechLanguageCodes
             let transcriber = Task<ArchiveTranscriber, any Error> {
                 let provider: any STTProvider
@@ -1895,7 +2009,10 @@ final class AppModel: ObservableObject {
         meetingOverlay.hide()
         cancelDictationLearning()
         dictationPolishTask?.cancel()
-        for document in documents.values { cancelEnhancement(in: document) }
+        for document in documents.values {
+            document.cancelCoalescing()
+            cancelEnhancement(in: document)
+        }
         audioPlayer.stop()
     }
 
@@ -2013,8 +2130,19 @@ final class AppModel: ObservableObject {
         }
 
         for attempt in 0...maxTranscriptRestarts {
-            let transcript = document.paragraphs.isEmpty ? document.transcript
-                : TranscriptParagraph.numberedTranscript(from: document.paragraphs)
+            let currentParagraphs = await document.latestParagraphs()
+            let contentGenerationAtStart = document.coalescingGeneration
+            let currentTurns = document.turns
+            let transcript = await Self.formatTranscriptOffMain(paragraphs: currentParagraphs, turns: currentTurns)
+            guard canEditNotes(in: document), document.recordingGeneration == recordingGeneration,
+                  document.liveTranscriptSequence == liveTranscriptSequence else { return }
+            if document.coalescingGeneration != contentGenerationAtStart {
+                if attempt < maxTranscriptRestarts {
+                    continue
+                }
+                error = "Transcript speakers changed during enhancement. Run it again to use the latest names."
+                return
+            }
             let title = document.manifest.title
             document.restartEnhancementForTranscriptUpdate = false
             document.canRestartEnhancement = attempt < maxTranscriptRestarts
@@ -2059,12 +2187,31 @@ final class AppModel: ObservableObject {
                     error = "Notes changed during enhancement. Run it again to include your edits."
                     return
                 }
-                let latestTranscript = document.paragraphs.isEmpty ? document.transcript
-                    : TranscriptParagraph.numberedTranscript(from: document.paragraphs)
-                if latestTranscript != transcript {
-                    if attempt < maxTranscriptRestarts {
-                        continue
-                    }
+                let latestParagraphs = await document.latestParagraphs()
+                let contentGenerationAtCheck = document.coalescingGeneration
+                let latestTurns = document.turns
+                let latestTranscript = await Self.formatTranscriptOffMain(
+                    paragraphs: latestParagraphs, turns: latestTurns
+                )
+                guard canEditNotes(in: document), document.recordingGeneration == recordingGeneration,
+                      document.liveTranscriptSequence == liveTranscriptSequence else { return }
+                guard document.notesRevision == notesRevision, document.notes == original else {
+                    error = "Notes changed during enhancement. Run it again to include your edits."
+                    return
+                }
+                switch EnhancementTranscriptFreshness.evaluate(
+                    startedTranscript: transcript,
+                    latestTranscript: latestTranscript,
+                    generationBeforeFormat: contentGenerationAtCheck,
+                    generationAfterFormat: document.coalescingGeneration,
+                    attempt: attempt,
+                    maxRestarts: maxTranscriptRestarts
+                ) {
+                case .accept:
+                    break
+                case .restart:
+                    continue
+                case .rejectStale:
                     error = "Transcript speakers changed during enhancement. Run it again to use the latest names."
                     return
                 }
@@ -3098,7 +3245,7 @@ final class AppModel: ObservableObject {
             updateManifest(details.manifest, in: document)
         }
         if document.turns != details.turns {
-            document.turns = details.turns
+            document.applyTurns(details.turns)
             if document.enhancing, document.canRestartEnhancement,
                document.manifest.endedAt != nil,
                details.liveTranscriptSequence == previousLiveSequence {

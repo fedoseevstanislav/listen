@@ -203,4 +203,141 @@ struct CoreResourceEfficiencyTests {
         try badHeader.write(to: badURL)
         #expect(try WavChunkWriter.readFlushed16kMonoSamples(from: badURL) == nil)
     }
+
+    @Test("DocumentCachePolicy evicts oldest unpinned documents while preserving pinned ones")
+    func documentCachePolicyEvictsOldestUnpinned() {
+        let ids = (0..<7).map { _ in MeetingID() }
+        var order: [MeetingID] = []
+        for id in ids { DocumentCachePolicy.touch(id, in: &order) }
+        // Touch oldest so ids[1] becomes the oldest unpinned entry.
+        DocumentCachePolicy.touch(ids[0], in: &order)
+
+        let pinned: Set<MeetingID> = [ids[1], ids[6]] // e.g., dirty notes + currently selected
+        let evicted = DocumentCachePolicy.evictableIDs(
+            accessOrder: order,
+            cachedIDs: Set(ids),
+            pinnedIDs: pinned,
+            maxCount: 5
+        )
+        #expect(evicted == [ids[2], ids[3]])
+
+        // 5 already-pinned documents + 1 newly started recording pinned must evict 0 documents.
+        let fivePinned = Array(ids.prefix(5))
+        let newlyRecording = ids[5]
+        var recordingOrder = fivePinned
+        DocumentCachePolicy.touch(newlyRecording, in: &recordingOrder)
+        let recordingEvicted = DocumentCachePolicy.evictableIDs(
+            accessOrder: recordingOrder,
+            cachedIDs: Set(fivePinned + [newlyRecording]),
+            pinnedIDs: Set(fivePinned + [newlyRecording]),
+            maxCount: 5
+        )
+        #expect(recordingEvicted.isEmpty)
+    }
+
+    @Test("assemblyAIKeyterms stops lazily without scanning people once limit is reached")
+    func keytermsStopsLazilyAtLimit() {
+        let dictionary = PersonalDictionary(terms: (0..<100).map { "Term \($0)" })
+        var peopleScanned = 0
+        let lazyPeople = (0..<500).lazy.map { idx -> String in
+            peopleScanned += 1
+            return "Person \(idx)"
+        }
+        let result = dictionary.assemblyAIKeyterms(attendees: EmptyCollection<String>(), people: lazyPeople, limit: 100)
+        #expect(result.count == 100)
+        #expect(peopleScanned == 0)
+    }
+
+    @Test("planChunkedArchiveWindows tiles >360s archives contiguously without double-committing overlap seams")
+    func chunkedArchiveWindowsNeverDoubleCommitSeams() {
+        let windows = LiveDiarizationSession.planChunkedArchiveWindows(durationSec: 400, windowSec: 180, overlapSec: 10)
+        #expect(windows == [
+            LiveDiarizationWindow(windowStartSec: 0, commitFromSec: 0, windowEndSec: 180),
+            LiveDiarizationWindow(windowStartSec: 170, commitFromSec: 180, windowEndSec: 350),
+            LiveDiarizationWindow(windowStartSec: 340, commitFromSec: 350, windowEndSec: 400),
+        ])
+
+        var vecA = [Float](repeating: 0, count: VoiceprintStore.dim); vecA[0] = 1
+        var vecB = [Float](repeating: 0, count: VoiceprintStore.dim); vecB[1] = 1
+        var session = LiveDiarizationSession(startingAt: 0, config: .init(overlapSec: 10, maxWindowSec: 180))
+
+        // Speaker change right inside the 170..180s seam (A ends at 175s, B starts at 175s and continues past 180s).
+        let chunk1 = DiarizationResult(
+            segments: [
+                DiarizedSegment(startSec: 0, endSec: 175, clusterLabel: "L1"),
+                DiarizedSegment(startSec: 175, endSec: 180, clusterLabel: "L2"),
+            ],
+            clusterEmbeddings: ["L1": (vecA, 175), "L2": (vecB, 5)],
+            stitchEmbeddings: ["L1": (vecA, 175), "L2": (vecB, 5)]
+        )
+        let chunk2 = DiarizationResult(
+            segments: [
+                DiarizedSegment(startSec: 0, endSec: 5, clusterLabel: "L1"),     // 170..175s overlap
+                DiarizedSegment(startSec: 5, endSec: 180, clusterLabel: "L2"),   // 175..350s
+            ],
+            clusterEmbeddings: ["L1": (vecA, 5), "L2": (vecB, 175)],
+            stitchEmbeddings: ["L1": (vecA, 5), "L2": (vecB, 175)]
+        )
+        let chunk3 = DiarizationResult(
+            segments: [
+                DiarizedSegment(startSec: 0, endSec: 60, clusterLabel: "L1"),    // 340..400s (B continues)
+            ],
+            clusterEmbeddings: ["L1": (vecB, 60)],
+            stitchEmbeddings: ["L1": (vecB, 60)]
+        )
+
+        _ = session.ingest(window: windows[0], chunkResult: chunk1)
+        _ = session.ingest(window: windows[1], chunkResult: chunk2)
+        _ = session.ingest(window: windows[2], chunkResult: chunk3)
+        let final = session.currentResult()
+
+        // Segments must be strictly non-overlapping, monotonic, and total exactly 400s (A=175s, B=225s).
+        for i in 1..<final.segments.count {
+            #expect(final.segments[i].startSec >= final.segments[i - 1].endSec - 0.001)
+        }
+        let totalDur = final.segments.reduce(0.0) { $0 + ($1.endSec - $1.startSec) }
+        #expect(abs(totalDur - 400.0) < 0.01)
+        let durationsBySpeaker = Dictionary(grouping: final.segments, by: \.clusterLabel)
+            .mapValues { segs in segs.reduce(0.0) { $0 + ($1.endSec - $1.startSec) } }
+        #expect(durationsBySpeaker.count == 2)
+        let sortedDurations = durationsBySpeaker.values.sorted()
+        #expect(abs(sortedDurations[0] - 175.0) < 0.01)
+        #expect(abs(sortedDurations[1] - 225.0) < 0.01)
+
+        // Exact final tail coverage even for tiny <50ms remainders past a window seam.
+        for tailDuration in [180.01, 350.04, 350.05] {
+            let tailWindows = LiveDiarizationSession.planChunkedArchiveWindows(
+                durationSec: tailDuration, windowSec: 180, overlapSec: 10
+            )
+            #expect(tailWindows.first?.commitFromSec == 0)
+            #expect(tailWindows.last?.windowEndSec == tailDuration)
+            for idx in 1..<tailWindows.count {
+                #expect(tailWindows[idx].commitFromSec == tailWindows[idx - 1].windowEndSec)
+                #expect(tailWindows[idx].windowStartSec == tailWindows[idx].commitFromSec - 10)
+            }
+        }
+    }
+
+    @Test("EnhancementTranscriptFreshness restarts or rejects when turns change during detached formatting")
+    func enhancementFreshnessRejectsSameSequenceTurnChangeDuringFormat() {
+        #expect(EnhancementTranscriptFreshness.evaluate(
+            startedTranscript: "t1", latestTranscript: "t1",
+            generationBeforeFormat: 4, generationAfterFormat: 4,
+            attempt: 1, maxRestarts: 1
+        ) == .accept)
+
+        // Same-sequence speaker update bumps generation while formatting is suspended -> restart if budget remains.
+        #expect(EnhancementTranscriptFreshness.evaluate(
+            startedTranscript: "t1", latestTranscript: "t1",
+            generationBeforeFormat: 4, generationAfterFormat: 5,
+            attempt: 0, maxRestarts: 1
+        ) == .restart)
+
+        // On final attempt (retry budget exhausted), stale output is rejected rather than accepted.
+        #expect(EnhancementTranscriptFreshness.evaluate(
+            startedTranscript: "t1", latestTranscript: "t1",
+            generationBeforeFormat: 4, generationAfterFormat: 5,
+            attempt: 1, maxRestarts: 1
+        ) == .rejectStale)
+    }
 }
