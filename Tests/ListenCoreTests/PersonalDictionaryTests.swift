@@ -36,6 +36,22 @@ struct PersonalDictionaryTests {
     }
 
     @Test
+    func mergesExtraAttendeeAndPeopleKeytermsWithoutGenericLabels() {
+        let dictionary = PersonalDictionary(terms: ["Acme", "SDK"])
+        let merged = dictionary.assemblyAIKeyterms(
+            extraTerms: [
+                "Me", "Remote", "Unknown", "Speaker S1", "Mic Speaker S2", "System Speaker S3",
+                "Jo", "  ACME  ", "Jordan Rivera", "jordan rivera",
+                "Elena Petrova", String(repeating: "z", count: 51),
+            ],
+            limit: 10
+        )
+        #expect(merged == ["Acme", "SDK", "Jordan Rivera", "Elena Petrova"])
+        #expect(dictionary.assemblyAIKeyterms(extraTerms: ["Jordan Rivera", "Elena Petrova"], limit: 3)
+                == ["Acme", "SDK", "Jordan Rivera"])
+    }
+
+    @Test
     func roundTripsAndReplacesJSONOnlyInApplicationSupport() throws {
         let fixture = TestPaths()
         defer { fixture.remove() }

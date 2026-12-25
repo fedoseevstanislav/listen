@@ -51,11 +51,24 @@ public actor SpeakerAttributionLog {
         public let conflictingScore: Double
     }
 
+    private struct LiveAttemptKey: Hashable {
+        let meetingID: String
+        let track: String
+        let cluster: String
+    }
+
+    private struct LiveAttemptState: Equatable {
+        let outcome: String
+        let matchedProfile: String?
+        let topCandidateName: String?
+    }
+
     private let paths: StoragePaths
     private let fileName: String
     private let maxBytes: Int
     private let retainBytes: Int
     private let encoder: JSONEncoder
+    private var lastLiveAttempt: [LiveAttemptKey: LiveAttemptState] = [:]
 
     public init(paths: StoragePaths, fileName: String = "speaker-attribution.jsonl",
                 maxBytes: Int = 2 * 1024 * 1024, retainBytes: Int = 1024 * 1024) {
@@ -74,8 +87,28 @@ public actor SpeakerAttributionLog {
         track: AudioTrack,
         cluster: String,
         durationSec: Double,
-        diagnostics: VoiceprintMatchDiagnostics
+        diagnostics: VoiceprintMatchDiagnostics,
+        isFinal: Bool = true
     ) {
+        if let meetingID {
+            let key = LiveAttemptKey(meetingID: meetingID.description, track: track.rawValue, cluster: cluster)
+            if isFinal {
+                lastLiveAttempt.removeValue(forKey: key)
+            } else {
+                let state = LiveAttemptState(
+                    outcome: diagnostics.outcome.rawValue,
+                    matchedProfile: diagnostics.winner?.displayName,
+                    topCandidateName: diagnostics.topCandidates.first?.profile.displayName
+                )
+                if lastLiveAttempt[key] == state {
+                    return
+                }
+                if lastLiveAttempt.count >= 256 {
+                    lastLiveAttempt.removeAll(keepingCapacity: true)
+                }
+                lastLiveAttempt[key] = state
+            }
+        }
         let event = MatchAttemptEvent(
             type: "match_attempt",
             ts: Self.timestamp(),

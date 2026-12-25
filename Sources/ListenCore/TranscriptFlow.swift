@@ -111,7 +111,8 @@ public struct TranscriptParagraph: Identifiable, Equatable, Sendable {
 
     public static func coalescing(_ turns: [TranscriptTurn]) -> [Self] {
         var paragraphs: [Self] = []
-        let ordered = splitOversizedTurns(splitOverlappingTurns(turns.sorted {
+        let filtered = MicBleedFilter.filter(turns)
+        let ordered = splitOversizedTurns(splitOverlappingTurns(filtered.sorted {
             if $0.startSec != $1.startSec { return $0.startSec < $1.startSec }
             return $0.endSec < $1.endSec
         }))
@@ -370,5 +371,259 @@ public struct TranscriptParagraph: Identifiable, Equatable, Sendable {
         let nextWord = next.prefix { $0.isLetter || $0 == "-" }
         guard nextWord.count > stem.count, nextWord.hasPrefix(stem), !nextWord.contains("-") else { return nil }
         return stem.count + 1
+    }
+}
+
+/// Suppresses simultaneous speakerphone bleed where remote audio from the `system` track
+/// leaks into the `mic` track and gets transcribed twice. Operates strictly at display/export
+/// time so raw `live.jsonl` turns remain lossless.
+enum MicBleedFilter {
+    private struct TimedToken {
+        let startSec: Double
+        let endSec: Double
+        let token: String
+    }
+
+    private struct SystemTurnTokens {
+        let startSec: Double
+        let endSec: Double
+        let tokens: [String]
+    }
+
+    private static let timeToleranceSec: Double = 1.2
+    private static let searchLookbackSec: Double = 2.5
+
+    static func filter(_ turns: [TranscriptTurn]) -> [TranscriptTurn] {
+        var hasMic = false
+        var systemWords: [TimedToken] = []
+        var systemTurnTokens: [SystemTurnTokens] = []
+
+        for turn in turns {
+            switch turn.track {
+            case .mic:
+                hasMic = true
+            case .system:
+                if let words = turn.words, !words.isEmpty {
+                    for word in words {
+                        let token = normalizeToken(word.text)
+                        if !token.isEmpty {
+                            systemWords.append(TimedToken(startSec: word.startSec, endSec: word.endSec, token: token))
+                        }
+                    }
+                }
+                let tokens = tokenize(turn.text)
+                if !tokens.isEmpty {
+                    systemTurnTokens.append(SystemTurnTokens(startSec: turn.startSec, endSec: turn.endSec, tokens: tokens))
+                }
+            case .mixed:
+                break
+            }
+        }
+
+        guard hasMic, !systemTurnTokens.isEmpty else { return turns }
+        systemWords.sort { $0.startSec < $1.startSec }
+        systemTurnTokens.sort { $0.startSec < $1.startSec }
+
+        var usedIDs = Set(turns.map(\.turnID))
+        var result: [TranscriptTurn] = []
+        result.reserveCapacity(turns.count)
+
+        for turn in turns {
+            guard turn.track == .mic else {
+                result.append(turn)
+                continue
+            }
+            if let words = turn.words, !words.isEmpty, !systemWords.isEmpty {
+                result.append(contentsOf: filterTimedMicTurn(turn, words: words, systemWords: systemWords, usedIDs: &usedIDs))
+            } else if !isUntimedEcho(turn, systemTurnTokens: systemTurnTokens) {
+                result.append(turn)
+            }
+        }
+        return result
+    }
+
+    private static func filterTimedMicTurn(
+        _ turn: TranscriptTurn,
+        words: [TranscriptWord],
+        systemWords: [TimedToken],
+        usedIDs: inout Set<String>
+    ) -> [TranscriptTurn] {
+        let count = words.count
+        guard count >= 3 else { return [turn] }
+
+        let turnLo = lowerBound(in: systemWords, targetStart: turn.startSec - searchLookbackSec)
+        guard turnLo < systemWords.count, systemWords[turnLo].startSec <= turn.endSec + timeToleranceSec else {
+            return [turn]
+        }
+
+        let normalized = words.map { normalizeToken($0.text) }
+        var matchedSysIndex = [Int?](repeating: nil, count: count)
+        var anyMatched = false
+
+        for index in 0..<count {
+            let token = normalized[index]
+            guard !token.isEmpty else { continue }
+            let word = words[index]
+            let lo = lowerBound(in: systemWords, targetStart: word.startSec - searchLookbackSec, from: turnLo)
+            var cursor = lo
+            while cursor < systemWords.count {
+                let candidate = systemWords[cursor]
+                if candidate.startSec > word.endSec + timeToleranceSec { break }
+                if candidate.endSec >= word.startSec - timeToleranceSec,
+                   tokensMatch(token, candidate.token) {
+                    matchedSysIndex[index] = cursor
+                    anyMatched = true
+                    break
+                }
+                cursor += 1
+            }
+        }
+
+        guard anyMatched else { return [turn] }
+
+        // Group nearby matched tokens (across gaps of up to 2 unmatched words) to identify an echo context,
+        // without marking embedded owner interjections as echo.
+        var inEchoContext = matchedSysIndex.map { $0 != nil }
+        if count >= 3 {
+            for i in 1..<(count - 1) where !inEchoContext[i] && matchedSysIndex[i - 1] != nil && matchedSysIndex[i + 1] != nil {
+                inEchoContext[i] = true
+            }
+        }
+        if count >= 4 {
+            for i in 1..<(count - 2)
+                where !inEchoContext[i] && !inEchoContext[i + 1]
+                && matchedSysIndex[i - 1] != nil && matchedSysIndex[i + 2] != nil {
+                inEchoContext[i] = true
+                inEchoContext[i + 1] = true
+            }
+        }
+
+        var isEcho = [Bool](repeating: false, count: count)
+        var echoCount = 0
+        var runStart = 0
+        while runStart < count {
+            guard inEchoContext[runStart] else {
+                runStart += 1
+                continue
+            }
+            var runEnd = runStart
+            while runEnd < count && inEchoContext[runEnd] { runEnd += 1 }
+            var matchedCount = 0
+            var matchedChars = 0
+            var distinct = Set<String>()
+            for k in runStart..<runEnd where matchedSysIndex[k] != nil {
+                matchedCount += 1
+                let tok = normalized[k]
+                matchedChars += tok.count
+                distinct.insert(tok)
+            }
+            let qualifies = distinct.count >= 3 && (matchedCount >= 4 || (matchedCount >= 3 && matchedChars >= 14))
+            if qualifies {
+                for k in runStart..<runEnd where matchedSysIndex[k] != nil {
+                    isEcho[k] = true
+                    echoCount += 1
+                }
+            }
+            runStart = runEnd
+        }
+
+        guard echoCount > 0 else { return [turn] }
+
+        var slices: [[TranscriptWord]] = []
+        var keptStart: Int?
+        for i in 0..<count {
+            if !isEcho[i] {
+                if keptStart == nil { keptStart = i }
+            } else if let start = keptStart {
+                let candidate = Array(words[start..<i])
+                if candidate.contains(where: { !normalizeToken($0.text).isEmpty }) {
+                    slices.append(candidate)
+                }
+                keptStart = nil
+            }
+        }
+        if let start = keptStart {
+            let candidate = Array(words[start..<count])
+            if candidate.contains(where: { !normalizeToken($0.text).isEmpty }) {
+                slices.append(candidate)
+            }
+        }
+        guard !slices.isEmpty else { return [] }
+
+        return slices.enumerated().map { sliceIndex, sliceWords in
+            let id: String
+            if sliceIndex == 0 {
+                id = turn.turnID
+            } else {
+                var suffix = sliceIndex
+                var candidate = "\(turn.turnID)#b\(suffix)"
+                while !usedIDs.insert(candidate).inserted {
+                    suffix += 1
+                    candidate = "\(turn.turnID)#b\(suffix)"
+                }
+                id = candidate
+            }
+            return turn.slice(words: sliceWords, id: id)
+        }
+    }
+
+    private static func isUntimedEcho(_ turn: TranscriptTurn, systemTurnTokens: [SystemTurnTokens]) -> Bool {
+        let micTokens = tokenize(turn.text)
+        guard micTokens.count >= 4 else { return false }
+        var overlappingSystemTokens: [String] = []
+        for sys in systemTurnTokens {
+            if sys.startSec > turn.endSec + timeToleranceSec { break }
+            if sys.endSec >= turn.startSec - timeToleranceSec {
+                overlappingSystemTokens.append(contentsOf: sys.tokens)
+            }
+        }
+        guard !overlappingSystemTokens.isEmpty else { return false }
+        var matched = 0
+        var distinct = Set<String>()
+        for token in micTokens {
+            if overlappingSystemTokens.contains(where: { tokensMatch(token, $0) }) {
+                matched += 1
+                distinct.insert(token)
+            }
+        }
+        return matched == micTokens.count && matched >= 4 && distinct.count >= 3
+    }
+
+    private static func lowerBound(in words: [TimedToken], targetStart: Double, from start: Int = 0) -> Int {
+        var lo = start
+        var hi = words.count
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if words[mid].startSec < targetStart {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        return lo
+    }
+
+    private static func tokenize(_ text: String) -> [String] {
+        text.split(whereSeparator: \.isWhitespace).compactMap { raw in
+            let token = normalizeToken(String(raw))
+            return token.isEmpty ? nil : token
+        }
+    }
+
+    private static func normalizeToken(_ word: String) -> String {
+        var result = ""
+        result.reserveCapacity(word.count)
+        for char in word.lowercased() {
+            if char == "ё" {
+                result.append("е")
+            } else if char.isLetter || char.isNumber {
+                result.append(char)
+            }
+        }
+        return result
+    }
+
+    private static func tokensMatch(_ lhs: String, _ rhs: String) -> Bool {
+        lhs == rhs
     }
 }

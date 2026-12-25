@@ -143,7 +143,7 @@ public struct HybridSpeakerResolver: Sendable {
                                                    precomputedSkipped: pendingTracks,
                                                    precomputedFailed: failedTracks,
                                                    attendeeHints: attendeeHints, zoomHints: zoomHints,
-                                                   threshold: threshold)
+                                                   threshold: threshold, isFinal: false)
             return (result.meeting, result.resolution, meeting.liveTranscriptSequence)
         }
 
@@ -161,7 +161,7 @@ public struct HybridSpeakerResolver: Sendable {
             snapshots[track] = url
         }
         let result = try await resolveAndApply(meeting, turns: turns, tracks: snapshots, attendeeHints: attendeeHints,
-                                               zoomHints: zoomHints, threshold: threshold)
+                                               zoomHints: zoomHints, threshold: threshold, isFinal: false)
         return (result.meeting, result.resolution, meeting.liveTranscriptSequence)
     }
 
@@ -175,7 +175,7 @@ public struct HybridSpeakerResolver: Sendable {
                                  precomputedSkipped: Set<AudioTrack> = [],
                                  precomputedFailed: Set<AudioTrack> = [],
                                  attendeeHints: [String],
-                                 zoomHints: [String]?, threshold: Double)
+                                 zoomHints: [String]?, threshold: Double, isFinal: Bool = true)
         async throws -> (meeting: MeetingDetails, resolution: Resolution) {
         let resolution = try await resolve(mode: meeting.manifest.captureMode, tracks: tracks,
                                            precomputed: precomputed,
@@ -183,7 +183,8 @@ public struct HybridSpeakerResolver: Sendable {
                                            precomputedFailed: precomputedFailed,
                                            turns: turns, attendeeHints: attendeeHints,
                                            zoomHints: zoomHints, threshold: threshold,
-                                           meetingID: meeting.manifest.meetingID)
+                                           meetingID: meeting.manifest.meetingID,
+                                           isFinal: isFinal)
         try Task.checkCancellation()
         let updated = try await meetings.applyResolvedSpeakers(resolution.replacements, to: meeting.manifest.meetingID,
             privacyMode: meeting.manifest.privacyMode, basedOn: turns)
@@ -204,7 +205,7 @@ public struct HybridSpeakerResolver: Sendable {
                          precomputedFailed: Set<AudioTrack>,
                          turns: [TranscriptTurn], attendeeHints: [String] = [], zoomHints: [String]? = nil,
                          threshold: Double = VoiceprintStore.defaultMatchThreshold,
-                         meetingID: MeetingID? = nil) async throws -> Resolution {
+                         meetingID: MeetingID? = nil, isFinal: Bool = true) async throws -> Resolution {
         var assignments: [String: (name: String, source: SpeakerSource)] = [:]
         var embeddings: [String: DiarizationResult.Embedding] = [:]
         var piecesByTurnID: [String: [(TranscriptTurn, String)]] = [:]
@@ -253,7 +254,8 @@ public struct HybridSpeakerResolver: Sendable {
                                 modelID: VoiceprintStore.modelID, threshold: threshold,
                                 requiredMargin: Double(VoiceprintStore.defaultMatchMargin),
                                 outcome: .tooShort, winner: nil, winnerScore: nil, margin: nil, topCandidates: []
-                            )
+                            ),
+                            isFinal: isFinal
                         )
                     }
                     continue
@@ -265,7 +267,7 @@ public struct HybridSpeakerResolver: Sendable {
                 if let attributionLog {
                     await attributionLog.logMatchAttempt(
                         meetingID: meetingID, captureMode: mode, track: track, cluster: key,
-                        durationSec: embedding.durationSec, diagnostics: diag
+                        durationSec: embedding.durationSec, diagnostics: diag, isFinal: isFinal
                     )
                 }
                 if let winner = diag.winner {
@@ -299,11 +301,12 @@ public struct HybridSpeakerResolver: Sendable {
                 initialPiecesByTurnID[turn.turnID] = pieces.map { ($0.0, Self.clusterKey(track, $0.1)) }
             }
 
-            let microClusterRemap = Self.prunedMicMicroClusters(
+            let microClusterRemap = Self.prunedMicroClusters(
                 track: track,
                 mode: mode,
                 piecesByTurnID: initialPiecesByTurnID,
-                assignments: assignments
+                assignments: assignments,
+                embeddings: embeddings
             )
 
             if mode == .onlineSharedMic, track == .mic, !microClusterRemap.isEmpty {
@@ -465,22 +468,29 @@ public struct HybridSpeakerResolver: Sendable {
         return key
     }
 
-    /// Folds tiny unmatched phantom mic micro-clusters (<= 2 turns, < 15 s, < 2% of speech)
-    /// into the dominant mic speaker on longer shared-mic recordings (>= 120 s of mic speech).
-    private static func prunedMicMicroClusters(
+    /// Folds tiny unmatched phantom micro-clusters (<= 2 turns, < 2% of track speech) into a kept speaker
+    /// on longer recordings (>= 120 s of track speech):
+    /// - Shared-mic `mic` track: folds `< 15 s` clusters into a `>= 60%` dominant mic speaker.
+    /// - `system` track: folds `< 10 s` clusters into a single `>= 75%` dominant remote speaker (1-on-1 calls)
+    ///   or into the most similar kept remote cluster when embedding cosine similarity is `>= 0.55`.
+    private static func prunedMicroClusters(
         track: AudioTrack,
         mode: CaptureMode,
         piecesByTurnID: [String: [(TranscriptTurn, String)]],
-        assignments: [String: (name: String, source: SpeakerSource)]
+        assignments: [String: (name: String, source: SpeakerSource)],
+        embeddings: [String: DiarizationResult.Embedding]
     ) -> [String: String] {
-        guard mode == .onlineSharedMic, track == .mic else { return [:] }
+        let isSharedMic = mode == .onlineSharedMic && track == .mic
+        let isSystem = track == .system
+        guard isSharedMic || isSystem else { return [:] }
+
         struct ClusterStats {
             var durationSec: Double = 0
             var turnCount: Int = 0
             var hasManual = false
         }
         var statsByKey: [String: ClusterStats] = [:]
-        var totalMicSec: Double = 0
+        var totalTrackSec: Double = 0
         for pieces in piecesByTurnID.values {
             for (piece, key) in pieces {
                 let dur = max(0, piece.endSec - piece.startSec)
@@ -491,24 +501,92 @@ public struct HybridSpeakerResolver: Sendable {
                     stat.hasManual = true
                 }
                 statsByKey[key] = stat
-                totalMicSec += dur
+                totalTrackSec += dur
             }
         }
-        guard statsByKey.count > 1, totalMicSec >= 120.0 else { return [:] }
-        guard let dominant = statsByKey.max(by: {
-            if $0.value.durationSec != $1.value.durationSec { return $0.value.durationSec < $1.value.durationSec }
-            return $0.key > $1.key
-        }), dominant.value.durationSec / totalMicSec >= 0.60 else { return [:] }
+        guard statsByKey.count > 1, totalTrackSec >= 120.0 else { return [:] }
+
+        if isSharedMic {
+            guard let dominant = statsByKey.max(by: {
+                if $0.value.durationSec != $1.value.durationSec { return $0.value.durationSec < $1.value.durationSec }
+                return $0.key > $1.key
+            }), dominant.value.durationSec / totalTrackSec >= 0.60 else { return [:] }
+
+            var remap: [String: String] = [:]
+            for (key, stat) in statsByKey where key != dominant.key {
+                guard !stat.hasManual,
+                      assignments[key]?.source != .voiceprint,
+                      stat.turnCount <= 2,
+                      stat.durationSec < 15.0,
+                      stat.durationSec / totalTrackSec < 0.02 else { continue }
+                remap[key] = dominant.key
+            }
+            return remap
+        }
+
+        // System track: separate tiny unmatched candidates from kept remote speakers.
+        var candidateKeys: [String] = []
+        var keptKeys: [String] = []
+        for (key, stat) in statsByKey {
+            let isTinyUnmatched = !stat.hasManual
+                && assignments[key]?.source != .voiceprint
+                && stat.turnCount <= 2
+                && stat.durationSec < 10.0
+                && stat.durationSec / totalTrackSec < 0.02
+            if isTinyUnmatched {
+                candidateKeys.append(key)
+            } else {
+                keptKeys.append(key)
+            }
+        }
+        guard !candidateKeys.isEmpty, !keptKeys.isEmpty else { return [:] }
+        keptKeys.sort()
+
+        let singleDominantKey: String? = if keptKeys.count == 1,
+            let only = keptKeys.first,
+            (statsByKey[only]?.durationSec ?? 0) / totalTrackSec >= 0.75 {
+            only
+        } else {
+            nil
+        }
 
         var remap: [String: String] = [:]
-        for (key, stat) in statsByKey where key != dominant.key {
-            guard !stat.hasManual,
-                  assignments[key]?.source != .voiceprint,
-                  stat.turnCount <= 2,
-                  stat.durationSec < 15.0,
-                  stat.durationSec / totalMicSec < 0.02 else { continue }
-            remap[key] = dominant.key
+        for key in candidateKeys {
+            if let dominant = singleDominantKey {
+                remap[key] = dominant
+                continue
+            }
+            guard let candidateVec = embeddings[key]?.vector else { continue }
+            var bestTarget: String?
+            var bestSim = -Double.infinity
+            for kept in keptKeys {
+                guard let keptVec = embeddings[kept]?.vector,
+                      let sim = Self.cosineSimilarity(candidateVec, keptVec),
+                      sim >= 0.55, sim > bestSim else { continue }
+                bestSim = sim
+                bestTarget = kept
+            }
+            if let bestTarget {
+                remap[key] = bestTarget
+            }
         }
         return remap
+    }
+
+    private static func cosineSimilarity(_ lhs: [Float], _ rhs: [Float]) -> Double? {
+        guard !lhs.isEmpty, lhs.count == rhs.count else { return nil }
+        var dot = 0.0
+        var normL = 0.0
+        var normR = 0.0
+        for i in 0..<lhs.count {
+            let a = Double(lhs[i])
+            let b = Double(rhs[i])
+            dot += a * b
+            normL += a * a
+            normR += b * b
+        }
+        let denom = sqrt(normL) * sqrt(normR)
+        guard denom > 0 else { return nil }
+        return dot / denom
     }
 }
