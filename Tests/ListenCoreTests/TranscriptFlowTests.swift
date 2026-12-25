@@ -364,4 +364,207 @@ struct TranscriptFlowTests {
         #expect(splitMedium.count == 2)
         #expect(splitMedium[1].text == "Trailing sentence.")
     }
+
+    @Test
+    func suppressesSpeakerphoneMicBleedWhilePreservingRealSpeech() {
+        func timedWords(_ text: String, start: Double, step: Double = 0.4) -> [TranscriptWord] {
+            text.split(separator: " ").enumerated().map { idx, token in
+                TranscriptWord(
+                    startSec: start + Double(idx) * step,
+                    endSec: start + Double(idx + 1) * step,
+                    text: String(token)
+                )
+            }
+        }
+
+        // 1. Pure speakerphone echo on mic track is completely suppressed.
+        let sysText = "Let us review the quarterly architecture roadmap right now."
+        let sysTurn = TranscriptTurn(
+            turnID: "sys-1", startSec: 10.0, endSec: 13.6, track: .system,
+            speaker: "Alex", speakerSource: .voiceprint, text: sysText,
+            words: timedWords(sysText, start: 10.0)
+        )
+        let echoMicTurn = TranscriptTurn(
+            turnID: "mic-echo", startSec: 10.1, endSec: 13.7, track: .mic,
+            speaker: "Me", speakerSource: .trackDefault, text: sysText,
+            words: timedWords(sysText, start: 10.1)
+        )
+
+        // 2. Mixed mic turn keeps owner speech and strips only the trailing echoed remote speech.
+        let sysText2 = "Here is the updated portable demo for enterprise teams."
+        let sysTurn2 = TranscriptTurn(
+            turnID: "sys-2", startSec: 22.0, endSec: 25.6, track: .system,
+            speaker: "Alex", speakerSource: .voiceprint, text: sysText2,
+            words: timedWords(sysText2, start: 22.0)
+        )
+        let mixedOwner = timedWords("Whoa, that looks awesome.", start: 20.0)
+        let mixedEcho = timedWords(sysText2, start: 22.1)
+        let mixedMicTurn = TranscriptTurn(
+            turnID: "mic-mixed", startSec: 20.0, endSec: 25.7, track: .mic,
+            speaker: "Me", speakerSource: .trackDefault,
+            text: (mixedOwner + mixedEcho).map(\.text).joined(separator: " "),
+            words: mixedOwner + mixedEcho
+        )
+
+        // 3. Simultaneous short backchannel / repeated greeting is preserved (not >= 3 distinct words).
+        let sysGreet = TranscriptTurn(
+            turnID: "sys-greet", startSec: 30.0, endSec: 31.2, track: .system,
+            speaker: "Alex", speakerSource: .voiceprint, text: "Hello, hello, hello.",
+            words: timedWords("Hello, hello, hello.", start: 30.0)
+        )
+        let micGreet = TranscriptTurn(
+            turnID: "mic-greet", startSec: 30.1, endSec: 31.3, track: .mic,
+            speaker: "Me", speakerSource: .trackDefault, text: "Hello, hello, hello.",
+            words: timedWords("Hello, hello, hello.", start: 30.1)
+        )
+
+        // 4. Repeating the same sentence well after the remote turn (> 10s gap so it stays its own paragraph).
+        let delayedMicTurn = TranscriptTurn(
+            turnID: "mic-delayed", startSec: 45.0, endSec: 48.6, track: .mic,
+            speaker: "Me", speakerSource: .trackDefault, text: sysText,
+            words: timedWords(sysText, start: 45.0)
+        )
+
+        let paragraphs = TranscriptParagraph.coalescing([
+            sysTurn, echoMicTurn, sysTurn2, mixedMicTurn, sysGreet, micGreet, delayedMicTurn,
+        ])
+
+        #expect(!paragraphs.contains { $0.id == "mic-echo" })
+        let mixedResult = paragraphs.first { $0.id == "mic-mixed" }
+        #expect(mixedResult?.text == "Whoa, that looks awesome.")
+        #expect(paragraphs.contains { $0.id == "mic-greet" && $0.text == "Hello, hello, hello." })
+        #expect(paragraphs.contains { $0.id == "mic-delayed" && $0.text == sysText })
+
+        // 5. Untimed fallback suppresses overlapping full-turn echo too.
+        let untimedSys = TranscriptTurn(
+            turnID: "sys-u", startSec: 60.0, endSec: 64.0, track: .system,
+            speaker: "Alex", speakerSource: .voiceprint,
+            text: "Sending the updated proposal document right after this call."
+        )
+        let untimedMic = TranscriptTurn(
+            turnID: "mic-u", startSec: 60.2, endSec: 64.2, track: .mic,
+            speaker: "Me", speakerSource: .trackDefault,
+            text: "Sending the updated proposal document right after this call."
+        )
+        let untimedParagraphs = TranscriptParagraph.coalescing([untimedSys, untimedMic])
+        #expect(untimedParagraphs.map(\.id) == ["sys-u"])
+
+        // 6. Short owner disagreement (2 words) adjacent to a long speakerphone echo (8+ words) is preserved.
+        let longRemoteText = "We should definitely ship the unreviewed draft directly to production tonight."
+        let longSys = TranscriptTurn(
+            turnID: "sys-long", startSec: 80.0, endSec: 84.4, track: .system,
+            speaker: "Alex", speakerSource: .voiceprint, text: longRemoteText,
+            words: timedWords(longRemoteText, start: 80.0)
+        )
+        let shortDisagreeWords = timedWords("I disagree.", start: 78.5)
+        let longEchoWords = timedWords(longRemoteText, start: 80.1)
+        let shortDisagreeMic = TranscriptTurn(
+            turnID: "mic-disagree", startSec: 78.5, endSec: 84.5, track: .mic,
+            speaker: "Me", speakerSource: .trackDefault,
+            text: (shortDisagreeWords + longEchoWords).map(\.text).joined(separator: " "),
+            words: shortDisagreeWords + longEchoWords
+        )
+        let disagreeParagraphs = TranscriptParagraph.coalescing([longSys, shortDisagreeMic])
+        #expect(disagreeParagraphs.first { $0.id == "mic-disagree" }?.text == "I disagree.")
+
+        // 7. Mixed untimed turn containing meaningful owner content (~75% overlap) is preserved conservatively.
+        let untimedMixedMic = TranscriptTurn(
+            turnID: "mic-u-mixed", startSec: 60.2, endSec: 64.2, track: .mic,
+            speaker: "Me", speakerSource: .trackDefault,
+            text: "Wait, hold on, sending the updated proposal document right after this call."
+        )
+        let untimedMixedParagraphs = TranscriptParagraph.coalescing([untimedSys, untimedMixedMic])
+        #expect(untimedMixedParagraphs.contains { $0.id == "mic-u-mixed" })
+
+        // 8. Embedded 1-word and 2-word owner interjections inside a speakerphone echo span are preserved.
+        let embedSysWords = timedWords("We should ship this release today.", start: 100.0)
+        let embedSys = TranscriptTurn(
+            turnID: "sys-embed", startSec: 100.0, endSec: 102.4, track: .system,
+            speaker: "Alex", speakerSource: .voiceprint,
+            text: "We should ship this release today.", words: embedSysWords
+        )
+        let twoWordEmbedWords: [TranscriptWord] = [
+            TranscriptWord(startSec: 100.1, endSec: 100.4, text: "We"),
+            TranscriptWord(startSec: 100.4, endSec: 100.8, text: "should"),
+            TranscriptWord(startSec: 100.8, endSec: 101.1, text: "ship"),
+            TranscriptWord(startSec: 101.1, endSec: 101.2, text: "I"),
+            TranscriptWord(startSec: 101.2, endSec: 101.4, text: "disagree"),
+            TranscriptWord(startSec: 101.4, endSec: 101.7, text: "this"),
+            TranscriptWord(startSec: 101.7, endSec: 102.1, text: "release"),
+            TranscriptWord(startSec: 102.1, endSec: 102.5, text: "today."),
+        ]
+        let twoWordEmbedMic = TranscriptTurn(
+            turnID: "mic-embed-2", startSec: 100.1, endSec: 102.5, track: .mic,
+            speaker: "Me", speakerSource: .trackDefault,
+            text: twoWordEmbedWords.map(\.text).joined(separator: " "), words: twoWordEmbedWords
+        )
+        let twoWordResult = TranscriptParagraph.coalescing([embedSys, twoWordEmbedMic])
+        #expect(twoWordResult.first { $0.id == "mic-embed-2" }?.text == "I disagree")
+
+        let oneWordEmbedWords: [TranscriptWord] = [
+            TranscriptWord(startSec: 100.1, endSec: 100.4, text: "We"),
+            TranscriptWord(startSec: 100.4, endSec: 100.8, text: "should"),
+            TranscriptWord(startSec: 100.8, endSec: 101.1, text: "ship"),
+            TranscriptWord(startSec: 101.1, endSec: 101.3, text: "No"),
+            TranscriptWord(startSec: 101.3, endSec: 101.7, text: "this"),
+            TranscriptWord(startSec: 101.7, endSec: 102.1, text: "release"),
+            TranscriptWord(startSec: 102.1, endSec: 102.5, text: "today."),
+        ]
+        let oneWordEmbedMic = TranscriptTurn(
+            turnID: "mic-embed-1", startSec: 100.1, endSec: 102.5, track: .mic,
+            speaker: "Me", speakerSource: .trackDefault,
+            text: oneWordEmbedWords.map(\.text).joined(separator: " "), words: oneWordEmbedWords
+        )
+        let oneWordResult = TranscriptParagraph.coalescing([embedSys, oneWordEmbedMic])
+        #expect(oneWordResult.first { $0.id == "mic-embed-1" }?.text == "No")
+
+        // 9. Owner disagreement replacing a single word in a timed echo span is preserved.
+        let replacedWordMicWords: [TranscriptWord] = [
+            TranscriptWord(startSec: 100.1, endSec: 100.4, text: "We"),
+            TranscriptWord(startSec: 100.4, endSec: 100.8, text: "should"),
+            TranscriptWord(startSec: 100.8, endSec: 101.1, text: "ship"),
+            TranscriptWord(startSec: 101.1, endSec: 101.6, text: "No"),
+            TranscriptWord(startSec: 101.6, endSec: 102.0, text: "release"),
+            TranscriptWord(startSec: 102.0, endSec: 102.4, text: "today."),
+        ]
+        let replacedWordMic = TranscriptTurn(
+            turnID: "mic-replace-1", startSec: 100.1, endSec: 102.4, track: .mic,
+            speaker: "Me", speakerSource: .trackDefault,
+            text: replacedWordMicWords.map(\.text).joined(separator: " "), words: replacedWordMicWords
+        )
+        let replacedResult = TranscriptParagraph.coalescing([embedSys, replacedWordMic])
+        #expect(replacedResult.first { $0.id == "mic-replace-1" }?.text == "No")
+
+        // 10. Untimed turn with even one unmatched owner word (85%+ overlap) is preserved.
+        let untimedEmbedSys = TranscriptTurn(
+            turnID: "sys-u-embed", startSec: 120.0, endSec: 123.0, track: .system,
+            speaker: "Alex", speakerSource: .voiceprint,
+            text: "We should ship this release today."
+        )
+        let untimedEmbedMic = TranscriptTurn(
+            turnID: "mic-u-embed", startSec: 120.1, endSec: 123.1, track: .mic,
+            speaker: "Me", speakerSource: .trackDefault,
+            text: "We should ship No this release today."
+        )
+        let untimedEmbedResult = TranscriptParagraph.coalescing([untimedEmbedSys, untimedEmbedMic])
+        #expect(untimedEmbedResult.contains { $0.id == "mic-u-embed" })
+
+        // 11. Negation contractions ("shouldn't" vs "should") are never fuzzy-matched in timed or untimed paths.
+        let timedNegationWords = timedWords("We shouldn't ship this release today.", start: 100.1)
+        let timedNegationMic = TranscriptTurn(
+            turnID: "mic-neg-timed", startSec: 100.1, endSec: 102.5, track: .mic,
+            speaker: "Me", speakerSource: .trackDefault,
+            text: "We shouldn't ship this release today.", words: timedNegationWords
+        )
+        let timedNegationResult = TranscriptParagraph.coalescing([embedSys, timedNegationMic])
+        #expect(timedNegationResult.first { $0.id == "mic-neg-timed" }?.text == "shouldn't")
+
+        let untimedNegationMic = TranscriptTurn(
+            turnID: "mic-neg-untimed", startSec: 120.1, endSec: 123.1, track: .mic,
+            speaker: "Me", speakerSource: .trackDefault,
+            text: "We shouldn't ship this release today."
+        )
+        let untimedNegationResult = TranscriptParagraph.coalescing([untimedEmbedSys, untimedNegationMic])
+        #expect(untimedNegationResult.first { $0.id == "mic-neg-untimed" }?.text == "We shouldn't ship this release today.")
+    }
 }

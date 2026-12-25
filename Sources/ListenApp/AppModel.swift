@@ -698,6 +698,10 @@ final class AppModel: ObservableObject {
         }
     }
 
+    private func speechKeyterms(attendees: [String] = []) -> [String] {
+        dictionary.assemblyAIKeyterms(extraTerms: attendees + people.map(\.displayName))
+    }
+
     private func dictationDispatcher(privateSession: Bool) async throws -> STTDispatcher {
         switch dictationSpeechRoute(privateSession: privateSession) {
         case .parakeet(let cachedModelsOnly):
@@ -712,7 +716,7 @@ final class AppModel: ObservableObject {
                 throw DictationController.ConfigurationError.missingSpeechCredential
             }
             return STTDispatcher(provider: AssemblyAIProvider(apiKey: key, maxPollAttempts: 90,
-                                                               keytermsPrompt: dictionary.assemblyAIKeyterms(),
+                                                               keytermsPrompt: speechKeyterms(),
                                                                languageCodes: settings.resolvedSpeechLanguageCodes))
         }
     }
@@ -1367,12 +1371,13 @@ final class AppModel: ObservableObject {
             startRecordingLevels(for: id, engine: engine)
             await startScreenshots(for: document, store: store)
             let dictionary = self.dictionary
+            let keyterms = speechKeyterms(attendees: document.attendeeNames)
             let languageCodes = settings.resolvedSpeechLanguageCodes
             let transcriber = Task<ArchiveTranscriber, any Error> {
                 let provider: any STTProvider
                 if let key {
                     provider = AssemblyAIProvider(apiKey: key, maxPollAttempts: 90,
-                                                  keytermsPrompt: dictionary.assemblyAIKeyterms(),
+                                                  keytermsPrompt: keyterms,
                                                   languageCodes: languageCodes)
                 } else {
                     provider = try await FluidAudioParakeetProvider(diarizeChunks: false,

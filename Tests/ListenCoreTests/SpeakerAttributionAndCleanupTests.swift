@@ -189,4 +189,134 @@ struct SpeakerAttributionAndCleanupTests {
         let tightened = (try FileManager.default.attributesOfItem(atPath: permURL.path)[.posixPermissions] as? NSNumber)?.intValue
         #expect(tightened == 0o600)
     }
+
+    @Test("SpeakerAttributionLog deduplicates identical live polls while always logging transitions and final passes")
+    func attributionLogDeduplicatesLivePolls() async throws {
+        let fixture = TestPaths()
+        defer { fixture.remove() }
+        let paths = try fixture.make()
+        let log = SpeakerAttributionLog(paths: paths)
+        let meetingID = MeetingID()
+        let speakerA = SpeakerProfile(id: "p1", displayName: "Speaker A", isSelf: false, sampleCount: 2)
+
+        let unmatched = VoiceprintMatchDiagnostics(
+            modelID: VoiceprintStore.modelID, threshold: 0.58, requiredMargin: 0.07,
+            outcome: .belowThreshold, winner: nil, winnerScore: 0.35, margin: nil,
+            topCandidates: [
+                VoiceprintCandidateScore(profile: speakerA, score: 0.35, centroidScore: 0.35,
+                                         maxSampleScore: 0.35, sampleCount: 2, hinted: false)
+            ]
+        )
+        let matched = VoiceprintMatchDiagnostics(
+            modelID: VoiceprintStore.modelID, threshold: 0.58, requiredMargin: 0.07,
+            outcome: .matched, winner: speakerA, winnerScore: 0.82, margin: 0.40,
+            topCandidates: [
+                VoiceprintCandidateScore(profile: speakerA, score: 0.82, centroidScore: 0.80,
+                                         maxSampleScore: 0.84, sampleCount: 2, hinted: false)
+            ]
+        )
+
+        // First live poll logged; next two identical live polls suppressed.
+        await log.logMatchAttempt(meetingID: meetingID, captureMode: .onlineSolo, track: .system,
+                                  cluster: "system:cluster:S1", durationSec: 15, diagnostics: unmatched, isFinal: false)
+        await log.logMatchAttempt(meetingID: meetingID, captureMode: .onlineSolo, track: .system,
+                                  cluster: "system:cluster:S1", durationSec: 45, diagnostics: unmatched, isFinal: false)
+        await log.logMatchAttempt(meetingID: meetingID, captureMode: .onlineSolo, track: .system,
+                                  cluster: "system:cluster:S1", durationSec: 75, diagnostics: unmatched, isFinal: false)
+        // Transition to matched is logged; repeat matched live poll is suppressed.
+        await log.logMatchAttempt(meetingID: meetingID, captureMode: .onlineSolo, track: .system,
+                                  cluster: "system:cluster:S1", durationSec: 105, diagnostics: matched, isFinal: false)
+        await log.logMatchAttempt(meetingID: meetingID, captureMode: .onlineSolo, track: .system,
+                                  cluster: "system:cluster:S1", durationSec: 135, diagnostics: matched, isFinal: false)
+        // Final pass is always logged even when outcome matches the last live poll.
+        await log.logMatchAttempt(meetingID: meetingID, captureMode: .onlineSolo, track: .system,
+                                  cluster: "system:cluster:S1", durationSec: 180, diagnostics: matched, isFinal: true)
+
+        let url = paths.privateRoot.appendingPathComponent("speaker-attribution.jsonl")
+        let lines = try String(contentsOf: url, encoding: .utf8).split(separator: "\n")
+        #expect(lines.count == 3)
+        #expect(lines[0].contains("\"below_threshold\""))
+        #expect(lines[1].contains("\"matched\""))
+        #expect(lines[2].contains("\"durationSec\":180"))
+    }
+
+    private struct StaticDiarizer: DiarizationProvider {
+        let result: DiarizationResult
+        func diarize(wavURL: URL, track: AudioTrack) async throws -> DiarizationResult { result }
+    }
+
+    @Test("HybridSpeakerResolver folds tiny phantom system micro-clusters conservatively")
+    func systemMicroClusterPruningRespectsDominanceAndSimilarity() async throws {
+        let fixture = TestPaths()
+        defer { fixture.remove() }
+        let paths = try fixture.make()
+        let voiceprints = try VoiceprintStore(paths: paths)
+        let meetings = MeetingStore(paths: paths)
+        let dummyWav = paths.privateRoot.appendingPathComponent("dummy.wav")
+        try FileManager.default.createDirectory(at: paths.privateRoot, withIntermediateDirectories: true)
+        try Data().write(to: dummyWav)
+
+        // Case 1: 1-on-1 call (dominant remote speaker >= 75%) folds a tiny 4s unmatched system glitch.
+        let oneOnOneResult = DiarizationResult(
+            segments: [
+                DiarizedSegment(startSec: 0, endSec: 300, clusterLabel: "S1"),
+                DiarizedSegment(startSec: 305, endSec: 309, clusterLabel: "S2"),
+            ],
+            clusterEmbeddings: [
+                "S1": (Self.basis(0), 300),
+                "S2": (Self.basis(1), 4),
+            ]
+        )
+        let oneOnOneResolver = HybridSpeakerResolver(
+            diarizer: StaticDiarizer(result: oneOnOneResult), voiceprints: voiceprints, meetings: meetings
+        )
+        let oneOnOneTurns = [
+            TranscriptTurn(turnID: "t1", startSec: 0, endSec: 300, track: .system,
+                           speaker: "Remote", speakerSource: .trackDefault, text: "Main remote speaker."),
+            TranscriptTurn(turnID: "t2", startSec: 305, endSec: 309, track: .system,
+                           speaker: "Remote", speakerSource: .trackDefault, text: "Brief laugh."),
+        ]
+        let oneOnOneResolved = try await oneOnOneResolver.resolve(
+            mode: .onlineSolo, tracks: [.system: dummyWav], turns: oneOnOneTurns
+        )
+        #expect(Set(oneOnOneResolved.turns.map(\.speakerCluster)) == ["system:cluster:S1"])
+
+        // Case 2: Multi-speaker call (two main remote speakers, neither >= 75%) folds a tiny high-similarity glitch
+        // (>= 0.55) into its matching speaker, while keeping a distinct low-similarity guest untouched.
+        let multiResult = DiarizationResult(
+            segments: [
+                DiarizedSegment(startSec: 0, endSec: 200, clusterLabel: "S1"),
+                DiarizedSegment(startSec: 200, endSec: 400, clusterLabel: "S2"),
+                DiarizedSegment(startSec: 405, endSec: 410, clusterLabel: "S3"),
+                DiarizedSegment(startSec: 415, endSec: 420, clusterLabel: "S4"),
+            ],
+            clusterEmbeddings: [
+                "S1": (Self.basis(0), 200),
+                "S2": (Self.basis(1), 200),
+                "S3": (Self.basis(1, secondary: (2, 0.5)), 5), // cosine ~0.89 with S2 -> folds to S2
+                "S4": (Self.basis(3), 5),                      // orthogonal (0.0) -> kept as S4
+            ]
+        )
+        let multiResolver = HybridSpeakerResolver(
+            diarizer: StaticDiarizer(result: multiResult), voiceprints: voiceprints, meetings: meetings
+        )
+        let multiTurns = [
+            TranscriptTurn(turnID: "m1", startSec: 0, endSec: 200, track: .system,
+                           speaker: "Remote", speakerSource: .trackDefault, text: "First speaker."),
+            TranscriptTurn(turnID: "m2", startSec: 200, endSec: 400, track: .system,
+                           speaker: "Remote", speakerSource: .trackDefault, text: "Second speaker."),
+            TranscriptTurn(turnID: "m3", startSec: 405, endSec: 410, track: .system,
+                           speaker: "Remote", speakerSource: .trackDefault, text: "Glitch from second."),
+            TranscriptTurn(turnID: "m4", startSec: 415, endSec: 420, track: .system,
+                           speaker: "Remote", speakerSource: .trackDefault, text: "Brief guest hello."),
+        ]
+        let multiResolved = try await multiResolver.resolve(
+            mode: .onlineSolo, tracks: [.system: dummyWav], turns: multiTurns
+        )
+        let byID = Dictionary(uniqueKeysWithValues: multiResolved.turns.map { ($0.turnID, $0.speakerCluster) })
+        #expect(byID["m1"] == "system:cluster:S1")
+        #expect(byID["m2"] == "system:cluster:S2")
+        #expect(byID["m3"] == "system:cluster:S2")
+        #expect(byID["m4"] == "system:cluster:S4")
+    }
 }

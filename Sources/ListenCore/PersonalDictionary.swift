@@ -21,18 +21,37 @@ public struct PersonalDictionary: Codable, Equatable, Sendable {
         self.replacements = replacements
     }
 
-    public func assemblyAIKeyterms(limit: Int = 100) -> [String] {
+    public func assemblyAIKeyterms(extraTerms: [String] = [], limit: Int = 100) -> [String] {
         guard limit > 0 else { return [] }
         var seen = Set<String>()
         var keyterms: [String] = []
-        for term in terms {
-            let trimmed = term.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty, trimmed.count <= 50,
-                  seen.insert(trimmed.folding(options: .caseInsensitive, locale: nil)).inserted else { continue }
+        func appendIfValid(_ raw: String, minLength: Int, skipGeneric: Bool) -> Bool {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.count >= minLength, trimmed.count <= 50 else { return false }
+            let folded = trimmed.folding(options: .caseInsensitive, locale: nil)
+            if skipGeneric && Self.isGenericSpeakerLabel(folded) { return false }
+            guard seen.insert(folded).inserted else { return false }
             keyterms.append(trimmed)
-            if keyterms.count == limit { break }
+            return keyterms.count == limit
+        }
+        for term in terms {
+            if appendIfValid(term, minLength: 1, skipGeneric: false) { return keyterms }
+        }
+        for term in extraTerms {
+            if appendIfValid(term, minLength: 3, skipGeneric: true) { return keyterms }
         }
         return keyterms
+    }
+
+    private static func isGenericSpeakerLabel(_ folded: String) -> Bool {
+        switch folded {
+        case "me", "remote", "unknown", "you", "speaker":
+            return true
+        default:
+            return folded.hasPrefix("speaker ")
+                || folded.hasPrefix("mic speaker ")
+                || folded.hasPrefix("system speaker ")
+        }
     }
 
     public func applyingReplacements(to text: String) -> String {

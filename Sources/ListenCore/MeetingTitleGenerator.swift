@@ -8,8 +8,6 @@ public enum MeetingTitleGenerator {
         "вот", "короче", "просто", "типа", "значит", "такая", "такой", "такое", "такие",
         "это", "слушай", "кстати",
     ]
-    private static let wrappers = CharacterSet(charactersIn: "\"'“”‘’«»#*`_~")
-        .union(.whitespacesAndNewlines)
 
     private static func singleLine(_ title: String) -> String {
         let scalars = title.unicodeScalars.filter {
@@ -64,10 +62,64 @@ public enum MeetingTitleGenerator {
     }
 
     static func cleanCloudTitle(_ response: String) throws -> String {
-        let title = singleLine(response).trimmingCharacters(in: wrappers)
+        let title = stripOuterWrappers(singleLine(response))
         guard title.count <= 120, (3...6).contains(title.split(separator: " ").count),
               title.contains(where: \.isLetter) else { throw LLMError.emptyResponse }
         return title
+    }
+
+    private static func stripOuterWrappers(_ raw: String) -> String {
+        var current = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while current.hasPrefix("#") {
+            current.removeFirst()
+        }
+        current = current.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let quotePairs: [(Character, Character)] = [
+            ("\"", "\""), ("'", "'"), ("“", "”"), ("‘", "’"), ("«", "»"),
+        ]
+        let markdownWrappers = ["**", "__", "~~", "`", "*", "_", "~"]
+
+        var changed = true
+        while changed && !current.isEmpty {
+            changed = false
+            for marker in markdownWrappers {
+                if current.count > marker.count * 2,
+                   current.hasPrefix(marker), current.hasSuffix(marker) {
+                    let interior = current.dropFirst(marker.count).dropLast(marker.count)
+                    guard !interior.contains(marker) else { continue }
+                    current = String(interior).trimmingCharacters(in: .whitespacesAndNewlines)
+                    changed = true
+                    break
+                }
+            }
+            if changed { continue }
+            for (open, close) in quotePairs {
+                guard current.count >= 2, current.first == open, current.last == close else { continue }
+                let interior = current.dropFirst().dropLast()
+                guard isEnclosingPair(interior: interior, open: open, close: close) else { continue }
+                current = String(interior).trimmingCharacters(in: .whitespacesAndNewlines)
+                changed = true
+                break
+            }
+        }
+        return current
+    }
+
+    private static func isEnclosingPair(interior: Substring, open: Character, close: Character) -> Bool {
+        if open == close {
+            return !interior.contains(open)
+        }
+        var depth = 1
+        for char in interior {
+            if char == open {
+                depth += 1
+            } else if char == close {
+                depth -= 1
+                if depth == 0 { return false }
+            }
+        }
+        return depth == 1
     }
 
     public static func automaticTitle(for meeting: MeetingManifest, turns: [TranscriptTurn], notes: String,

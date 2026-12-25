@@ -166,6 +166,26 @@ struct MeetingTitleTests {
         #expect((long?.count ?? 0) <= 56)
     }
 
+    @Test
+    func cleanCloudTitlePreservesInternalAndTrailingQuotesWhileStrippingOuterWrappers() throws {
+        #expect(try MeetingTitleGenerator.cleanCloudTitle("Identity «Alpha» and Proposal «Beta»")
+                == "Identity «Alpha» and Proposal «Beta»")
+        #expect(try MeetingTitleGenerator.cleanCloudTitle("«Alpha» and «Beta» Review")
+                == "«Alpha» and «Beta» Review")
+        #expect(try MeetingTitleGenerator.cleanCloudTitle("«Alpha» vs «Beta»")
+                == "«Alpha» vs «Beta»")
+        #expect(try MeetingTitleGenerator.cleanCloudTitle("«Quarterly Product Planning Review»")
+                == "Quarterly Product Planning Review")
+        #expect(try MeetingTitleGenerator.cleanCloudTitle("\"«Alpha» vs «Beta»\"")
+                == "«Alpha» vs «Beta»")
+        #expect(try MeetingTitleGenerator.cleanCloudTitle("### **Quarterly Planning Review**")
+                == "Quarterly Planning Review")
+        #expect(try MeetingTitleGenerator.cleanCloudTitle("**Alpha** versus **Beta**")
+                == "**Alpha** versus **Beta**")
+        #expect(try MeetingTitleGenerator.cleanCloudTitle("`API` and `SDK` Roadmap")
+                == "`API` and `SDK` Roadmap")
+    }
+
     private func speech(_ text: String, start: Double = 0, final: Bool = true) -> TranscriptTurn {
         TranscriptTurn(isFinal: final, startSec: start, endSec: start + 3, track: .mic,
                        speaker: "Speaker", speakerSource: .trackDefault, text: text)
