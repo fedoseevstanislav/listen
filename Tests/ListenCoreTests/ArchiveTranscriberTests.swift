@@ -472,6 +472,64 @@ struct ArchiveTranscriberTests {
     }
 
     @Test
+    func cloudCompactsInteriorSilenceAndSplitsTurnsAcrossSplicedGaps() throws {
+        let bytesPerSec = FlushedWAV.bytesPerSecond
+        let sampleRate = WavChunkWriter.sampleRate
+        // 30s chunk: speech at 2..5s, 15s interior silence (5..20s), speech at 20..23s.
+        var samples = [Int16](repeating: 0, count: 30 * sampleRate)
+        for i in (2 * sampleRate)..<(5 * sampleRate) { samples[i] = 12_000 }
+        for i in (20 * sampleRate)..<(23 * sampleRate) { samples[i] = 12_000 }
+        let pcm = samples.withUnsafeBytes { Data($0) }
+        let vad = EnergyVAD()
+        let energies = vad.frameEnergies(in: pcm)
+        let threshold = Double(vad.threshold * vad.threshold)
+
+        let compacted = try #require(SpeechCompactor.compact(
+            pcm: pcm,
+            energies: energies,
+            frameCount: energies.count,
+            threshold: threshold,
+            cut: pcm.count,
+            baseOffsetBytes: 10 * bytesPerSec
+        ))
+        // Two islands: [1.7..5.3s] (3.6s) + [19.7..23.3s] (3.6s) = 7.2s uploaded instead of 21.6s!
+        #expect(compacted.segments.count == 2)
+        #expect(compacted.pcm.count == Int((7.2 * Double(bytesPerSec)).rounded()))
+        #expect(abs(compacted.segments[0].originalStartSec - 11.7) < 0.01)
+        #expect(abs(compacted.segments[1].originalStartSec - 29.7) < 0.01)
+
+        // Single returned turn spanning both islands must split cleanly so it never bridges the 15s silence gap.
+        let bridgedTurn = TranscriptTurn(
+            turnID: "bridged-1",
+            startSec: 0.3,
+            endSec: 6.9,
+            track: .mic,
+            speaker: "Me",
+            speakerSource: .trackDefault,
+            text: "First island. Second island.",
+            words: [
+                TranscriptWord(startSec: 0.3, endSec: 0.9, text: "First"),
+                TranscriptWord(startSec: 1.0, endSec: 1.5, text: "island."),
+                TranscriptWord(startSec: 3.9, endSec: 4.5, text: "Second"),
+                TranscriptWord(startSec: 4.6, endSec: 5.2, text: "island."),
+            ]
+        )
+        let remapped = SpeechCompactor.remapTurns(
+            [bridgedTurn],
+            segments: compacted.segments,
+            track: .mic,
+            needsDiarization: false
+        )
+        #expect(remapped.count == 2)
+        #expect(remapped[0].text == "First island.")
+        #expect(abs(remapped[0].startSec - 12.0) < 0.02)
+        #expect(abs(remapped[0].endSec - 13.2) < 0.02)
+        #expect(remapped[1].text == "Second island.")
+        #expect(abs(remapped[1].startSec - 30.0) < 0.02)
+        #expect(abs(remapped[1].endSec - 31.3) < 0.02)
+    }
+
+    @Test
     func privateArchiveBlocksInjectedCloudProvider() async throws {
         let fixture = TestPaths()
         defer { fixture.remove() }

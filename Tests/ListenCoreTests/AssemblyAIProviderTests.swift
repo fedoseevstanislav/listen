@@ -312,4 +312,47 @@ struct AssemblyAIProviderTests {
         #expect(calls[0].file == nil)
         #expect(calls[0].request.httpBody == wavData)
     }
+
+    @Test
+    func disablesCloudDiarizationAndUsesProvisionalRemoteTurns() async throws {
+        let uploadResponse = #"{"upload_url":"https://cdn.assemblyai.com/upload/no-diar"}"#
+        let submitResponse = #"{"id":"tx_nodiar","status":"queued"}"#
+        let completeResponse = """
+        {
+          "id": "tx_nodiar",
+          "status": "completed",
+          "speech_model_used": "assemblyai-stt-3-7",
+          "text": "First sentence here. Second after pause.",
+          "words": [
+            {"start": 0, "end": 400, "text": "First"},
+            {"start": 400, "end": 800, "text": "sentence"},
+            {"start": 800, "end": 1200, "text": "here."},
+            {"start": 4000, "end": 4400, "text": "Second"},
+            {"start": 4400, "end": 4800, "text": "after"},
+            {"start": 4800, "end": 5200, "text": "pause."}
+          ]
+        }
+        """
+        let mock = MockTransport([uploadResponse, submitResponse, completeResponse])
+        let provider = AssemblyAIProvider(
+            apiKey: "fixture-token",
+            transport: mock,
+            pollInterval: .milliseconds(1),
+            enableCloudDiarization: false
+        )
+        let pcm = Data(repeating: 1, count: 3_200)
+        let wavData = WavChunkWriter.header(dataBytes: UInt32(pcm.count)) + pcm
+        let result = try await provider.transcription(
+            wavData: wavData, track: .system, captureMode: .onlineSolo, privacyMode: false
+        )
+        let unwrapped = try #require(result)
+        #expect(unwrapped.turns.count == 2)
+        #expect(unwrapped.turns.allSatisfy { $0.speaker == "Remote" && $0.speakerSource == .trackDefault })
+        #expect(unwrapped.turns.map(\.text) == ["First sentence here.", "Second after pause."])
+
+        let calls = await mock.calls
+        let body = try #require(calls[1].request.httpBody)
+        let payload = try #require(JSONSerialization.jsonObject(with: body) as? [String: Any])
+        #expect(payload["speaker_labels"] as? Bool == false)
+    }
 }
