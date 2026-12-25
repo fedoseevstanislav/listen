@@ -256,15 +256,23 @@ struct SpeakerAttributionAndCleanupTests {
         try FileManager.default.createDirectory(at: paths.privateRoot, withIntermediateDirectories: true)
         try Data().write(to: dummyWav)
 
-        // Case 1: 1-on-1 call (dominant remote speaker >= 75%) folds a tiny 4s unmatched system glitch.
+        // Case 1: 1-on-1 call (dominant remote speaker >= 75%):
+        // - Contradictory orthogonal embedded guest (S2) is PRESERVED (zero false-positive speaker merge).
+        // - Similar embedded glitch (S3, cosine >= 0.55) and unembedded sub-2s glitch (S4, 1.5s) fold into S1.
+        // - Unembedded guests >= 2.0s (S5 at 2.0s, S6 at 4.0s) are PRESERVED.
         let oneOnOneResult = DiarizationResult(
             segments: [
                 DiarizedSegment(startSec: 0, endSec: 300, clusterLabel: "S1"),
                 DiarizedSegment(startSec: 305, endSec: 309, clusterLabel: "S2"),
+                DiarizedSegment(startSec: 312, endSec: 316, clusterLabel: "S3"),
+                DiarizedSegment(startSec: 320, endSec: 321.5, clusterLabel: "S4"),
+                DiarizedSegment(startSec: 325, endSec: 327.0, clusterLabel: "S5"),
+                DiarizedSegment(startSec: 330, endSec: 334.0, clusterLabel: "S6"),
             ],
             clusterEmbeddings: [
                 "S1": (Self.basis(0), 300),
-                "S2": (Self.basis(1), 4),
+                "S2": (Self.basis(1), 4),                       // orthogonal -> kept as S2
+                "S3": (Self.basis(0, secondary: (2, 0.5)), 4),  // cosine ~0.89 with S1 -> folds to S1
             ]
         )
         let oneOnOneResolver = HybridSpeakerResolver(
@@ -274,12 +282,26 @@ struct SpeakerAttributionAndCleanupTests {
             TranscriptTurn(turnID: "t1", startSec: 0, endSec: 300, track: .system,
                            speaker: "Remote", speakerSource: .trackDefault, text: "Main remote speaker."),
             TranscriptTurn(turnID: "t2", startSec: 305, endSec: 309, track: .system,
+                           speaker: "Remote", speakerSource: .trackDefault, text: "Brief guest interruption."),
+            TranscriptTurn(turnID: "t3", startSec: 312, endSec: 316, track: .system,
+                           speaker: "Remote", speakerSource: .trackDefault, text: "Same speaker glitch."),
+            TranscriptTurn(turnID: "t4", startSec: 320, endSec: 321.5, track: .system,
                            speaker: "Remote", speakerSource: .trackDefault, text: "Brief laugh."),
+            TranscriptTurn(turnID: "t5", startSec: 325, endSec: 327.0, track: .system,
+                           speaker: "Remote", speakerSource: .trackDefault, text: "Two-second unembedded guest."),
+            TranscriptTurn(turnID: "t6", startSec: 330, endSec: 334.0, track: .system,
+                           speaker: "Remote", speakerSource: .trackDefault, text: "Four-second unembedded guest."),
         ]
         let oneOnOneResolved = try await oneOnOneResolver.resolve(
             mode: .onlineSolo, tracks: [.system: dummyWav], turns: oneOnOneTurns
         )
-        #expect(Set(oneOnOneResolved.turns.map(\.speakerCluster)) == ["system:cluster:S1"])
+        let oneOnOneByID = Dictionary(uniqueKeysWithValues: oneOnOneResolved.turns.map { ($0.turnID, $0.speakerCluster) })
+        #expect(oneOnOneByID["t1"] == "system:cluster:S1")
+        #expect(oneOnOneByID["t2"] == "system:cluster:S2")
+        #expect(oneOnOneByID["t3"] == "system:cluster:S1")
+        #expect(oneOnOneByID["t4"] == "system:cluster:S1")
+        #expect(oneOnOneByID["t5"] == "system:cluster:S5")
+        #expect(oneOnOneByID["t6"] == "system:cluster:S6")
 
         // Case 2: Multi-speaker call (two main remote speakers, neither >= 75%) folds a tiny high-similarity glitch
         // (>= 0.55) into its matching speaker, while keeping a distinct low-similarity guest untouched.

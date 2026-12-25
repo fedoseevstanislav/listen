@@ -566,5 +566,28 @@ struct TranscriptFlowTests {
         )
         let untimedNegationResult = TranscriptParagraph.coalescing([untimedEmbedSys, untimedNegationMic])
         #expect(untimedNegationResult.first { $0.id == "mic-neg-untimed" }?.text == "We shouldn't ship this release today.")
+
+        // 12. Reordered untimed tokens and genuine >=35-word blocks reusing a small vocabulary are preserved.
+        let shortSys = TranscriptTurn(
+            turnID: "sys-u-short", startSec: 150.0, endSec: 154.0, track: .system,
+            speaker: "Alex", speakerSource: .voiceprint,
+            text: "We should ship today."
+        )
+        let reorderedMic = TranscriptTurn(
+            turnID: "mic-u-reordered", startSec: 150.1, endSec: 154.1, track: .mic,
+            speaker: "Me", speakerSource: .trackDefault,
+            text: "Today ship should we."
+        )
+        let reorderedResult = TranscriptParagraph.coalescing([shortSys, reorderedMic])
+        #expect(reorderedResult.contains { $0.id == "mic-u-reordered" })
+
+        let repeatedLongText = Array(repeating: "Today we should ship", count: 9).joined(separator: " ") + "."
+        let repeatedLongMic = TranscriptTurn(
+            turnID: "mic-u-long", startSec: 150.1, endSec: 154.1, track: .mic,
+            speaker: "Me", speakerSource: .trackDefault,
+            text: repeatedLongText
+        )
+        let repeatedLongResult = TranscriptParagraph.coalescing([shortSys, repeatedLongMic])
+        #expect(repeatedLongResult.first { $0.id == "mic-u-long" }?.text == repeatedLongText)
     }
 }

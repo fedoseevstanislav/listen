@@ -170,12 +170,12 @@ public final class WavChunkWriter {
 }
 
 /// A fixed prefix of the append-only PCM, bounded by the writer's published WAV header.
-struct FlushedWAV {
-    static let bytesPerSecond = WavChunkWriter.sampleRate * 2
-    let byteCount: Int
+public struct FlushedWAV: Sendable {
+    public static let bytesPerSecond = WavChunkWriter.sampleRate * 2
+    public let byteCount: Int
     private let handle: FileHandle
 
-    init?(_ url: URL) throws {
+    public init?(_ url: URL) throws {
         let descriptor: Int32
         do { descriptor = try DurableFile.openJournal(url) }
         catch let error as POSIXError where error.code == .ENOENT { return nil }
@@ -192,7 +192,7 @@ struct FlushedWAV {
     }
 
     /// Reads `[fromSec, toSec)` directly from the flushed 16 kHz mono Int16 PCM stream into `[-1, 1]` floats.
-    func readSamples(fromSec: Double, toSec: Double) throws -> [Float] {
+    public func readSamples(fromSec: Double, toSec: Double) throws -> [Float] {
         let clampedStart = max(0, fromSec)
         let clampedEnd = max(clampedStart, toSec)
         let startByte = min(byteCount, Int((clampedStart * Double(Self.bytesPerSecond)).rounded(.down)) & ~1)

@@ -280,4 +280,36 @@ struct AssemblyAIProviderTests {
         let input = [Float](repeating: 0, count: 320) + [Float](repeating: 0.05, count: 320) + [0]
         #expect(EnergyVAD().detect(in: input) == [false, true, false])
     }
+
+    @Test
+    func uploadsCloudWAVInMemoryWithoutTempFileWrites() async throws {
+        let uploadResponse = #"{"upload_url":"https://cdn.assemblyai.com/upload/in-memory"}"#
+        let submitResponse = #"{"id":"tx_mem","status":"queued"}"#
+        let completeResponse = """
+        {
+          "id": "tx_mem",
+          "status": "completed",
+          "speech_model_used": "assemblyai-stt-3-7",
+          "text": "Hello from memory.",
+          "words": [
+            {"start": 0, "end": 400, "text": "Hello"},
+            {"start": 400, "end": 700, "text": "from"},
+            {"start": 700, "end": 1100, "text": "memory."}
+          ]
+        }
+        """
+        let mock = MockTransport([uploadResponse, submitResponse, completeResponse])
+        let provider = AssemblyAIProvider(apiKey: "fixture-token", transport: mock, pollInterval: .milliseconds(1))
+        let pcm = Data(repeating: 1, count: 3_200)
+        let wavData = WavChunkWriter.header(dataBytes: UInt32(pcm.count)) + pcm
+        let result = try await provider.transcription(
+            wavData: wavData, track: .mic, captureMode: .onlineSolo, privacyMode: false
+        )
+        let unwrapped = try #require(result)
+        #expect(unwrapped.turns.map(\.text) == ["Hello from memory."])
+        let calls = await mock.calls
+        #expect(calls.count == 3)
+        #expect(calls[0].file == nil)
+        #expect(calls[0].request.httpBody == wavData)
+    }
 }

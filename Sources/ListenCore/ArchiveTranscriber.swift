@@ -191,6 +191,14 @@ public actor ArchiveTranscriber {
                privacyMode: meeting.privacyMode
            ) {
             result = direct
+        } else if dispatcher.isCloud,
+                  let direct = try await dispatcher.transcribe(
+                      wavData: WavChunkWriter.header(dataBytes: UInt32(pcm.count)) + pcm,
+                      track: track,
+                      captureMode: meeting.captureMode,
+                      privacyMode: meeting.privacyMode
+                  ) {
+            result = direct
         } else {
             let url = directory.appendingPathComponent(".stt-\(UUID().uuidString).wav")
             defer { try? FileManager.default.removeItem(at: url) }

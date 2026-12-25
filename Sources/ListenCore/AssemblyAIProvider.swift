@@ -82,11 +82,35 @@ public struct AssemblyAIProvider: STTProvider {
         var upload = request("upload", method: "POST")
         upload.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         let uploaded: UploadResponse = try await send(upload, uploading: wavURL)
+        let fallbackDuration = { Double((try? FlushedWAV(wavURL))?.byteCount ?? 0) / Double(FlushedWAV.bytesPerSecond) }
+        return try await submitAndPoll(uploadURL: uploaded.upload_url, wavURLForVoiceprints: wavURL,
+                                       fallbackDuration: fallbackDuration, track: track, captureMode: captureMode)
+    }
 
+    public func transcription(wavData: Data, track: AudioTrack, captureMode: CaptureMode,
+                              privacyMode: Bool) async throws -> STTResult? {
+        // Fall back to file-based flow when a caller relies on file-backed voiceprint matching.
+        guard voiceprints == nil else { return nil }
+        try PrivacyGuard.assertCloudAllowed(privacyMode: privacyMode)
+        guard captureMode.permits(track) else { throw STTError.unsupportedTrack }
+        try Task.checkCancellation()
+
+        var upload = request("upload", method: "POST")
+        upload.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        upload.httpBody = wavData
+        let uploaded: UploadResponse = try await send(upload)
+        let pcmBytes = max(0, wavData.count - WavChunkWriter.headerByteCount)
+        let fallbackDuration = { Double(pcmBytes) / Double(FlushedWAV.bytesPerSecond) }
+        return try await submitAndPoll(uploadURL: uploaded.upload_url, wavURLForVoiceprints: nil,
+                                       fallbackDuration: fallbackDuration, track: track, captureMode: captureMode)
+    }
+
+    private func submitAndPoll(uploadURL: String, wavURLForVoiceprints: URL?, fallbackDuration: () -> Double,
+                               track: AudioTrack, captureMode: CaptureMode) async throws -> STTResult {
         var submit = request("transcript", method: "POST")
         submit.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let diarize = captureMode.needsDiarization(on: track)
-        submit.httpBody = try JSONEncoder().encode(Submission(audio_url: uploaded.upload_url, speech_models: [id],
+        submit.httpBody = try JSONEncoder().encode(Submission(audio_url: uploadURL, speech_models: [id],
             keyterms_prompt: keytermsPrompt.isEmpty ? nil : keytermsPrompt, speaker_labels: diarize,
             language_detection: languageCodes.isEmpty ? true : nil,
             language_codes: languageCodes.isEmpty ? nil : languageCodes))
@@ -140,16 +164,15 @@ public struct AssemblyAIProvider: STTProvider {
             )
             let verifiedWords = !words.isEmpty && reconstructed == normalizedTranscription ? words : nil
             if !transcription.isEmpty {
-                let end = words.last?.endSec ?? result.audio_duration
-                    ?? Double((try? FlushedWAV(wavURL))?.byteCount ?? 0) / Double(FlushedWAV.bytesPerSecond)
+                let end = words.last?.endSec ?? result.audio_duration ?? fallbackDuration()
                 turns = [TranscriptTurn(startSec: words.first?.startSec ?? 0, endSec: end, track: track,
                                         speaker: "Me", speakerSource: .trackDefault,
                                         text: normalizedTranscription,
                                         words: verifiedWords)]
             }
         }
-        if diarize, let voiceprints {
-            let matched = try await voiceprints.match(wavURL: wavURL, turns: turns)
+        if diarize, let voiceprints, let wavURLForVoiceprints {
+            let matched = try await voiceprints.match(wavURL: wavURLForVoiceprints, turns: turns)
             return STTResult(turns: matched, speechModelUsed: result.speech_model_used)
         }
         return STTResult(turns: turns, speechModelUsed: result.speech_model_used)

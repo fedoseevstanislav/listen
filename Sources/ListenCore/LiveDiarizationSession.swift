@@ -101,6 +101,30 @@ public struct LiveDiarizationSession: Sendable {
         processedSec = start
     }
 
+    /// Plans contiguous, non-overlapping commit windows (each prefixed with `overlapSec` lookback)
+    /// covering `[0, durationSec]` for bounded-RAM chunked final diarization of long archives.
+    public static func planChunkedArchiveWindows(
+        durationSec: Double,
+        windowSec: Double = 180.0,
+        overlapSec: Double = 10.0
+    ) -> [LiveDiarizationWindow] {
+        guard durationSec > 0, windowSec > overlapSec, overlapSec >= 0 else { return [] }
+        var windows: [LiveDiarizationWindow] = []
+        var commitFrom = 0.0
+        while commitFrom < durationSec {
+            let windowStart = max(0.0, commitFrom - overlapSec)
+            let windowEnd = min(durationSec, windowStart + windowSec)
+            guard windowEnd > commitFrom else { break }
+            windows.append(LiveDiarizationWindow(
+                windowStartSec: windowStart,
+                commitFromSec: commitFrom,
+                windowEndSec: windowEnd
+            ))
+            commitFrom = windowEnd
+        }
+        return windows
+    }
+
     /// Returns the next bounded audio window to diarize, or `nil` if no new chunk is due yet.
     /// `hasPendingAudio` is true when unresolved turns exist beyond `processedSec` even if
     /// we are waiting for enough new audio to batch a chunk.

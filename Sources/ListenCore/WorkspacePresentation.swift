@@ -149,3 +149,58 @@ public enum SpeakerPickerFilter {
         return !people.contains { VoiceprintStore.nameKey($0.displayName) == key }
     }
 }
+
+/// Pure LRU eviction policy for keeping open `MeetingDocument` caches bounded in RAM.
+public enum DocumentCachePolicy {
+    public static let maxCachedDocuments = 5
+
+    public static func touch(_ id: MeetingID, in accessOrder: inout [MeetingID]) {
+        accessOrder.removeAll { $0 == id }
+        accessOrder.append(id)
+    }
+
+    public static func evictableIDs(
+        accessOrder: [MeetingID],
+        cachedIDs: Set<MeetingID>,
+        pinnedIDs: Set<MeetingID>,
+        maxCount: Int = maxCachedDocuments
+    ) -> [MeetingID] {
+        let cap = max(1, maxCount)
+        guard cachedIDs.count > cap else { return [] }
+        var remaining = cachedIDs.count
+        var ordered = accessOrder.filter { cachedIDs.contains($0) }
+        let tracked = Set(ordered)
+        for id in cachedIDs where !tracked.contains(id) {
+            ordered.insert(id, at: 0)
+        }
+        var toEvict: [MeetingID] = []
+        for id in ordered where remaining > cap {
+            guard !pinnedIDs.contains(id) else { continue }
+            toEvict.append(id)
+            remaining -= 1
+        }
+        return toEvict
+    }
+}
+
+/// Pure freshness decision for enhancement checkpoints when transcript formatting suspends off-main.
+public enum EnhancementTranscriptFreshness {
+    public enum Decision: Equatable, Sendable {
+        case accept
+        case restart
+        case rejectStale
+    }
+
+    public static func evaluate(
+        startedTranscript: String,
+        latestTranscript: String,
+        generationBeforeFormat: UInt64,
+        generationAfterFormat: UInt64,
+        attempt: Int,
+        maxRestarts: Int
+    ) -> Decision {
+        let isFresh = latestTranscript == startedTranscript && generationAfterFormat == generationBeforeFormat
+        if isFresh { return .accept }
+        return attempt < maxRestarts ? .restart : .rejectStale
+    }
+}
