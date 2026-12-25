@@ -656,6 +656,22 @@ struct ArchiveTranscriberTests {
             baseOffsetBytes: 0
         ))
         #expect(safeCompacted.pcm.count == shortPCM.count)
+
+        // 4) Non-zero startIndex Data slice requiring trimming copies the exact expected bytes without trapping.
+        let prefixBytes = 128
+        let paddedData = Data(repeating: 0x55, count: prefixBytes) + pcm
+        let slicedPCM = paddedData[prefixBytes..<paddedData.count]
+        #expect(slicedPCM.startIndex == prefixBytes)
+        let slicedCompacted = try #require(SpeechCompactor.compact(
+            pcm: slicedPCM,
+            energies: energies,
+            frameCount: energies.count,
+            threshold: threshold,
+            cut: slicedPCM.count,
+            baseOffsetBytes: 0
+        ))
+        #expect(slicedCompacted.segments == compacted.segments)
+        #expect(slicedCompacted.pcm == compacted.pcm)
     }
 
     @Test
@@ -673,6 +689,40 @@ struct ArchiveTranscriberTests {
         let endAtBoundary = SpeechCompactor.remapTimestamp(1.7, segments: segments, isEnd: true)
         #expect(endAtBoundary.segmentIndex == 1)
         #expect(abs(endAtBoundary.time - 10.9) < 0.000_001)
+
+        // Zero-duration word and wordless turns right at interior splice 1.7 must preserve [30.0, 30.0].
+        let zeroWordTurn = TranscriptTurn(
+            turnID: "zero-word",
+            startSec: 1.7,
+            endSec: 1.7,
+            track: .mic,
+            speaker: "Me",
+            speakerSource: .trackDefault,
+            text: "Ping",
+            words: [TranscriptWord(startSec: 1.7, endSec: 1.7, text: "Ping")]
+        )
+        let zeroWordlessTurn = TranscriptTurn(
+            turnID: "zero-wordless",
+            startSec: 1.7,
+            endSec: 1.7,
+            track: .mic,
+            speaker: "Me",
+            speakerSource: .trackDefault,
+            text: "Pong",
+            words: nil
+        )
+        let remappedZero = SpeechCompactor.remapTurns(
+            [zeroWordTurn, zeroWordlessTurn],
+            segments: segments,
+            track: .mic,
+            needsDiarization: false
+        )
+        #expect(remappedZero.count == 2)
+        #expect(abs(remappedZero[0].startSec - 30.0) < 0.000_001)
+        #expect(abs(remappedZero[0].endSec - 30.0) < 0.000_001)
+        #expect(abs(try #require(remappedZero[0].words?.first).endSec - 30.0) < 0.000_001)
+        #expect(abs(remappedZero[1].startSec - 30.0) < 0.000_001)
+        #expect(abs(remappedZero[1].endSec - 30.0) < 0.000_001)
 
         // Two-token wordless turn overlapping [0.1s, 0.9s, 5.0s] must prioritize the dominant segments (1 and 2) in order.
         let sparseWordless = TranscriptTurn(
