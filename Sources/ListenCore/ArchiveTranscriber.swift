@@ -8,12 +8,17 @@ public actor ArchiveTranscriber {
     private let store: MeetingStore
     private let dictionary: PersonalDictionary
     private var offsets: [AudioTrack: Int] = [:]
-    private var tailAnchors: [AudioTrack: Int] = [:]
-    private var pendingCloud: [AudioTrack: (end: Int, result: STTResult)] = [:]
+    private var lastDeferredBytes: [AudioTrack: Int] = [:]
+    private var pendingCommit: [AudioTrack: (end: Int, result: STTResult)] = [:]
     private static let bytesPerSecond = FlushedWAV.bytesPerSecond
-    private static let tailBytes = 24 * bytesPerSecond
-    private static let minimumLocalAdvance = 4 * bytesPerSecond
-    private static let localWindowBytes = tailBytes + 8 * bytesPerSecond
+    private static let localMinReadySeconds = 12
+    private static let localMaxChunkSeconds = 30
+    private static let localValleyTrailingSeconds = 8
+    private static let localMinValleyStartSeconds = 4
+    private static let cloudMinReadySeconds = 22
+    private static let cloudMaxChunkSeconds = 40
+    private static let cloudValleyTrailingSeconds = 10
+    private static let cloudMinValleyStartSeconds = 8
 
     public init(paths: StoragePaths, meeting: MeetingManifest, dispatcher: STTDispatcher, store: MeetingStore,
                 initialOffsets: [AudioTrack: Int] = [:], dictionary: PersonalDictionary = PersonalDictionary()) {
@@ -23,7 +28,6 @@ public actor ArchiveTranscriber {
         self.store = store
         self.dictionary = dictionary
         offsets = initialOffsets
-        tailAnchors = initialOffsets
     }
 
     public func updateCaptureMode(_ captureMode: CaptureMode) {
@@ -37,17 +41,13 @@ public actor ArchiveTranscriber {
         for (track, filename) in [(AudioTrack.mic, WavChunkWriter.Track.mic), (.system, .system)]
             where meeting.captureMode.permits(track) {
             try Task.checkCancellation()
-            if let pending = pendingCloud[track] {
+            if let pending = pendingCommit[track] {
                 let saved = try await save(pending.result, track: track, end: pending.end)
                 if !final { turns += saved }
             }
             guard let wav = try FlushedWAV(directory.appendingPathComponent(filename.rawValue)) else { continue }
             repeat {
-                let pass = if dispatcher.isCloud {
-                    try await transcribeCloud(wav, track: track, directory: directory, final: final)
-                } else {
-                    try await transcribeLocal(wav, track: track, directory: directory, final: final)
-                }
+                let pass = try await transcribeChunk(wav, track: track, directory: directory, final: final)
                 guard let pass else { break }
                 if !final { turns += pass }
             } while final && offsets[track, default: 0] < wav.byteCount
@@ -56,13 +56,23 @@ public actor ArchiveTranscriber {
         return turns.sorted { $0.startSec < $1.startSec }
     }
 
-    private func transcribeCloud(_ wav: FlushedWAV, track: AudioTrack, directory: URL,
+    /// Single-pass silence-valley chunking shared by cloud and local engines: waits for a natural pause
+    /// (`12..30 s` local, `22..40 s` cloud), compacts interior silence runs, and transcribes each chunk once.
+    private func transcribeChunk(_ wav: FlushedWAV, track: AudioTrack, directory: URL,
                                  final: Bool) async throws -> [TranscriptTurn]? {
+        let isCloud = dispatcher.isCloud
+        let minReadyBytes = (isCloud ? Self.cloudMinReadySeconds : Self.localMinReadySeconds) * Self.bytesPerSecond
+        let limit = (isCloud ? Self.cloudMaxChunkSeconds : Self.localMaxChunkSeconds) * Self.bytesPerSecond
+        let trailingSeconds = isCloud ? Self.cloudValleyTrailingSeconds : Self.localValleyTrailingSeconds
+        let minValleyStartSeconds = isCloud ? Self.cloudMinValleyStartSeconds : Self.localMinValleyStartSeconds
+
         let offset = offsets[track, default: 0]
         let available = wav.byteCount - offset
-        let limit = 40 * Self.bytesPerSecond
         let count = min(available, limit)
-        guard count >= (final ? 2 : 22 * Self.bytesPerSecond) else { return nil }
+        guard count >= (final ? 2 : minReadyBytes) else { return nil }
+        // Avoid re-reading PCM and recomputing frame energies when no new audio has been flushed since
+        // the last deferred silence-valley scan.
+        if !final, lastDeferredBytes[track] == wav.byteCount { return nil }
         let pcm = try wav.read(from: offset, count: count)
         let vad = EnergyVAD()
         let energies = vad.frameEnergies(in: pcm)
@@ -71,12 +81,18 @@ public actor ArchiveTranscriber {
         let cut: Int
         if final && available <= limit {
             cut = count
-        } else if let valley = Self.silenceValley(in: energies), valley.energy <= threshold {
+        } else if let valley = Self.silenceValley(in: energies, trailingSeconds: trailingSeconds,
+                                                  minStartSeconds: minValleyStartSeconds),
+                  valley.energy <= threshold {
             cut = valley.offset
         } else {
-            guard available >= limit else { return nil }
+            guard available >= limit else {
+                lastDeferredBytes[track] = wav.byteCount
+                return nil
+            }
             cut = count
         }
+        lastDeferredBytes[track] = nil
         let end = offset + cut
         let frameCount = (cut + bytesPerFrame - 1) / bytesPerFrame
         guard let compacted = SpeechCompactor.compact(
@@ -91,19 +107,21 @@ public actor ArchiveTranscriber {
             return []
         }
         try Task.checkCancellation()
-        // Finish an in-flight upload when Stop cancels the recording loop.
+        // Finish an in-flight transcription when Stop cancels the recording loop so work is not discarded.
         let result = try await Task {
             try await transcribe(compacted.pcm, segments: compacted.segments, track: track, directory: directory)
         }.value
         let committed = STTResult(turns: result.turns.map { $0.withID($0.turnID, isFinal: true) },
                                   speechModelUsed: result.speechModelUsed)
-        pendingCloud[track] = (end, committed)
+        pendingCommit[track] = (end, committed)
         return try await save(committed, track: track, end: end)
     }
 
-    private static func silenceValley(in energies: [Double]) -> (offset: Int, energy: Double)? {
+    private static func silenceValley(in energies: [Double], trailingSeconds: Int,
+                                      minStartSeconds: Int) -> (offset: Int, energy: Double)? {
         let bytesPerFrame = EnergyVAD.frameSamples * 2
-        let first = max(8 * bytesPerSecond / bytesPerFrame, energies.count - 10 * bytesPerSecond / bytesPerFrame)
+        let first = max(minStartSeconds * bytesPerSecond / bytesPerFrame,
+                        energies.count - trailingSeconds * bytesPerSecond / bytesPerFrame)
         let last = energies.count - 3
         guard first <= last else { return nil }
         var best = first...first
@@ -124,74 +142,14 @@ public actor ArchiveTranscriber {
         return ((best.lowerBound + best.upperBound + 1) / 2 * bytesPerFrame, floor)
     }
 
-    private func transcribeLocal(_ wav: FlushedWAV, track: AudioTrack, directory: URL,
-                                 final: Bool) async throws -> [TranscriptTurn]? {
-        let anchor = tailAnchors[track, default: 0]
-        let end = min(wav.byteCount, anchor + Self.localWindowBytes)
-        guard end - offsets[track, default: 0] >= (final ? 2 : Self.minimumLocalAdvance) else { return nil }
-        let pcm = try wav.read(from: anchor, count: end - anchor)
-        let vad = EnergyVAD()
-        let result = if vad.containsSpeech(in: pcm) {
-            try await transcribe(pcm, from: anchor, track: track, directory: directory)
-        } else {
-            STTResult(turns: [])
-        }
-        try Task.checkCancellation()
-        let finish = final && end == wav.byteCount
-        let cutoff = max(anchor, end - Self.tailBytes)
-        let boundary = Double(cutoff) / Double(Self.bytesPerSecond)
-        var revised: [TranscriptTurn] = []
-        var nextAnchor = finish ? end : cutoff
-        for turn in result.turns {
-            if finish || turn.endSec <= boundary {
-                revised.append(turn.withID(turn.turnID, isFinal: true))
-                continue
-            }
-            if let words = turn.words, let split = words.firstIndex(where: { $0.endSec > boundary }), split > 0 {
-                revised.append(turn.slice(words: Array(words[..<split]), id: turn.turnID))
-                let tailID = turn.turnID + ":tail"
-                revised.append(turn.slice(words: Array(words[split...]), id: tailID).withID(tailID, isFinal: false))
-                nextAnchor = min(nextAnchor, Self.byteOffset(words[split].startSec))
-            } else {
-                revised.append(turn.withID(turn.turnID, isFinal: false))
-                nextAnchor = min(nextAnchor, Self.byteOffset(turn.startSec))
-            }
-        }
-        // An untimed result can cover the whole input. Commit that window before reading more audio.
-        if !finish && end - anchor == Self.localWindowBytes && nextAnchor - anchor < Self.minimumLocalAdvance {
-            revised = revised.map { $0.withID($0.turnID, isFinal: true) }
-            nextAnchor = end
-        }
-        return try await save(STTResult(turns: revised, speechModelUsed: result.speechModelUsed),
-                              track: track, end: end, anchor: max(anchor, nextAnchor))
-    }
-
-    private static func byteOffset(_ seconds: Double) -> Int {
-        Int((seconds * Double(WavChunkWriter.sampleRate)).rounded()) * 2
-    }
-
-    private func save(_ result: STTResult, track: AudioTrack, end: Int, anchor: Int? = nil) async throws
-        -> [TranscriptTurn] {
+    private func save(_ result: STTResult, track: AudioTrack, end: Int) async throws -> [TranscriptTurn] {
         try await store.recordSpeechModel(result.speechModelUsed, for: meeting.meetingID)
         let saved = try await store.replaceLiveTurns(result.turns, on: track, in: meeting.meetingID, dictionary: dictionary)
         // The journal is durable now. Advance even if publishing the derived manifest failed.
         offsets[track] = end
-        tailAnchors[track] = anchor
-        pendingCloud[track] = nil
+        pendingCommit[track] = nil
         if let error = saved.manifestError { throw error }
         return saved.turns
-    }
-
-    private func transcribe(
-        _ pcm: Data,
-        from offset: Int,
-        track: AudioTrack,
-        directory: URL
-    ) async throws -> STTResult {
-        let startSec = Double(offset) / Double(Self.bytesPerSecond)
-        let durationSec = Double(pcm.count) / Double(Self.bytesPerSecond)
-        let segment = SpeechCompactor.Segment(compactStartSec: 0, originalStartSec: startSec, durationSec: durationSec)
-        return try await transcribe(pcm, segments: [segment], track: track, directory: directory)
     }
 
     private func transcribe(

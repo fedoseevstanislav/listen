@@ -94,7 +94,7 @@ public actor VoiceprintStore {
     public static let modelID = "wespeaker-256"
     public static let dim = 256
     public static let minSpeechDuration = 2.0
-    public static let defaultMatchThreshold = 0.58
+    public static let defaultMatchThreshold = 0.62
     public static let defaultMatchMargin: Float = 0.07
     public static let thresholdRange = 0.35...0.75
     public static let maxDiverseSamplesPerProfile = 6

@@ -8,13 +8,13 @@ public struct FluidAudioParakeetProvider: STTProvider {
     public let isCloud = false
 
     private let manager: AsrManager
-    private let vad: FluidAudioVAD
+    private let vad: FluidAudioVAD?
     private let voiceprints: (any SpeakerVoiceprintMatching)?
     private let diarizeChunks: Bool
     private let cachedModelsOnly: Bool
 
     public init(voiceprints: (any SpeakerVoiceprintMatching)? = nil, diarizeChunks: Bool = true,
-                cachedModelsOnly: Bool = false) async throws {
+                cachedModelsOnly: Bool = false, skipVAD: Bool = false) async throws {
         self.diarizeChunks = diarizeChunks
         self.cachedModelsOnly = cachedModelsOnly
         let configuration = MLModelConfiguration()
@@ -32,7 +32,7 @@ public struct FluidAudioParakeetProvider: STTProvider {
         try await manager.loadModels(models)
         try Task.checkCancellation()
         self.manager = manager
-        self.vad = try await FluidAudioVAD(cachedModelsOnly: cachedModelsOnly)
+        self.vad = skipVAD ? nil : try await FluidAudioVAD(cachedModelsOnly: cachedModelsOnly)
         self.voiceprints = voiceprints
     }
 
@@ -55,7 +55,9 @@ public struct FluidAudioParakeetProvider: STTProvider {
     private func transcribeSamples(_ samples: [Float], wavURL: URL?, track: AudioTrack,
                                    captureMode: CaptureMode) async throws -> [TranscriptTurn] {
         guard !samples.isEmpty else { return [] }
-        guard try await vad.detect(in: samples).contains(true) else { return [] }
+        if let vad {
+            guard try await vad.detect(in: samples).contains(true) else { return [] }
+        }
         var decoder = try TdtDecoderState(decoderLayers: AsrModelVersion.ultra.decoderLayers)
         let input = samples.count >= 4_800 ? samples : samples + [Float](repeating: 0, count: 4_800 - samples.count)
         let result = try await manager.transcribe(input, decoderState: &decoder)

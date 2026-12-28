@@ -139,13 +139,13 @@ struct VoiceprintStoreTests {
         defer { fixture.remove() }
         let store = try VoiceprintStore(paths: fixture.make())
         let speaker = try await store.createProfile(displayName: "Speaker")
-        #expect(VoiceprintStore.defaultMatchThreshold == 0.58)
+        #expect(VoiceprintStore.defaultMatchThreshold == 0.62)
         try await store.enrollSample(profileID: speaker.id, vector: vector(1), durationSec: 2)
-        let belowThreshold: Float = 0.57
+        let belowThreshold: Float = 0.61
         let probe = vector(belowThreshold, (1 - belowThreshold * belowThreshold).squareRoot())
         #expect(try await store.match(vector: probe, durationSec: 3) == nil)
         #expect(try await store.match(vector: probe, durationSec: 3, attendeeHints: [speaker.displayName]) == nil)
-        #expect(try await store.match(vector: probe, durationSec: 3, threshold: 0.56) != nil)
+        #expect(try await store.match(vector: probe, durationSec: 3, threshold: 0.60) != nil)
         let second = try await store.enrollSample(profileID: speaker.id, vector: vector(0, 1), durationSec: 3)
         try await store.enrollSample(profileID: speaker.id, vector: vector(0, 0, 1), modelID: "other-model", durationSec: 3)
         let match = try #require(try await store.match(vector: probe, durationSec: 3))
@@ -166,7 +166,7 @@ struct VoiceprintStoreTests {
         #expect(try await store.listProfiles().isEmpty)
     }
 
-    @Test(arguments: [Float(0.57), 0.59])
+    @Test(arguments: [Float(0.61), 0.63])
     func closeRunnerUpRequiresAnExclusiveHintForTheTopProfile(runnerUpScore: Float) async throws {
         let fixture = TestPaths()
         defer { fixture.remove() }
