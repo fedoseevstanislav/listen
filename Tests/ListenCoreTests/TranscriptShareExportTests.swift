@@ -154,4 +154,41 @@ import Testing
             )
         }
     }
+
+    @Test func scheduledRemovalDeletesSingleExportAutomaticallyWithoutTouchingOthers() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("listen-share-ttl-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let paragraph = makeParagraph(speaker: "Me", text: "Auto-clean line.", startSec: 0)
+        let firstURL = try TranscriptShareExport.writeTemporaryFile(
+            title: "First Share",
+            startedAt: Date(),
+            endedAt: nil,
+            participants: ["Me"],
+            paragraphs: [paragraph],
+            baseDirectory: root
+        )
+        let secondURL = try TranscriptShareExport.writeTemporaryFile(
+            title: "Second Share",
+            startedAt: Date(),
+            endedAt: nil,
+            participants: ["Me"],
+            paragraphs: [paragraph],
+            baseDirectory: root
+        )
+
+        let cleanup = TranscriptShareExport.scheduleTemporaryRemoval(for: firstURL, after: .milliseconds(40))
+        await cleanup.value
+
+        #expect(!FileManager.default.fileExists(atPath: firstURL.deletingLastPathComponent().path))
+        #expect(FileManager.default.fileExists(atPath: secondURL.path))
+
+        // Arbitrary paths outside ListenShare are never deleted.
+        let unrelated = root.appendingPathComponent("keep.txt")
+        try Data("keep".utf8).write(to: unrelated)
+        TranscriptShareExport.removeTemporaryEntry(for: unrelated)
+        #expect(FileManager.default.fileExists(atPath: unrelated.path))
+    }
 }

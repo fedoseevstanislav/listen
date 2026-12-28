@@ -97,20 +97,54 @@ public enum TranscriptShareExport: Sendable {
         keeping protectedName: String? = nil,
         now: Date = Date()
     ) {
-        let shareRoot = baseDirectory.appendingPathComponent(temporaryFolderName, isDirectory: true)
+        let shareRoot = canonicalBaseDirectory(baseDirectory)
+            .appendingPathComponent(temporaryFolderName, isDirectory: true)
         pruneTemporaryFiles(in: shareRoot, keeping: protectedName, now: now)
     }
 
     public static func removeTemporaryEntry(for fileURL: URL) {
         let bundleDir = fileURL.deletingLastPathComponent()
-        guard bundleDir.deletingLastPathComponent().lastPathComponent == temporaryFolderName else { return }
-        try? DurableFile.removeDirectory(at: bundleDir)
+        let shareRoot = bundleDir.deletingLastPathComponent()
+        guard shareRoot.lastPathComponent == temporaryFolderName else { return }
+        let canonicalBundle = canonicalBaseDirectory(shareRoot.deletingLastPathComponent())
+            .appendingPathComponent(temporaryFolderName, isDirectory: true)
+            .appendingPathComponent(bundleDir.lastPathComponent, isDirectory: true)
+        try? DurableFile.removeDirectory(at: canonicalBundle)
+    }
+
+    @discardableResult
+    public static func scheduleTemporaryRemoval(
+        for fileURL: URL,
+        after delay: Duration = .seconds(maxFileAgeSec)
+    ) -> Task<Void, Never> {
+        Task.detached(priority: .background) {
+            do {
+                try await Task.sleep(for: delay)
+            } catch {
+                return
+            }
+            removeTemporaryEntry(for: fileURL)
+        }
     }
 
     // MARK: - Helpers
 
+    private static func canonicalBaseDirectory(_ url: URL) -> URL {
+        if let resolved = url.path.withCString({ realpath($0, nil) }) {
+            defer { free(resolved) }
+            return URL(fileURLWithPath: String(cString: resolved), isDirectory: true)
+        }
+        return url
+    }
+
     private static func ensureShareRoot(in baseDirectory: URL) throws -> URL {
-        let shareRoot = baseDirectory.appendingPathComponent(temporaryFolderName, isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: baseDirectory,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        let resolvedBase = canonicalBaseDirectory(baseDirectory)
+        let shareRoot = resolvedBase.appendingPathComponent(temporaryFolderName, isDirectory: true)
         var info = stat()
         if lstat(shareRoot.path, &info) == 0 {
             if info.st_mode & S_IFMT == S_IFLNK { throw POSIXError(.ELOOP) }
@@ -122,11 +156,6 @@ public enum TranscriptShareExport: Sendable {
         }
         let err = DurableFile.error()
         guard err.code == .ENOENT else { throw err }
-        try FileManager.default.createDirectory(
-            at: baseDirectory,
-            withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700]
-        )
         if mkdir(shareRoot.path, 0o700) != 0 {
             let mkdirErr = DurableFile.error()
             guard mkdirErr.code == .EEXIST else { throw mkdirErr }

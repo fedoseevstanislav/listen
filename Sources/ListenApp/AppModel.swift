@@ -788,6 +788,7 @@ final class AppModel: ObservableObject {
             }
             do { try AudioArchiveSweeper.sweepOrphanedTempAudio(in: initial) }
             catch { self.error = "Listen could not remove leftover dictation audio." }
+            Task.detached(priority: .utility) { TranscriptShareExport.pruneTemporaryFiles() }
             await configureStorage(initial)
         } catch {
             self.error = "Listen could not open its meeting storage."
@@ -2311,6 +2312,7 @@ final class AppModel: ObservableObject {
             config.activates = true
             do {
                 _ = try await NSWorkspace.shared.open([fileURL], withApplicationAt: telegramURL, configuration: config)
+                TranscriptShareExport.scheduleTemporaryRemoval(for: fileURL)
                 document.sharedTranscriptToTelegram = true
                 Task { @MainActor in
                     try? await Task.sleep(for: .milliseconds(1_500))
