@@ -1404,6 +1404,10 @@ struct WorkspaceView: View {
                 .disabled(document.notes.isEmpty)
             Button("Copy Transcript", systemImage: "text.quote") { model.copyTranscript(in: document) }
                 .disabled(document.paragraphs.isEmpty)
+            Button("Share Transcript to Telegram", systemImage: "paperplane") {
+                model.shareTranscriptToTelegram(in: document)
+            }
+            .disabled(document.paragraphs.isEmpty || document.sharingTranscriptToTelegram)
             revealInFinderButton(for: document.manifest)
             Divider()
             Button("Delete Meeting…", systemImage: "trash", role: .destructive) {

@@ -60,6 +60,12 @@ struct ListenApp: App {
                 }
                 .keyboardShortcut("c", modifiers: [.command, .option])
                 .disabled(model.currentDocument.map { $0.paragraphs.isEmpty || $0.copiedTranscript } ?? true)
+
+                Button("Share Transcript to Telegram") {
+                    if let document = model.currentDocument { model.shareTranscriptToTelegram(in: document) }
+                }
+                .keyboardShortcut("t", modifiers: [.command, .option])
+                .disabled(model.currentDocument.map { $0.paragraphs.isEmpty || $0.sharingTranscriptToTelegram } ?? true)
             }
             CommandGroup(after: .toolbar) {
                 Button(model.showInspector ? "Hide Inspector" : "Show Inspector", action: model.toggleInspector)
