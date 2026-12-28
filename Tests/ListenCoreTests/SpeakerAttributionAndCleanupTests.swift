@@ -412,5 +412,48 @@ struct SpeakerAttributionAndCleanupTests {
         let guestByID = Dictionary(uniqueKeysWithValues: guestResolved.turns.map { ($0.turnID, $0.speakerCluster) })
         #expect(guestByID["g1"] == "system:cluster:S1")
         #expect(guestByID["g2b"] == "system:cluster:S3")
+
+        // Mixed-cluster safety: when a 4-turn backchannel cluster coexists with an unembedded 1.5 s
+        // substantive guest ("Cancel the contract"), the backchannel cluster folds into S1 while the
+        // substantive unembedded guest is PRESERVED (never unconditionally folded).
+        let mixedResult = DiarizationResult(
+            segments: [
+                DiarizedSegment(startSec: 0, endSec: 800, clusterLabel: "S1"),
+                DiarizedSegment(startSec: 810, endSec: 811.5, clusterLabel: "S2"),
+                DiarizedSegment(startSec: 820, endSec: 822.0, clusterLabel: "S2"),
+                DiarizedSegment(startSec: 830, endSec: 831.5, clusterLabel: "S2"),
+                DiarizedSegment(startSec: 840, endSec: 842.0, clusterLabel: "S2"),
+                DiarizedSegment(startSec: 850, endSec: 851.5, clusterLabel: "S3"),
+            ],
+            clusterEmbeddings: [
+                "S1": (Self.basis(0), 800),
+                "S2": (Self.basis(1), 7.0),
+            ]
+        )
+        let mixedResolver = HybridSpeakerResolver(
+            diarizer: StaticDiarizer(result: mixedResult), voiceprints: voiceprints, meetings: meetings
+        )
+        let mixedTurns = [
+            TranscriptTurn(turnID: "x1", startSec: 0, endSec: 800, track: .system,
+                           speaker: "Remote", speakerSource: .trackDefault, text: "Main discussion."),
+            TranscriptTurn(turnID: "x2a", startSec: 810, endSec: 811.5, track: .system,
+                           speaker: "Remote", speakerSource: .trackDefault, text: "Угу."),
+            TranscriptTurn(turnID: "x2b", startSec: 820, endSec: 822.0, track: .system,
+                           speaker: "Remote", speakerSource: .trackDefault, text: "Угу."),
+            TranscriptTurn(turnID: "x2c", startSec: 830, endSec: 831.5, track: .system,
+                           speaker: "Remote", speakerSource: .trackDefault, text: "Хм."),
+            TranscriptTurn(turnID: "x2d", startSec: 840, endSec: 842.0, track: .system,
+                           speaker: "Remote", speakerSource: .trackDefault, text: "Okay."),
+            TranscriptTurn(turnID: "x3", startSec: 850, endSec: 851.5, track: .system,
+                           speaker: "Remote", speakerSource: .trackDefault, text: "Cancel the contract."),
+        ]
+        let mixedResolved = try await mixedResolver.resolve(
+            mode: .onlineSolo, tracks: [.system: dummyWav], turns: mixedTurns, attendeeHints: ["Alex Rivera"]
+        )
+        let mixedByID = Dictionary(uniqueKeysWithValues: mixedResolved.turns.map { ($0.turnID, $0.speakerCluster) })
+        #expect(mixedByID["x1"] == "system:cluster:S1")
+        #expect(mixedByID["x2a"] == "system:cluster:S1")
+        #expect(mixedByID["x2d"] == "system:cluster:S1")
+        #expect(mixedByID["x3"] == "system:cluster:S3")
     }
 }

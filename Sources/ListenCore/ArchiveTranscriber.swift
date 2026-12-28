@@ -8,6 +8,7 @@ public actor ArchiveTranscriber {
     private let store: MeetingStore
     private let dictionary: PersonalDictionary
     private var offsets: [AudioTrack: Int] = [:]
+    private var lastDeferredBytes: [AudioTrack: Int] = [:]
     private var pendingCommit: [AudioTrack: (end: Int, result: STTResult)] = [:]
     private static let bytesPerSecond = FlushedWAV.bytesPerSecond
     private static let localMinReadySeconds = 12
@@ -69,6 +70,9 @@ public actor ArchiveTranscriber {
         let available = wav.byteCount - offset
         let count = min(available, limit)
         guard count >= (final ? 2 : minReadyBytes) else { return nil }
+        // Avoid re-reading PCM and recomputing frame energies when no new audio has been flushed since
+        // the last deferred silence-valley scan.
+        if !final, lastDeferredBytes[track] == wav.byteCount { return nil }
         let pcm = try wav.read(from: offset, count: count)
         let vad = EnergyVAD()
         let energies = vad.frameEnergies(in: pcm)
@@ -82,9 +86,13 @@ public actor ArchiveTranscriber {
                   valley.energy <= threshold {
             cut = valley.offset
         } else {
-            guard available >= limit else { return nil }
+            guard available >= limit else {
+                lastDeferredBytes[track] = wav.byteCount
+                return nil
+            }
             cut = count
         }
+        lastDeferredBytes[track] = nil
         let end = offset + cut
         let frameCount = (cut + bytesPerFrame - 1) / bytesPerFrame
         guard let compacted = SpeechCompactor.compact(

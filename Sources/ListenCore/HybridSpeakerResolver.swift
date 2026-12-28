@@ -594,6 +594,11 @@ public struct HybridSpeakerResolver: Sendable {
         } else {
             nil
         }
+        // Preserve pre-backchannel conservatism for non-backchannel unembedded glitches:
+        // only allow the sub-2s unembedded fallback when no multi-turn (3+) cluster existed on the track.
+        let legacyNonTinyCount = statsByKey.keys.reduce(into: 0) { count, key in
+            if !tinyUnmatchedKeys.contains(key) { count += 1 }
+        }
 
         var remap: [String: String] = [:]
         for key in candidateKeys {
@@ -608,6 +613,7 @@ public struct HybridSpeakerResolver: Sendable {
                         remap[key] = dominant.key
                     }
                 } else if tinyUnmatchedKeys.contains(key),
+                          legacyNonTinyCount == 1,
                           (statsByKey[key]?.durationSec ?? .infinity) < VoiceprintStore.minSpeechDuration {
                     // Only sub-2s unembedded glitches on a single-speaker remote track fold into the dominant speaker.
                     remap[key] = dominant.key
