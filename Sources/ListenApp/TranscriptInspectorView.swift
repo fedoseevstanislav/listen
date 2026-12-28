@@ -46,6 +46,22 @@ struct TranscriptInspectorView: View {
                 .help(document.copiedTranscript ? "Copied to the clipboard" : "Copy transcript to the clipboard")
                 .disabled(paragraphs.isEmpty)
 
+                Button {
+                    model.shareTranscriptToTelegram(in: document)
+                } label: {
+                    Label(document.sharedTranscriptToTelegram ? "Shared" : "Telegram",
+                          systemImage: document.sharedTranscriptToTelegram ? "checkmark" : "paperplane")
+                        .foregroundStyle(document.sharedTranscriptToTelegram
+                                         ? ListenTokens.statusSuccess : ListenTokens.inkSecondary)
+                        .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
+                }
+                .buttonStyle(.borderless)
+                .controlSize(.small)
+                .animation(ListenMotion.animation(ListenMotion.micro, reduceMotion: reduceMotion),
+                           value: document.sharedTranscriptToTelegram)
+                .help(document.sharedTranscriptToTelegram ? "Opened in Telegram" : "Share full transcript to Telegram")
+                .disabled(paragraphs.isEmpty || document.sharingTranscriptToTelegram)
+
                 if isActiveMeeting && !document.followLiveTranscript {
                     Button("Latest", systemImage: "arrow.down") {
                         document.followLiveTranscript = true

@@ -75,6 +75,8 @@ final class MeetingDocument {
     var screenshotURLs: [URL]
     var copiedNotes = false
     var copiedTranscript = false
+    var sharingTranscriptToTelegram = false
+    var sharedTranscriptToTelegram = false
     var chat: [ChatMessage] = []
     var chatQuestion = ""
     var asking = false
@@ -786,6 +788,7 @@ final class AppModel: ObservableObject {
             }
             do { try AudioArchiveSweeper.sweepOrphanedTempAudio(in: initial) }
             catch { self.error = "Listen could not remove leftover dictation audio." }
+            Task.detached(priority: .utility) { _ = TranscriptShareExport.pruneAndScheduleRemaining() }
             await configureStorage(initial)
         } catch {
             self.error = "Listen could not open its meeting storage."
@@ -2262,6 +2265,67 @@ final class AppModel: ObservableObject {
     func copyTranscript(in document: MeetingDocument) {
         guard !document.paragraphs.isEmpty else { return }
         copyToPasteboard(document.transcriptForClipboard, confirmed: \.copiedTranscript, in: document)
+    }
+
+    func shareTranscriptToTelegram(in document: MeetingDocument) {
+        guard !document.paragraphs.isEmpty, !document.sharingTranscriptToTelegram,
+              !document.sharedTranscriptToTelegram else { return }
+        guard let telegramURL = TranscriptShareExport.telegramBundleIdentifiers
+            .compactMap({ NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) })
+            .first else {
+            error = "Telegram is not installed."
+            return
+        }
+
+        let title = document.manifest.title
+        let startedAt = document.manifest.startedAt
+        let endedAt = document.manifest.endedAt
+        let manifestParticipants = document.manifest.participants
+        let calendarAttendees = document.attendeeNames
+        let paragraphs = document.paragraphs
+        document.sharingTranscriptToTelegram = true
+
+        Task { @MainActor [weak self] in
+            defer { document.sharingTranscriptToTelegram = false }
+            let fileURL: URL
+            do {
+                fileURL = try await Task.detached(priority: .userInitiated) {
+                    let participants = MeetingParticipants.summarize(
+                        paragraphs: paragraphs,
+                        manifestParticipants: manifestParticipants,
+                        calendarAttendees: calendarAttendees
+                    ).map(\.name)
+                    return try TranscriptShareExport.writeTemporaryFile(
+                        title: title,
+                        startedAt: startedAt,
+                        endedAt: endedAt,
+                        participants: participants,
+                        paragraphs: paragraphs
+                    )
+                }.value
+            } catch {
+                self?.error = "Could not prepare the transcript for Telegram."
+                return
+            }
+
+            let scheduledCleanup = TranscriptShareExport.scheduleTemporaryRemoval(for: fileURL)
+            let config = NSWorkspace.OpenConfiguration()
+            config.activates = true
+            do {
+                _ = try await NSWorkspace.shared.open([fileURL], withApplicationAt: telegramURL, configuration: config)
+                document.sharedTranscriptToTelegram = true
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(1_500))
+                    document.sharedTranscriptToTelegram = false
+                }
+            } catch {
+                scheduledCleanup.cancel()
+                Task.detached(priority: .utility) {
+                    TranscriptShareExport.removeTemporaryEntry(for: fileURL)
+                }
+                self?.error = "Could not open Telegram to share the transcript."
+            }
+        }
     }
 
     @discardableResult
