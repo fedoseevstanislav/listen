@@ -2308,17 +2308,18 @@ final class AppModel: ObservableObject {
                 return
             }
 
+            let scheduledCleanup = TranscriptShareExport.scheduleTemporaryRemoval(for: fileURL)
             let config = NSWorkspace.OpenConfiguration()
             config.activates = true
             do {
                 _ = try await NSWorkspace.shared.open([fileURL], withApplicationAt: telegramURL, configuration: config)
-                TranscriptShareExport.scheduleTemporaryRemoval(for: fileURL)
                 document.sharedTranscriptToTelegram = true
                 Task { @MainActor in
                     try? await Task.sleep(for: .milliseconds(1_500))
                     document.sharedTranscriptToTelegram = false
                 }
             } catch {
+                scheduledCleanup.cancel()
                 Task.detached(priority: .utility) {
                     TranscriptShareExport.removeTemporaryEntry(for: fileURL)
                 }
