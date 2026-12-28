@@ -644,5 +644,17 @@ struct TranscriptFlowTests {
             TranscriptWord(startSec: 2.0, endSec: 2.5, text: "Продолжаем."),
         ]
         #expect(FillerLoopFilter.filterWords(compoundLoop).map(\.text) == ["Продолжаем."])
+
+        // 7. Overlapping prefix tokens ("uh uh huh mm-hmm", "mm mm hmm mm-hmm") resolve cleanly as 3 units.
+        let overlapWords = [
+            TranscriptWord(startSec: 0.0, endSec: 0.2, text: "uh"),
+            TranscriptWord(startSec: 0.2, endSec: 0.4, text: "uh"),
+            TranscriptWord(startSec: 0.4, endSec: 0.6, text: "huh"),
+            TranscriptWord(startSec: 0.7, endSec: 0.9, text: "mm-hmm"),
+            TranscriptWord(startSec: 1.2, endSec: 1.6, text: "Done."),
+        ]
+        #expect(FillerLoopFilter.filterWords(overlapWords).map(\.text) == ["Done."])
+        #expect(FillerLoopFilter.filterText("uh uh huh mm-hmm Done.") == "Done.")
+        #expect(FillerLoopFilter.filterText("mm mm hmm mm-hmm Next.") == "Next.")
     }
 }

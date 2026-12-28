@@ -17,12 +17,13 @@ public enum FillerLoopFilter {
     private static let trimChars = CharacterSet.punctuationCharacters.union(.symbols)
     private static let singleUnits: Set<String> = [
         "mm-hmm", "mmhmm", "mhm", "uh-huh", "uhhuh", "hmm", "hm", "mm", "mmm", "uh", "uhh",
-        "mm hmm", "mm hm", "uh huh", "uh uh",
+        "mm hmm", "mm hm", "uh huh",
     ]
 
+    // Disjoint first (`mm`, `uh`) and second (`hmm`, `hm`, `huh`) token sets guarantee conflict-free matching.
     private static func isBigram(_ first: String, _ second: String) -> Bool {
         (first == "mm" && (second == "hmm" || second == "hm"))
-            || (first == "uh" && (second == "huh" || second == "uh"))
+            || (first == "uh" && second == "huh")
     }
 
     private static func normalize<S: StringProtocol>(_ raw: S) -> String {
@@ -31,20 +32,32 @@ public enum FillerLoopFilter {
         return trimmed.split(whereSeparator: \.isWhitespace).joined(separator: " ")
     }
 
-    /// Returns ranges of indices to strip from a token sequence (`O(N)` single pass, empty when clean).
-    private static func loopRanges(in normalizedTokens: [String]) -> [Range<Int>] {
-        let count = normalizedTokens.count
-        guard count >= minLoopUnits else { return [] }
-        var strip: [Range<Int>] = []
+    /// True single-pass filter with 1-token lookahead: allocates no output buffer when no loop is found.
+    private static func filterItems<T, S: StringProtocol>(_ items: [T], text: (T) -> S) -> [T]? {
+        let count = items.count
+        guard count >= minLoopUnits else { return nil }
+        var kept: [T]?
         var i = 0
+        var cachedIndex = -1
+        var cachedNorm = ""
+
+        func normAt(_ idx: Int) -> String {
+            if idx == cachedIndex { return cachedNorm }
+            let val = normalize(text(items[idx]))
+            cachedIndex = idx
+            cachedNorm = val
+            return val
+        }
+
         while i < count {
             let runStart = i
             var units = 0
             while i < count {
-                if i + 1 < count, isBigram(normalizedTokens[i], normalizedTokens[i + 1]) {
+                let first = normAt(i)
+                if i + 1 < count, (first == "mm" || first == "uh"), isBigram(first, normAt(i + 1)) {
                     units += 1
                     i += 2
-                } else if singleUnits.contains(normalizedTokens[i]) {
+                } else if singleUnits.contains(first) {
                     units += 1
                     i += 1
                 } else {
@@ -52,52 +65,30 @@ public enum FillerLoopFilter {
                 }
             }
             if units >= minLoopUnits {
-                strip.append(runStart..<i)
-            } else if i == runStart {
-                i += 1
+                if kept == nil {
+                    var buf: [T] = []
+                    buf.reserveCapacity(count - (i - runStart))
+                    buf.append(contentsOf: items[0..<runStart])
+                    kept = buf
+                }
+            } else {
+                let end = (i == runStart) ? (runStart + 1) : i
+                if kept != nil {
+                    kept!.append(contentsOf: items[runStart..<end])
+                }
+                i = end
             }
-        }
-        return strip
-    }
-
-    public static func filterWords(_ words: [TranscriptWord]) -> [TranscriptWord] {
-        guard words.count >= minLoopUnits else { return words }
-        let normalized = words.map { normalize($0.text) }
-        let strip = loopRanges(in: normalized)
-        guard !strip.isEmpty else { return words }
-        var kept: [TranscriptWord] = []
-        kept.reserveCapacity(words.count)
-        var cursor = 0
-        for range in strip {
-            if cursor < range.lowerBound {
-                kept.append(contentsOf: words[cursor..<range.lowerBound])
-            }
-            cursor = range.upperBound
-        }
-        if cursor < words.count {
-            kept.append(contentsOf: words[cursor..<words.count])
         }
         return kept
     }
 
+    public static func filterWords(_ words: [TranscriptWord]) -> [TranscriptWord] {
+        filterItems(words, text: \.text) ?? words
+    }
+
     public static func filterText(_ text: String) -> String {
         let tokens = text.split(whereSeparator: \.isWhitespace)
-        guard tokens.count >= minLoopUnits else { return text }
-        let normalized = tokens.map(normalize)
-        let strip = loopRanges(in: normalized)
-        guard !strip.isEmpty else { return text }
-        var kept: [Substring] = []
-        kept.reserveCapacity(tokens.count)
-        var cursor = 0
-        for range in strip {
-            if cursor < range.lowerBound {
-                kept.append(contentsOf: tokens[cursor..<range.lowerBound])
-            }
-            cursor = range.upperBound
-        }
-        if cursor < tokens.count {
-            kept.append(contentsOf: tokens[cursor..<tokens.count])
-        }
+        guard let kept = filterItems(tokens, text: { $0 }) else { return text }
         return kept.joined(separator: " ")
     }
 }
