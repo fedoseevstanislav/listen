@@ -679,5 +679,30 @@ struct TranscriptFlowTests {
         #expect(FillerLoopFilter.filterWords(measureWords) == measureWords)
         #expect(FillerLoopFilter.filterText("Set it to 5 mm. Uh, uh, continue.") == "Set it to 5 mm. Uh, uh, continue.")
         #expect(FillerLoopFilter.filterText("Set it to 5 mm. Hmm, hmm, hmm. Next.") == "Set it to 5 mm. Next.")
+        let measureLoopWords = [
+            TranscriptWord(startSec: 0.0, endSec: 0.3, text: "Set"),
+            TranscriptWord(startSec: 0.3, endSec: 0.5, text: "it"),
+            TranscriptWord(startSec: 0.5, endSec: 0.7, text: "to"),
+            TranscriptWord(startSec: 0.7, endSec: 1.0, text: "5"),
+            TranscriptWord(startSec: 1.0, endSec: 1.3, text: "mm."),
+            TranscriptWord(startSec: 1.5, endSec: 1.7, text: "Hmm,"),
+            TranscriptWord(startSec: 1.8, endSec: 2.0, text: "hmm,"),
+            TranscriptWord(startSec: 2.1, endSec: 2.3, text: "hmm."),
+            TranscriptWord(startSec: 2.5, endSec: 2.9, text: "Next."),
+        ]
+        #expect(FillerLoopFilter.filterWords(measureLoopWords).map(\.text) == ["Set", "it", "to", "5", "mm.", "Next."])
+        let compoundMeasureKeep = [
+            TranscriptWord(startSec: 0.0, endSec: 0.3, text: "5"),
+            TranscriptWord(startSec: 0.3, endSec: 0.7, text: "mm hmm"),
+            TranscriptWord(startSec: 0.8, endSec: 1.0, text: "hmm"),
+            TranscriptWord(startSec: 1.1, endSec: 1.3, text: "hmm"),
+            TranscriptWord(startSec: 1.5, endSec: 1.9, text: "Next."),
+        ]
+        #expect(FillerLoopFilter.filterWords(compoundMeasureKeep) == compoundMeasureKeep)
+        let compoundMeasureStrip = compoundMeasureKeep.dropLast() + [
+            TranscriptWord(startSec: 1.4, endSec: 1.6, text: "hmm"),
+            TranscriptWord(startSec: 1.7, endSec: 2.0, text: "Next."),
+        ]
+        #expect(FillerLoopFilter.filterWords(Array(compoundMeasureStrip)).map(\.text) == ["5", "mm hmm", "Next."])
     }
 }

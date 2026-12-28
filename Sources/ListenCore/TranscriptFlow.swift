@@ -74,7 +74,7 @@ public enum FillerLoopFilter {
             var runPrevNumeric = prevNumeric
             while i < count {
                 let first = normAt(i)
-                if first == "mm" && runPrevNumeric {
+                if runPrevNumeric && (first == "mm" || first == "mm hmm" || first == "mm hm") {
                     break
                 }
                 if i + 1 < count, (first == "mm" || first == "uh"), isBigram(first, normAt(i + 1)) {
