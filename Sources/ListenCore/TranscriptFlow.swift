@@ -9,6 +9,99 @@ enum TranscriptTextFormatter {
     }
 }
 
+/// Strips consecutive (`>= 3` units) non-lexical nasal-hum decoding loops (e.g. `"mm hmm mm hmm mm hmm..."`,
+/// `"uh huh uh huh uh huh..."`) emitted by local transducer ASR models on quiet breaths/hums, while preserving
+/// normal 1–2x acknowledgments (`"Mm-hmm."`, `"Uh-huh, mm-hmm."`) and all lexical speech intact.
+public enum FillerLoopFilter {
+    private static let minLoopUnits = 3
+    private static let trimChars = CharacterSet.punctuationCharacters.union(.symbols)
+    private static let singleUnits: Set<String> = [
+        "mm-hmm", "mmhmm", "mhm", "uh-huh", "uhhuh", "hmm", "hm", "mm", "mmm", "uh", "uhh",
+        "mm hmm", "mm hm", "uh huh", "uh uh",
+    ]
+
+    private static func isBigram(_ first: String, _ second: String) -> Bool {
+        (first == "mm" && (second == "hmm" || second == "hm"))
+            || (first == "uh" && (second == "huh" || second == "uh"))
+    }
+
+    private static func normalize<S: StringProtocol>(_ raw: S) -> String {
+        let trimmed = raw.trimmingCharacters(in: trimChars).lowercased()
+        guard trimmed.contains(where: \.isWhitespace) else { return trimmed }
+        return trimmed.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+    }
+
+    /// Returns ranges of indices to strip from a token sequence (`O(N)` single pass, empty when clean).
+    private static func loopRanges(in normalizedTokens: [String]) -> [Range<Int>] {
+        let count = normalizedTokens.count
+        guard count >= minLoopUnits else { return [] }
+        var strip: [Range<Int>] = []
+        var i = 0
+        while i < count {
+            let runStart = i
+            var units = 0
+            while i < count {
+                if i + 1 < count, isBigram(normalizedTokens[i], normalizedTokens[i + 1]) {
+                    units += 1
+                    i += 2
+                } else if singleUnits.contains(normalizedTokens[i]) {
+                    units += 1
+                    i += 1
+                } else {
+                    break
+                }
+            }
+            if units >= minLoopUnits {
+                strip.append(runStart..<i)
+            } else if i == runStart {
+                i += 1
+            }
+        }
+        return strip
+    }
+
+    public static func filterWords(_ words: [TranscriptWord]) -> [TranscriptWord] {
+        guard words.count >= minLoopUnits else { return words }
+        let normalized = words.map { normalize($0.text) }
+        let strip = loopRanges(in: normalized)
+        guard !strip.isEmpty else { return words }
+        var kept: [TranscriptWord] = []
+        kept.reserveCapacity(words.count)
+        var cursor = 0
+        for range in strip {
+            if cursor < range.lowerBound {
+                kept.append(contentsOf: words[cursor..<range.lowerBound])
+            }
+            cursor = range.upperBound
+        }
+        if cursor < words.count {
+            kept.append(contentsOf: words[cursor..<words.count])
+        }
+        return kept
+    }
+
+    public static func filterText(_ text: String) -> String {
+        let tokens = text.split(whereSeparator: \.isWhitespace)
+        guard tokens.count >= minLoopUnits else { return text }
+        let normalized = tokens.map(normalize)
+        let strip = loopRanges(in: normalized)
+        guard !strip.isEmpty else { return text }
+        var kept: [Substring] = []
+        kept.reserveCapacity(tokens.count)
+        var cursor = 0
+        for range in strip {
+            if cursor < range.lowerBound {
+                kept.append(contentsOf: tokens[cursor..<range.lowerBound])
+            }
+            cursor = range.upperBound
+        }
+        if cursor < tokens.count {
+            kept.append(contentsOf: tokens[cursor..<tokens.count])
+        }
+        return kept.joined(separator: " ")
+    }
+}
+
 public enum ProvisionalTranscript {
     public typealias Word = TranscriptWord
 

@@ -63,19 +63,36 @@ public struct FluidAudioParakeetProvider: STTProvider {
         let result = try await manager.transcribe(input, decoderState: &decoder)
         guard !result.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return [] }
         let duration = Double(samples.count) / 16_000
-        let words = buildWordTimings(from: result.tokenTimings ?? []).map {
+        let rawWords = buildWordTimings(from: result.tokenTimings ?? []).map {
             TranscriptWord(startSec: min(duration, $0.startTime), endSec: min(duration, $0.endTime), text: $0.word)
         }
+        let words: [TranscriptWord]
+        let text: String
+        if !rawWords.isEmpty {
+            words = FillerLoopFilter.filterWords(rawWords)
+            guard !words.isEmpty else { return [] }
+            text = words.count == rawWords.count
+                ? result.text
+                : words.map(\.text).joined(separator: " ")
+        } else {
+            words = []
+            text = FillerLoopFilter.filterText(result.text)
+            guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return [] }
+        }
         if !diarizeChunks {
-            return ProvisionalTranscript.turns(words: words, text: result.text, track: track, duration: duration)
+            return ProvisionalTranscript.turns(words: words, text: text, track: track, duration: duration)
         }
         guard captureMode.needsDiarization(on: track) else {
-            return [TranscriptTurn(startSec: 0, endSec: duration, track: track,
-                                   speaker: "Me", speakerSource: .trackDefault, text: result.text,
+            let turnStart = (words.count == rawWords.count) ? 0 : (words.map(\.startSec).min() ?? 0)
+            let turnEnd = (words.count == rawWords.count)
+                ? duration
+                : max(turnStart, words.map(\.endSec).max() ?? duration)
+            return [TranscriptTurn(startSec: turnStart, endSec: turnEnd, track: track,
+                                   speaker: "Me", speakerSource: .trackDefault, text: text,
                                    words: words.isEmpty ? nil : words)]
         }
         let segments = try await Self.diarize(samples, cachedModelsOnly: cachedModelsOnly)
-        let turns = Self.align(text: result.text, words: words, to: segments, track: track, duration: duration)
+        let turns = Self.align(text: text, words: words, to: segments, track: track, duration: duration)
         if let voiceprints, let wavURL { return try await voiceprints.match(wavURL: wavURL, turns: turns) }
         return turns
     }
