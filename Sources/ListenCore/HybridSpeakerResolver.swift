@@ -559,11 +559,14 @@ public struct HybridSpeakerResolver: Sendable {
             return remap
         }
 
-        // System track: separate tiny unmatched / backchannel candidates from kept remote speakers.
+        // System track:
+        // 1) Separate legacy tiny unmatched clusters (<= 2 turns) from all other speakers (`nonTinyKeys`).
+        // 2) Only when a single non-backchannel speaker dominates >= 85% of the track, fold backchannel-only
+        //    micro-clusters (<= 6 turns, <= 12 backchannel words, < 10 s, < 2%) into that dominant speaker.
+        //    Otherwise, preserved 3..6-turn backchannel clusters remain in `keptKeys` as normal similarity targets.
         var tinyUnmatchedKeys: Set<String> = []
         var backchannelKeys: Set<String> = []
-        var candidateKeys: [String] = []
-        var keptKeys: [String] = []
+        var nonTinyKeys: [String] = []
         for (key, stat) in statsByKey {
             let eligibleBase = !stat.hasManual
                 && assignments[key]?.source != .voiceprint
@@ -575,52 +578,62 @@ public struct HybridSpeakerResolver: Sendable {
                 && stat.wordCount > 0
                 && stat.wordCount <= 12
                 && stat.allTurnsBackchannel
-            if isTinyUnmatched || isBackchannel {
-                if isTinyUnmatched { tinyUnmatchedKeys.insert(key) }
-                if isBackchannel { backchannelKeys.insert(key) }
-                candidateKeys.append(key)
+            if isBackchannel { backchannelKeys.insert(key) }
+            if isTinyUnmatched {
+                tinyUnmatchedKeys.insert(key)
             } else {
-                keptKeys.append(key)
+                nonTinyKeys.append(key)
             }
         }
-        guard !candidateKeys.isEmpty, !keptKeys.isEmpty else { return [:] }
-        keptKeys.sort()
+        guard !nonTinyKeys.isEmpty else { return [:] }
+        nonTinyKeys.sort()
 
-        let singleDominant: (key: String, share: Double)? = if keptKeys.count == 1,
+        let substantiveNonTiny = nonTinyKeys.filter { !backchannelKeys.contains($0) }
+        let backchannelDominantKey: String? = if substantiveNonTiny.count == 1,
+            let only = substantiveNonTiny.first,
+            (statsByKey[only]?.durationSec ?? 0) / totalTrackSec >= 0.85 {
+            only
+        } else {
+            nil
+        }
+
+        var remap: [String: String] = [:]
+        if let dominant = backchannelDominantKey {
+            for key in backchannelKeys where key != dominant {
+                remap[key] = dominant
+            }
+        }
+
+        // Remaining similarity target pool excludes only backchannel clusters that were actually folded above.
+        let keptKeys = nonTinyKeys.filter { remap[$0] == nil }
+        guard !keptKeys.isEmpty else { return remap }
+
+        let singleDominantKey: String? = if keptKeys.count == 1,
             let only = keptKeys.first,
-            let domDur = statsByKey[only]?.durationSec,
-            domDur / totalTrackSec >= 0.75 {
-            (only, domDur / totalTrackSec)
+            (statsByKey[only]?.durationSec ?? 0) / totalTrackSec >= 0.75 {
+            only
         } else {
             nil
         }
         // Preserve pre-backchannel conservatism for non-backchannel unembedded glitches:
         // only allow the sub-2s unembedded fallback when no multi-turn (3+) cluster existed on the track.
-        let legacyNonTinyCount = statsByKey.keys.reduce(into: 0) { count, key in
-            if !tinyUnmatchedKeys.contains(key) { count += 1 }
-        }
+        let legacyNonTinyCount = nonTinyKeys.count
 
-        var remap: [String: String] = [:]
-        for key in candidateKeys {
-            if let dominant = singleDominant {
-                if backchannelKeys.contains(key), dominant.share >= 0.85 {
-                    remap[key] = dominant.key
-                    continue
-                }
-                guard tinyUnmatchedKeys.contains(key) else { continue }
+        for key in tinyUnmatchedKeys.sorted() where remap[key] == nil {
+            if let dominant = singleDominantKey {
                 if let candidateVec = embeddings[key]?.vector,
-                   let dominantVec = embeddings[dominant.key]?.vector {
+                   let dominantVec = embeddings[dominant]?.vector {
                     if let sim = Self.cosineSimilarity(candidateVec, dominantVec), sim >= 0.55 {
-                        remap[key] = dominant.key
+                        remap[key] = dominant
                     }
                 } else if legacyNonTinyCount == 1,
                           (statsByKey[key]?.durationSec ?? .infinity) < VoiceprintStore.minSpeechDuration {
                     // Only sub-2s unembedded glitches on a single-speaker remote track fold into the dominant speaker.
-                    remap[key] = dominant.key
+                    remap[key] = dominant
                 }
                 continue
             }
-            guard tinyUnmatchedKeys.contains(key), let candidateVec = embeddings[key]?.vector else { continue }
+            guard let candidateVec = embeddings[key]?.vector else { continue }
             var bestTarget: String?
             var bestSim = -Double.infinity
             for kept in keptKeys {
