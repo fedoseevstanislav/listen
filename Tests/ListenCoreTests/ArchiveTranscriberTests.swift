@@ -690,7 +690,7 @@ struct ArchiveTranscriberTests {
         #expect(endAtBoundary.segmentIndex == 1)
         #expect(abs(endAtBoundary.time - 10.9) < 0.000_001)
 
-        // Zero-duration word and wordless turns right at interior splice 1.7 must preserve [30.0, 30.0].
+        // Zero-duration word, mismatched-word, and wordless turns right at interior splice 1.7 must preserve [30.0, 30.0].
         let zeroWordTurn = TranscriptTurn(
             turnID: "zero-word",
             startSec: 1.7,
@@ -700,6 +700,16 @@ struct ArchiveTranscriberTests {
             speakerSource: .trackDefault,
             text: "Ping",
             words: [TranscriptWord(startSec: 1.7, endSec: 1.7, text: "Ping")]
+        )
+        let mismatchedWordTurn = TranscriptTurn(
+            turnID: "zero-turn-positive-word",
+            startSec: 1.7,
+            endSec: 1.7,
+            track: .mic,
+            speaker: "Me",
+            speakerSource: .trackDefault,
+            text: "Mismatch",
+            words: [TranscriptWord(startSec: 1.7, endSec: 1.9, text: "Mismatch")]
         )
         let zeroWordlessTurn = TranscriptTurn(
             turnID: "zero-wordless",
@@ -712,17 +722,20 @@ struct ArchiveTranscriberTests {
             words: nil
         )
         let remappedZero = SpeechCompactor.remapTurns(
-            [zeroWordTurn, zeroWordlessTurn],
+            [zeroWordTurn, mismatchedWordTurn, zeroWordlessTurn],
             segments: segments,
             track: .mic,
             needsDiarization: false
         )
-        #expect(remappedZero.count == 2)
+        #expect(remappedZero.count == 3)
         #expect(abs(remappedZero[0].startSec - 30.0) < 0.000_001)
         #expect(abs(remappedZero[0].endSec - 30.0) < 0.000_001)
         #expect(abs(try #require(remappedZero[0].words?.first).endSec - 30.0) < 0.000_001)
         #expect(abs(remappedZero[1].startSec - 30.0) < 0.000_001)
         #expect(abs(remappedZero[1].endSec - 30.0) < 0.000_001)
+        #expect(abs(try #require(remappedZero[1].words?.first).endSec - 30.0) < 0.000_001)
+        #expect(abs(remappedZero[2].startSec - 30.0) < 0.000_001)
+        #expect(abs(remappedZero[2].endSec - 30.0) < 0.000_001)
 
         // Two-token wordless turn overlapping [0.1s, 0.9s, 5.0s] must prioritize the dominant segments (1 and 2) in order.
         let sparseWordless = TranscriptTurn(

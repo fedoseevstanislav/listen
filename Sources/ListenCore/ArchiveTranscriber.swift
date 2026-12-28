@@ -411,6 +411,19 @@ public enum SpeechCompactor {
             let cluster = needsDiarization
                 ? "\(track.rawValue):live:\(firstSeg.originalStartSec):\(turn.speaker)"
                 : "mic:me"
+            if turn.endSec <= turn.startSec {
+                let mappedStart = remapTimestamp(turn.startSec, segments: segments, isEnd: false)
+                let mappedWords = turn.words?.map {
+                    TranscriptWord(startSec: mappedStart.time, endSec: mappedStart.time, text: $0.text)
+                }
+                output.append(TranscriptTurn(
+                    turnID: turn.turnID, isFinal: turn.isFinal,
+                    startSec: mappedStart.time, endSec: mappedStart.time,
+                    track: turn.track, speaker: turn.speaker, speakerSource: turn.speakerSource,
+                    text: turn.text, speakerCluster: cluster, words: mappedWords
+                ))
+                continue
+            }
             if let words = turn.words, !words.isEmpty {
                 var remappedWords: [(word: TranscriptWord, segIdx: Int)] = []
                 remappedWords.reserveCapacity(words.count)
@@ -460,7 +473,16 @@ public enum SpeechCompactor {
                 }
             } else {
                 let mappedStart = remapTimestamp(turn.startSec, segments: segments, isEnd: false)
-                if turn.endSec <= turn.startSec {
+                let mappedEnd = remapTimestamp(turn.endSec, segments: segments, isEnd: true)
+                if mappedStart.segmentIndex == mappedEnd.segmentIndex {
+                    let startSec = mappedStart.time
+                    let endSec = max(startSec, mappedEnd.time)
+                    output.append(TranscriptTurn(
+                        turnID: turn.turnID, isFinal: turn.isFinal, startSec: startSec, endSec: endSec,
+                        track: turn.track, speaker: turn.speaker, speakerSource: turn.speakerSource,
+                        text: turn.text, speakerCluster: cluster, words: nil
+                    ))
+                } else if mappedEnd.segmentIndex < mappedStart.segmentIndex {
                     output.append(TranscriptTurn(
                         turnID: turn.turnID, isFinal: turn.isFinal,
                         startSec: mappedStart.time, endSec: mappedStart.time,
@@ -468,90 +490,72 @@ public enum SpeechCompactor {
                         text: turn.text, speakerCluster: cluster, words: nil
                     ))
                 } else {
-                    let mappedEnd = remapTimestamp(turn.endSec, segments: segments, isEnd: true)
-                    if mappedStart.segmentIndex == mappedEnd.segmentIndex {
-                        let startSec = mappedStart.time
-                        let endSec = max(startSec, mappedEnd.time)
+                    // Wordless turn crossed one or more spliced gaps: split across overlapping segments
+                    // so no turn bridges removed silence.
+                    let overlaps: [(segIndex: Int, origStart: Double, origEnd: Double, duration: Double)] =
+                        (mappedStart.segmentIndex...mappedEnd.segmentIndex).compactMap { i in
+                        let seg = segments[i]
+                        let segEnd = (i + 1 < segments.count)
+                            ? segments[i + 1].compactStartSec
+                            : (seg.compactStartSec + seg.durationSec)
+                        let cStart = max(turn.startSec, seg.compactStartSec)
+                        let cEnd = min(turn.endSec, segEnd)
+                        let dur = cEnd - cStart
+                        guard dur > 0 else { return nil }
+                        let oStart = seg.originalStartSec + min(max(0, cStart - seg.compactStartSec), seg.durationSec)
+                        let oEnd = seg.originalStartSec + min(max(0, cEnd - seg.compactStartSec), seg.durationSec)
+                        return (segIndex: i, origStart: oStart, origEnd: max(oStart, oEnd), duration: dur)
+                    }
+                    let tokens = turn.text.split(whereSeparator: \.isWhitespace).map(String.init)
+                    if overlaps.count <= 1 || tokens.count <= 1 {
+                        let chosen = overlaps.max(by: { $0.duration < $1.duration })
+                        let startSec = chosen?.origStart ?? mappedStart.time
+                        let endSec = chosen?.origEnd ?? mappedStart.time
                         output.append(TranscriptTurn(
                             turnID: turn.turnID, isFinal: turn.isFinal, startSec: startSec, endSec: endSec,
                             track: turn.track, speaker: turn.speaker, speakerSource: turn.speakerSource,
                             text: turn.text, speakerCluster: cluster, words: nil
                         ))
-                    } else if mappedEnd.segmentIndex < mappedStart.segmentIndex {
-                        output.append(TranscriptTurn(
-                            turnID: turn.turnID, isFinal: turn.isFinal,
-                            startSec: mappedStart.time, endSec: mappedStart.time,
-                            track: turn.track, speaker: turn.speaker, speakerSource: turn.speakerSource,
-                            text: turn.text, speakerCluster: cluster, words: nil
-                        ))
                     } else {
-                        // Wordless turn crossed one or more spliced gaps: split across overlapping segments
-                        // so no turn bridges removed silence.
-                        let overlaps: [(segIndex: Int, origStart: Double, origEnd: Double, duration: Double)] =
-                            (mappedStart.segmentIndex...mappedEnd.segmentIndex).compactMap { i in
-                            let seg = segments[i]
-                            let segEnd = (i + 1 < segments.count)
-                                ? segments[i + 1].compactStartSec
-                                : (seg.compactStartSec + seg.durationSec)
-                            let cStart = max(turn.startSec, seg.compactStartSec)
-                            let cEnd = min(turn.endSec, segEnd)
-                            let dur = cEnd - cStart
-                            guard dur > 0 else { return nil }
-                            let oStart = seg.originalStartSec + min(max(0, cStart - seg.compactStartSec), seg.durationSec)
-                            let oEnd = seg.originalStartSec + min(max(0, cEnd - seg.compactStartSec), seg.durationSec)
-                            return (segIndex: i, origStart: oStart, origEnd: max(oStart, oEnd), duration: dur)
-                        }
-                        let tokens = turn.text.split(whereSeparator: \.isWhitespace).map(String.init)
-                        if overlaps.count <= 1 || tokens.count <= 1 {
-                            let chosen = overlaps.max(by: { $0.duration < $1.duration })
-                            let startSec = chosen?.origStart ?? mappedStart.time
-                            let endSec = chosen?.origEnd ?? mappedStart.time
-                            output.append(TranscriptTurn(
-                                turnID: turn.turnID, isFinal: turn.isFinal, startSec: startSec, endSec: endSec,
-                                track: turn.track, speaker: turn.speaker, speakerSource: turn.speakerSource,
-                                text: turn.text, speakerCluster: cluster, words: nil
-                            ))
-                        } else {
-                            // When fewer tokens exist than overlapping segments, pick the most representative
-                            // overlaps by duration while preserving chronological order.
-                            let targetOverlaps: [(segIndex: Int, origStart: Double, origEnd: Double, duration: Double)]
-                            if tokens.count < overlaps.count {
-                                targetOverlaps = overlaps
-                                    .sorted { lhs, rhs in
-                                        lhs.duration != rhs.duration ? lhs.duration > rhs.duration : lhs.segIndex < rhs.segIndex
-                                    }
-                                    .prefix(tokens.count)
-                                    .sorted { $0.segIndex < $1.segIndex }
-                            } else {
-                                targetOverlaps = overlaps
-                            }
-                            let totalDuration = targetOverlaps.reduce(0.0) { $0 + $1.duration }
-                            var tokenCursor = 0
-                            var partIndex = 0
-                            for (idx, ov) in targetOverlaps.enumerated() {
-                                guard tokenCursor < tokens.count else { break }
-                                let remainingTokens = tokens.count - tokenCursor
-                                let remainingSegs = targetOverlaps.count - idx
-                                let count: Int
-                                if idx == targetOverlaps.count - 1 {
-                                    count = remainingTokens
-                                } else {
-                                    let proportional = Int((Double(tokens.count) * (ov.duration / totalDuration)).rounded())
-                                    let maxAllowed = remainingTokens - max(0, remainingSegs - 1)
-                                    count = min(max(1, proportional), max(1, maxAllowed))
+                        // When fewer tokens exist than overlapping segments, pick the most representative
+                        // overlaps by duration while preserving chronological order.
+                        let targetOverlaps: [(segIndex: Int, origStart: Double, origEnd: Double, duration: Double)]
+                        if tokens.count < overlaps.count {
+                            targetOverlaps = overlaps
+                                .sorted { lhs, rhs in
+                                    lhs.duration != rhs.duration ? lhs.duration > rhs.duration : lhs.segIndex < rhs.segIndex
                                 }
-                                let pieceText = TranscriptTextFormatter.normalize(
-                                    tokens[tokenCursor..<(tokenCursor + count)].joined(separator: " ")
-                                )
-                                tokenCursor += count
-                                output.append(TranscriptTurn(
-                                    turnID: nextSplitID(base: turn.turnID, partIndex: partIndex),
-                                    isFinal: turn.isFinal, startSec: ov.origStart, endSec: ov.origEnd,
-                                    track: turn.track, speaker: turn.speaker, speakerSource: turn.speakerSource,
-                                    text: pieceText, speakerCluster: cluster, words: nil
-                                ))
-                                partIndex += 1
+                                .prefix(tokens.count)
+                                .sorted { $0.segIndex < $1.segIndex }
+                        } else {
+                            targetOverlaps = overlaps
+                        }
+                        let totalDuration = targetOverlaps.reduce(0.0) { $0 + $1.duration }
+                        var tokenCursor = 0
+                        var partIndex = 0
+                        for (idx, ov) in targetOverlaps.enumerated() {
+                            guard tokenCursor < tokens.count else { break }
+                            let remainingTokens = tokens.count - tokenCursor
+                            let remainingSegs = targetOverlaps.count - idx
+                            let count: Int
+                            if idx == targetOverlaps.count - 1 {
+                                count = remainingTokens
+                            } else {
+                                let proportional = Int((Double(tokens.count) * (ov.duration / totalDuration)).rounded())
+                                let maxAllowed = remainingTokens - max(0, remainingSegs - 1)
+                                count = min(max(1, proportional), max(1, maxAllowed))
                             }
+                            let pieceText = TranscriptTextFormatter.normalize(
+                                tokens[tokenCursor..<(tokenCursor + count)].joined(separator: " ")
+                            )
+                            tokenCursor += count
+                            output.append(TranscriptTurn(
+                                turnID: nextSplitID(base: turn.turnID, partIndex: partIndex),
+                                isFinal: turn.isFinal, startSec: ov.origStart, endSec: ov.origEnd,
+                                track: turn.track, speaker: turn.speaker, speakerSource: turn.speakerSource,
+                                text: pieceText, speakerCluster: cluster, words: nil
+                            ))
+                            partIndex += 1
                         }
                     }
                 }
