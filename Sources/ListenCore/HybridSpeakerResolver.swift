@@ -607,20 +607,20 @@ public struct HybridSpeakerResolver: Sendable {
                     remap[key] = dominant.key
                     continue
                 }
+                guard tinyUnmatchedKeys.contains(key) else { continue }
                 if let candidateVec = embeddings[key]?.vector,
                    let dominantVec = embeddings[dominant.key]?.vector {
                     if let sim = Self.cosineSimilarity(candidateVec, dominantVec), sim >= 0.55 {
                         remap[key] = dominant.key
                     }
-                } else if tinyUnmatchedKeys.contains(key),
-                          legacyNonTinyCount == 1,
+                } else if legacyNonTinyCount == 1,
                           (statsByKey[key]?.durationSec ?? .infinity) < VoiceprintStore.minSpeechDuration {
                     // Only sub-2s unembedded glitches on a single-speaker remote track fold into the dominant speaker.
                     remap[key] = dominant.key
                 }
                 continue
             }
-            guard let candidateVec = embeddings[key]?.vector else { continue }
+            guard tinyUnmatchedKeys.contains(key), let candidateVec = embeddings[key]?.vector else { continue }
             var bestTarget: String?
             var bestSim = -Double.infinity
             for kept in keptKeys {

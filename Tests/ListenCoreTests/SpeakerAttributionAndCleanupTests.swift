@@ -455,5 +455,46 @@ struct SpeakerAttributionAndCleanupTests {
         #expect(mixedByID["x2a"] == "system:cluster:S1")
         #expect(mixedByID["x2d"] == "system:cluster:S1")
         #expect(mixedByID["x3"] == "system:cluster:S3")
+
+        // Dominance guard: a 4-turn backchannel cluster with cosine >= 0.55 must NOT fold via legacy similarity
+        // when dominant share is below 85% (e.g. two-speaker remote call).
+        let lowDomResult = DiarizationResult(
+            segments: [
+                DiarizedSegment(startSec: 0, endSec: 200, clusterLabel: "S1"),
+                DiarizedSegment(startSec: 200, endSec: 400, clusterLabel: "S2"),
+                DiarizedSegment(startSec: 410, endSec: 411.5, clusterLabel: "S3"),
+                DiarizedSegment(startSec: 420, endSec: 421.5, clusterLabel: "S3"),
+                DiarizedSegment(startSec: 430, endSec: 431.5, clusterLabel: "S3"),
+                DiarizedSegment(startSec: 440, endSec: 441.5, clusterLabel: "S3"),
+            ],
+            clusterEmbeddings: [
+                "S1": (Self.basis(0), 200),
+                "S2": (Self.basis(1), 200),
+                "S3": (Self.basis(0, secondary: (2, 0.5)), 6.0), // cosine ~0.89 with S1, but 4 turns & dom < 85%
+            ]
+        )
+        let lowDomResolver = HybridSpeakerResolver(
+            diarizer: StaticDiarizer(result: lowDomResult), voiceprints: voiceprints, meetings: meetings
+        )
+        let lowDomTurns = [
+            TranscriptTurn(turnID: "d1", startSec: 0, endSec: 200, track: .system,
+                           speaker: "Remote", speakerSource: .trackDefault, text: "First remote."),
+            TranscriptTurn(turnID: "d2", startSec: 200, endSec: 400, track: .system,
+                           speaker: "Remote", speakerSource: .trackDefault, text: "Second remote."),
+            TranscriptTurn(turnID: "d3a", startSec: 410, endSec: 411.5, track: .system,
+                           speaker: "Remote", speakerSource: .trackDefault, text: "Угу."),
+            TranscriptTurn(turnID: "d3b", startSec: 420, endSec: 421.5, track: .system,
+                           speaker: "Remote", speakerSource: .trackDefault, text: "Да."),
+            TranscriptTurn(turnID: "d3c", startSec: 430, endSec: 431.5, track: .system,
+                           speaker: "Remote", speakerSource: .trackDefault, text: "Хм."),
+            TranscriptTurn(turnID: "d3d", startSec: 440, endSec: 441.5, track: .system,
+                           speaker: "Remote", speakerSource: .trackDefault, text: "Okay."),
+        ]
+        let lowDomResolved = try await lowDomResolver.resolve(
+            mode: .onlineSolo, tracks: [.system: dummyWav], turns: lowDomTurns
+        )
+        let lowDomByID = Dictionary(uniqueKeysWithValues: lowDomResolved.turns.map { ($0.turnID, $0.speakerCluster) })
+        #expect(lowDomByID["d3a"] == "system:cluster:S3")
+        #expect(lowDomByID["d3d"] == "system:cluster:S3")
     }
 }
