@@ -472,6 +472,298 @@ struct ArchiveTranscriberTests {
     }
 
     @Test
+    func cloudCompactsInteriorSilenceAndSplitsTurnsAcrossSplicedGaps() throws {
+        let bytesPerSec = FlushedWAV.bytesPerSecond
+        let sampleRate = WavChunkWriter.sampleRate
+        // 30s chunk: speech at 2..5s, 15s interior silence (5..20s), speech at 20..23s.
+        var samples = [Int16](repeating: 0, count: 30 * sampleRate)
+        for i in (2 * sampleRate)..<(5 * sampleRate) { samples[i] = 12_000 }
+        for i in (20 * sampleRate)..<(23 * sampleRate) { samples[i] = 12_000 }
+        let pcm = samples.withUnsafeBytes { Data($0) }
+        let vad = EnergyVAD()
+        let energies = vad.frameEnergies(in: pcm)
+        let threshold = Double(vad.threshold * vad.threshold)
+
+        let compacted = try #require(SpeechCompactor.compact(
+            pcm: pcm,
+            energies: energies,
+            frameCount: energies.count,
+            threshold: threshold,
+            cut: pcm.count,
+            baseOffsetBytes: 10 * bytesPerSec
+        ))
+        // Two islands: [1.7..5.3s] (3.6s) + [19.7..23.3s] (3.6s) = 7.2s uploaded instead of 21.6s!
+        #expect(compacted.segments.count == 2)
+        #expect(compacted.pcm.count == Int((7.2 * Double(bytesPerSec)).rounded()))
+        #expect(abs(compacted.segments[0].originalStartSec - 11.7) < 0.01)
+        #expect(abs(compacted.segments[1].originalStartSec - 29.7) < 0.01)
+
+        // Single returned turn spanning both islands must split cleanly so it never bridges the 15s silence gap.
+        let bridgedTurn = TranscriptTurn(
+            turnID: "bridged-1",
+            startSec: 0.3,
+            endSec: 6.9,
+            track: .mic,
+            speaker: "Me",
+            speakerSource: .trackDefault,
+            text: "First island. Second island.",
+            words: [
+                TranscriptWord(startSec: 0.3, endSec: 0.9, text: "First"),
+                TranscriptWord(startSec: 1.0, endSec: 1.5, text: "island."),
+                TranscriptWord(startSec: 3.9, endSec: 4.5, text: "Second"),
+                TranscriptWord(startSec: 4.6, endSec: 5.2, text: "island."),
+            ]
+        )
+        let remapped = SpeechCompactor.remapTurns(
+            [bridgedTurn],
+            segments: compacted.segments,
+            track: .mic,
+            needsDiarization: false
+        )
+        #expect(remapped.count == 2)
+        #expect(remapped[0].text == "First island.")
+        #expect(abs(remapped[0].startSec - 12.0) < 0.02)
+        #expect(abs(remapped[0].endSec - 13.2) < 0.02)
+        #expect(remapped[1].text == "Second island.")
+        #expect(abs(remapped[1].startSec - 30.0) < 0.02)
+        #expect(abs(remapped[1].endSec - 31.3) < 0.02)
+
+        // Wordless turn ending right on the splice boundary (3.6s) must stay in segment 0, never jumping to segment 1.
+        let boundaryTurn = TranscriptTurn(
+            turnID: "boundary-1",
+            startSec: 0.3,
+            endSec: 3.6,
+            track: .mic,
+            speaker: "Me",
+            speakerSource: .trackDefault,
+            text: "Ends at splice.",
+            words: nil
+        )
+        let remappedBoundary = SpeechCompactor.remapTurns(
+            [boundaryTurn],
+            segments: compacted.segments,
+            track: .mic,
+            needsDiarization: false
+        )
+        #expect(remappedBoundary.count == 1)
+        #expect(abs(remappedBoundary[0].startSec - 12.0) < 0.02)
+        #expect(abs(remappedBoundary[0].endSec - 15.3) < 0.02)
+
+        // Wordless turn spanning across the spliced gap must split rather than bridge the removed 15s silence.
+        let wordlessBridged = TranscriptTurn(
+            turnID: "wordless-1",
+            startSec: 0.3,
+            endSec: 6.9,
+            track: .mic,
+            speaker: "Me",
+            speakerSource: .trackDefault,
+            text: "Alpha beta gamma delta",
+            words: nil
+        )
+        let remappedWordless = SpeechCompactor.remapTurns(
+            [wordlessBridged],
+            segments: compacted.segments,
+            track: .mic,
+            needsDiarization: false
+        )
+        #expect(remappedWordless.count == 2)
+        #expect(remappedWordless[0].text == "Alpha beta")
+        #expect(abs(remappedWordless[0].startSec - 12.0) < 0.02)
+        #expect(abs(remappedWordless[0].endSec - 15.3) < 0.02)
+        #expect(remappedWordless[1].text == "gamma delta")
+        #expect(abs(remappedWordless[1].startSec - 29.7) < 0.02)
+        #expect(abs(remappedWordless[1].endSec - 33.0) < 0.02)
+
+        // Non-monotonic word timestamps must still yield turn bounds enclosing every word in the slice.
+        let nonMonotonic = TranscriptTurn(
+            turnID: "nonmono-1",
+            startSec: 0.3,
+            endSec: 2.0,
+            track: .mic,
+            speaker: "Me",
+            speakerSource: .trackDefault,
+            text: "Mid Early Late Mid2",
+            words: [
+                TranscriptWord(startSec: 0.8, endSec: 1.0, text: "Mid"),
+                TranscriptWord(startSec: 0.3, endSec: 0.5, text: "Early"),
+                TranscriptWord(startSec: 1.8, endSec: 2.2, text: "Late"),
+                TranscriptWord(startSec: 1.1, endSec: 1.3, text: "Mid2"),
+            ]
+        )
+        let remappedNonMono = SpeechCompactor.remapTurns(
+            [nonMonotonic],
+            segments: compacted.segments,
+            track: .mic,
+            needsDiarization: false
+        )
+        #expect(remappedNonMono.count == 1)
+        #expect(abs(remappedNonMono[0].startSec - 12.0) < 0.02)
+        #expect(abs(remappedNonMono[0].endSec - 13.9) < 0.02)
+    }
+
+    @Test
+    func cloudCompactorPreservesShortIslandsAndSkipsCopyWhenUnchanged() throws {
+        let bytesPerSec = FlushedWAV.bytesPerSecond
+        let sampleRate = WavChunkWriter.sampleRate
+        let vad = EnergyVAD()
+        let threshold = Double(vad.threshold * vad.threshold)
+
+        // 1) Short 3-frame (60ms) backchannel at 15s alongside a 2s island at 2..4s must be preserved.
+        var samples = [Int16](repeating: 0, count: 20 * sampleRate)
+        for i in (2 * sampleRate)..<(4 * sampleRate) { samples[i] = 12_000 }
+        let shortStart = 15 * sampleRate
+        let shortEnd = shortStart + 3 * EnergyVAD.frameSamples
+        for i in shortStart..<shortEnd { samples[i] = 12_000 }
+        let pcm = samples.withUnsafeBytes { Data($0) }
+        let energies = vad.frameEnergies(in: pcm)
+        let compacted = try #require(SpeechCompactor.compact(
+            pcm: pcm,
+            energies: energies,
+            frameCount: energies.count,
+            threshold: threshold,
+            cut: pcm.count,
+            baseOffsetBytes: 0
+        ))
+        #expect(compacted.segments.count == 2)
+        #expect(abs(compacted.segments[1].originalStartSec - 14.7) < 0.02)
+
+        // 2) Continuous speech covering the whole chunk returns the exact unchanged buffer with 1 segment.
+        let fullSamples = [Int16](repeating: 12_000, count: 4 * sampleRate)
+        let fullPCM = fullSamples.withUnsafeBytes { Data($0) }
+        let fullEnergies = vad.frameEnergies(in: fullPCM)
+        let unchanged = try #require(SpeechCompactor.compact(
+            pcm: fullPCM,
+            energies: fullEnergies,
+            frameCount: fullEnergies.count,
+            threshold: threshold,
+            cut: fullPCM.count,
+            baseOffsetBytes: 5 * bytesPerSec
+        ))
+        #expect(unchanged.segments.count == 1)
+        #expect(unchanged.pcm == fullPCM)
+        #expect(abs(unchanged.segments[0].originalStartSec - 5.0) < 0.001)
+        #expect(abs(unchanged.segments[0].durationSec - 4.0) < 0.001)
+
+        // 3) Malformed oversized `cut > pcm.count` clamps safely without out-of-bounds trapping.
+        let shortPCM = [Int16](repeating: 12_000, count: 6 * EnergyVAD.frameSamples).withUnsafeBytes { Data($0) }
+        let oversizedEnergies = [Double](repeating: threshold * 10, count: 50)
+        let safeCompacted = try #require(SpeechCompactor.compact(
+            pcm: shortPCM,
+            energies: oversizedEnergies,
+            frameCount: oversizedEnergies.count,
+            threshold: threshold,
+            cut: shortPCM.count * 10,
+            baseOffsetBytes: 0
+        ))
+        #expect(safeCompacted.pcm.count == shortPCM.count)
+
+        // 4) Non-zero startIndex Data slice requiring trimming copies the exact expected bytes without trapping.
+        let prefixBytes = 128
+        let paddedData = Data(repeating: 0x55, count: prefixBytes) + pcm
+        let slicedPCM = paddedData[prefixBytes..<paddedData.count]
+        #expect(slicedPCM.startIndex == prefixBytes)
+        let slicedCompacted = try #require(SpeechCompactor.compact(
+            pcm: slicedPCM,
+            energies: energies,
+            frameCount: energies.count,
+            threshold: threshold,
+            cut: slicedPCM.count,
+            baseOffsetBytes: 0
+        ))
+        #expect(slicedCompacted.segments == compacted.segments)
+        #expect(slicedCompacted.pcm == compacted.pcm)
+    }
+
+    @Test
+    func cloudCompactorHandlesThreeSegmentBoundaryDriftAndSparseWordlessTurns() throws {
+        // 0.8 + 0.9 == 1.7000000000000002 in IEEE-754; canonical interior boundary must map 1.7 cleanly.
+        let segments = [
+            SpeechCompactor.Segment(compactStartSec: 0.0, originalStartSec: 1.0, durationSec: 0.8),
+            SpeechCompactor.Segment(compactStartSec: 0.8, originalStartSec: 10.0, durationSec: 0.9),
+            SpeechCompactor.Segment(compactStartSec: 1.7, originalStartSec: 30.0, durationSec: 5.0),
+        ]
+        let startAtBoundary = SpeechCompactor.remapTimestamp(1.7, segments: segments, isEnd: false)
+        #expect(startAtBoundary.segmentIndex == 2)
+        #expect(abs(startAtBoundary.time - 30.0) < 0.000_001)
+
+        let endAtBoundary = SpeechCompactor.remapTimestamp(1.7, segments: segments, isEnd: true)
+        #expect(endAtBoundary.segmentIndex == 1)
+        #expect(abs(endAtBoundary.time - 10.9) < 0.000_001)
+
+        // Zero-duration word, mismatched-word, and wordless turns right at interior splice 1.7 must preserve [30.0, 30.0].
+        let zeroWordTurn = TranscriptTurn(
+            turnID: "zero-word",
+            startSec: 1.7,
+            endSec: 1.7,
+            track: .mic,
+            speaker: "Me",
+            speakerSource: .trackDefault,
+            text: "Ping",
+            words: [TranscriptWord(startSec: 1.7, endSec: 1.7, text: "Ping")]
+        )
+        let mismatchedWordTurn = TranscriptTurn(
+            turnID: "zero-turn-positive-word",
+            startSec: 1.7,
+            endSec: 1.7,
+            track: .mic,
+            speaker: "Me",
+            speakerSource: .trackDefault,
+            text: "Mismatch",
+            words: [TranscriptWord(startSec: 1.7, endSec: 1.9, text: "Mismatch")]
+        )
+        let zeroWordlessTurn = TranscriptTurn(
+            turnID: "zero-wordless",
+            startSec: 1.7,
+            endSec: 1.7,
+            track: .mic,
+            speaker: "Me",
+            speakerSource: .trackDefault,
+            text: "Pong",
+            words: nil
+        )
+        let remappedZero = SpeechCompactor.remapTurns(
+            [zeroWordTurn, mismatchedWordTurn, zeroWordlessTurn],
+            segments: segments,
+            track: .mic,
+            needsDiarization: false
+        )
+        #expect(remappedZero.count == 3)
+        #expect(abs(remappedZero[0].startSec - 30.0) < 0.000_001)
+        #expect(abs(remappedZero[0].endSec - 30.0) < 0.000_001)
+        #expect(abs(try #require(remappedZero[0].words?.first).endSec - 30.0) < 0.000_001)
+        #expect(abs(remappedZero[1].startSec - 30.0) < 0.000_001)
+        #expect(abs(remappedZero[1].endSec - 30.0) < 0.000_001)
+        #expect(abs(try #require(remappedZero[1].words?.first).endSec - 30.0) < 0.000_001)
+        #expect(abs(remappedZero[2].startSec - 30.0) < 0.000_001)
+        #expect(abs(remappedZero[2].endSec - 30.0) < 0.000_001)
+
+        // Two-token wordless turn overlapping [0.1s, 0.9s, 5.0s] must prioritize the dominant segments (1 and 2) in order.
+        let sparseWordless = TranscriptTurn(
+            turnID: "sparse-1",
+            startSec: 0.7,
+            endSec: 6.7,
+            track: .mic,
+            speaker: "Me",
+            speakerSource: .trackDefault,
+            text: "Hello world",
+            words: nil
+        )
+        let remapped = SpeechCompactor.remapTurns(
+            [sparseWordless],
+            segments: segments,
+            track: .mic,
+            needsDiarization: false
+        )
+        #expect(remapped.count == 2)
+        #expect(remapped[0].text == "Hello")
+        #expect(abs(remapped[0].startSec - 10.0) < 0.001)
+        #expect(abs(remapped[0].endSec - 10.9) < 0.001)
+        #expect(remapped[1].text == "world")
+        #expect(abs(remapped[1].startSec - 30.0) < 0.001)
+        #expect(abs(remapped[1].endSec - 35.0) < 0.001)
+    }
+
+    @Test
     func privateArchiveBlocksInjectedCloudProvider() async throws {
         let fixture = TestPaths()
         defer { fixture.remove() }

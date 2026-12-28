@@ -78,21 +78,22 @@ public actor ArchiveTranscriber {
             cut = count
         }
         let end = offset + cut
-        let voiced = energies.indices.prefix((cut + bytesPerFrame - 1) / bytesPerFrame)
-            .filter { energies[$0] > threshold }
-        guard voiced.prefix(while: { $0 < cut / bytesPerFrame }).count >= 5,
-              let firstVoiced = voiced.first, let lastVoiced = voiced.last else {
+        let frameCount = (cut + bytesPerFrame - 1) / bytesPerFrame
+        guard let compacted = SpeechCompactor.compact(
+            pcm: pcm,
+            energies: energies,
+            frameCount: frameCount,
+            threshold: threshold,
+            cut: cut,
+            baseOffsetBytes: offset
+        ) else {
             offsets[track] = end
             return []
         }
-
-        let trimStart = max(0, firstVoiced - 15) * bytesPerFrame
-        let trimEnd = min(cut, (lastVoiced + 1 + 15) * bytesPerFrame)
-        let trimmed = pcm.subdata(in: trimStart..<trimEnd)
         try Task.checkCancellation()
         // Finish an in-flight upload when Stop cancels the recording loop.
         let result = try await Task {
-            try await transcribe(trimmed, from: offset + trimStart, track: track, directory: directory)
+            try await transcribe(compacted.pcm, segments: compacted.segments, track: track, directory: directory)
         }.value
         let committed = STTResult(turns: result.turns.map { $0.withID($0.turnID, isFinal: true) },
                                   speechModelUsed: result.speechModelUsed)
@@ -181,7 +182,24 @@ public actor ArchiveTranscriber {
         return saved.turns
     }
 
-    private func transcribe(_ pcm: Data, from offset: Int, track: AudioTrack, directory: URL) async throws -> STTResult {
+    private func transcribe(
+        _ pcm: Data,
+        from offset: Int,
+        track: AudioTrack,
+        directory: URL
+    ) async throws -> STTResult {
+        let startSec = Double(offset) / Double(Self.bytesPerSecond)
+        let durationSec = Double(pcm.count) / Double(Self.bytesPerSecond)
+        let segment = SpeechCompactor.Segment(compactStartSec: 0, originalStartSec: startSec, durationSec: durationSec)
+        return try await transcribe(pcm, segments: [segment], track: track, directory: directory)
+    }
+
+    private func transcribe(
+        _ pcm: Data,
+        segments: [SpeechCompactor.Segment],
+        track: AudioTrack,
+        directory: URL
+    ) async throws -> STTResult {
         let result: STTResult
         if !dispatcher.isCloud,
            let direct = try await dispatcher.transcribe(
@@ -206,19 +224,13 @@ public actor ArchiveTranscriber {
             result = try await dispatcher.transcribe(wavURL: url, track: track, captureMode: meeting.captureMode,
                                                      privacyMode: meeting.privacyMode)
         }
-        let start = Double(offset) / Double(Self.bytesPerSecond)
-        let shifted = result.turns.map { turn in
-            TranscriptTurn(
-                turnID: turn.turnID, startSec: turn.startSec + start, endSec: turn.endSec + start, track: turn.track,
-                speaker: turn.speaker, speakerSource: turn.speakerSource, text: turn.text,
-                speakerCluster: meeting.captureMode.needsDiarization(on: track)
-                    ? "\(track.rawValue):live:\(start):\(turn.speaker)" : "mic:me",
-                words: turn.words?.map {
-                    TranscriptWord(startSec: $0.startSec + start, endSec: $0.endSec + start, text: $0.text)
-                }
-            )
-        }
-        return STTResult(turns: shifted, speechModelUsed: result.speechModelUsed)
+        let remapped = SpeechCompactor.remapTurns(
+            result.turns,
+            segments: segments,
+            track: track,
+            needsDiarization: meeting.captureMode.needsDiarization(on: track)
+        )
+        return STTResult(turns: remapped, speechModelUsed: result.speechModelUsed)
     }
 
     private static func pcm16ToFloatSamples(_ pcm: Data) -> [Float] {
@@ -232,5 +244,323 @@ public actor ArchiveTranscriber {
             }
             return samples
         }
+    }
+}
+
+/// Removes interior silence runs (`> 1.5 s`) from cloud STT chunks while keeping natural padding
+/// around every speech island and mapping returned word/turn timestamps back to original offsets.
+public enum SpeechCompactor {
+    public struct Segment: Equatable, Sendable {
+        public let compactStartSec: Double
+        public let originalStartSec: Double
+        public let durationSec: Double
+
+        public init(compactStartSec: Double, originalStartSec: Double, durationSec: Double) {
+            self.compactStartSec = compactStartSec
+            self.originalStartSec = originalStartSec
+            self.durationSec = durationSec
+        }
+    }
+
+    public struct Compacted: Equatable, Sendable {
+        public let pcm: Data
+        public let segments: [Segment]
+    }
+
+    static let maxBridgeGapFrames = 75   // 1.50 s
+    static let paddingFrames = 15        // 0.30 s
+    static let minVoicedFrames = 5       // 0.10 s
+
+    public static func compact(
+        pcm: Data,
+        energies: [Double],
+        frameCount: Int,
+        threshold: Double,
+        cut: Int,
+        baseOffsetBytes: Int
+    ) -> Compacted? {
+        let bytesPerFrame = EnergyVAD.frameSamples * 2
+        let boundedCut = min(cut, pcm.count) & ~1
+        let fullFrameCount = min(energies.count, boundedCut / bytesPerFrame)
+        let boundedFrames = min(energies.count, frameCount)
+        guard boundedFrames > 0, boundedCut > 0 else { return nil }
+
+        // Single pass: count voiced full frames for the chunk-level VAD gate and group every voiced
+        // frame into islands bridging gaps <= maxBridgeGapFrames (1.5s) so short isolated speech
+        // islands are never discarded once the chunk passes the sustained-speech gate.
+        var totalFullVoiced = 0
+        var islands: [(start: Int, end: Int)] = []
+        var frame = 0
+        while frame < boundedFrames {
+            guard energies[frame] > threshold else {
+                frame += 1
+                continue
+            }
+            let runStart = frame
+            while frame < boundedFrames && energies[frame] > threshold {
+                if frame < fullFrameCount { totalFullVoiced += 1 }
+                frame += 1
+            }
+            let runEnd = frame // exclusive
+            if let last = islands.last, runStart - last.end <= maxBridgeGapFrames {
+                islands[islands.count - 1].end = runEnd
+            } else {
+                islands.append((start: runStart, end: runEnd))
+            }
+        }
+        guard totalFullVoiced >= minVoicedFrames, !islands.isEmpty else { return nil }
+
+        // Pad each island by +/- 15 frames (0.30s), clamp to [0, boundedCut], and merge overlapping/touching byte ranges.
+        var byteRanges: [Range<Int>] = []
+        byteRanges.reserveCapacity(islands.count)
+        for island in islands {
+            let startByte = max(0, island.start - paddingFrames) * bytesPerFrame
+            let endByte = min(boundedCut, (island.end + paddingFrames) * bytesPerFrame) & ~1
+            guard endByte > startByte else { continue }
+            if let prev = byteRanges.last, startByte <= prev.upperBound {
+                byteRanges[byteRanges.count - 1] = prev.lowerBound..<max(prev.upperBound, endByte)
+            } else {
+                byteRanges.append(startByte..<endByte)
+            }
+        }
+        guard !byteRanges.isEmpty else { return nil }
+
+        let bytesPerSec = Double(FlushedWAV.bytesPerSecond)
+        // Fast path: unchanged full buffer reuses the original PCM buffer without copying PCM bytes.
+        if byteRanges.count == 1, let single = byteRanges.first,
+           single.lowerBound == 0, single.upperBound == pcm.count {
+            return Compacted(
+                pcm: pcm,
+                segments: [Segment(
+                    compactStartSec: 0,
+                    originalStartSec: Double(baseOffsetBytes) / bytesPerSec,
+                    durationSec: Double(pcm.count) / bytesPerSec
+                )]
+            )
+        }
+
+        let totalBytes = byteRanges.reduce(0) { $0 + $1.count }
+        var compactedPCM = Data(capacity: totalBytes)
+        var segments: [Segment] = []
+        segments.reserveCapacity(byteRanges.count)
+        let pcmBase = pcm.startIndex
+        var compactBytes = 0
+        for range in byteRanges {
+            compactedPCM.append(pcm[(pcmBase + range.lowerBound)..<(pcmBase + range.upperBound)])
+            segments.append(Segment(
+                compactStartSec: Double(compactBytes) / bytesPerSec,
+                originalStartSec: Double(baseOffsetBytes + range.lowerBound) / bytesPerSec,
+                durationSec: Double(range.count) / bytesPerSec
+            ))
+            compactBytes += range.count
+        }
+        return Compacted(pcm: compactedPCM, segments: segments)
+    }
+
+    public static func remapTimestamp(
+        _ compactSec: Double,
+        segments: [Segment],
+        isEnd: Bool = false
+    ) -> (time: Double, segmentIndex: Int) {
+        guard !segments.isEmpty else { return (compactSec, 0) }
+        if compactSec <= segments[0].compactStartSec {
+            return (segments[0].originalStartSec, 0)
+        }
+        for (index, seg) in segments.enumerated() {
+            // Use the next segment's compactStartSec as the canonical interior boundary to avoid
+            // floating-point drift from `compactStartSec + durationSec`.
+            let segEnd = (index + 1 < segments.count)
+                ? segments[index + 1].compactStartSec
+                : (seg.compactStartSec + seg.durationSec)
+            let matchesSegment = isEnd ? (compactSec <= segEnd) : (compactSec < segEnd)
+            if matchesSegment || index == segments.count - 1 {
+                let offset = min(max(0, compactSec - seg.compactStartSec), seg.durationSec)
+                return (seg.originalStartSec + offset, index)
+            }
+        }
+        let last = segments[segments.count - 1]
+        return (last.originalStartSec + last.durationSec, segments.count - 1)
+    }
+
+    static func remapTurns(
+        _ turns: [TranscriptTurn],
+        segments: [Segment],
+        track: AudioTrack,
+        needsDiarization: Bool
+    ) -> [TranscriptTurn] {
+        guard let firstSeg = segments.first else { return turns }
+        var usedIDs = Set<String>()
+        usedIDs.reserveCapacity(turns.count)
+        for turn in turns { usedIDs.insert(turn.turnID) }
+
+        func nextSplitID(base: String, partIndex: Int) -> String {
+            guard partIndex > 0 else { return base }
+            var suffix = partIndex
+            var candidate = "\(base)#s\(suffix)"
+            while !usedIDs.insert(candidate).inserted {
+                suffix += 1
+                candidate = "\(base)#s\(suffix)"
+            }
+            return candidate
+        }
+
+        var output: [TranscriptTurn] = []
+        output.reserveCapacity(turns.count)
+
+        for turn in turns {
+            let cluster = needsDiarization
+                ? "\(track.rawValue):live:\(firstSeg.originalStartSec):\(turn.speaker)"
+                : "mic:me"
+            if turn.endSec <= turn.startSec {
+                let mappedStart = remapTimestamp(turn.startSec, segments: segments, isEnd: false)
+                let mappedWords = turn.words?.map {
+                    TranscriptWord(startSec: mappedStart.time, endSec: mappedStart.time, text: $0.text)
+                }
+                output.append(TranscriptTurn(
+                    turnID: turn.turnID, isFinal: turn.isFinal,
+                    startSec: mappedStart.time, endSec: mappedStart.time,
+                    track: turn.track, speaker: turn.speaker, speakerSource: turn.speakerSource,
+                    text: turn.text, speakerCluster: cluster, words: mappedWords
+                ))
+                continue
+            }
+            if let words = turn.words, !words.isEmpty {
+                var remappedWords: [(word: TranscriptWord, segIdx: Int)] = []
+                remappedWords.reserveCapacity(words.count)
+                for w in words {
+                    let mappedStart = remapTimestamp(w.startSec, segments: segments, isEnd: false)
+                    let startSec = mappedStart.time
+                    let endSec: Double
+                    if w.endSec <= w.startSec {
+                        endSec = startSec
+                    } else {
+                        let mappedEnd = remapTimestamp(w.endSec, segments: segments, isEnd: true)
+                        if mappedEnd.segmentIndex == mappedStart.segmentIndex {
+                            endSec = max(startSec, mappedEnd.time)
+                        } else if mappedEnd.segmentIndex > mappedStart.segmentIndex {
+                            endSec = max(startSec, segments[mappedStart.segmentIndex].originalStartSec
+                                         + segments[mappedStart.segmentIndex].durationSec)
+                        } else {
+                            endSec = startSec
+                        }
+                    }
+                    remappedWords.append((TranscriptWord(startSec: startSec, endSec: endSec, text: w.text),
+                                          mappedStart.segmentIndex))
+                }
+                // Split any turn whose words crossed a spliced interior-silence gap so turn spans never bridge silence.
+                var sliceStart = 0
+                var partIndex = 0
+                while sliceStart < remappedWords.count {
+                    var sliceEnd = sliceStart + 1
+                    while sliceEnd < remappedWords.count
+                        && remappedWords[sliceEnd].segIdx == remappedWords[sliceStart].segIdx {
+                        sliceEnd += 1
+                    }
+                    let sliceWords = remappedWords[sliceStart..<sliceEnd].map(\.word)
+                    let id = nextSplitID(base: turn.turnID, partIndex: partIndex)
+                    let text = (sliceStart == 0 && sliceEnd == remappedWords.count)
+                        ? turn.text
+                        : TranscriptTextFormatter.normalize(sliceWords.map(\.text).joined(separator: " "))
+                    let partStart = sliceWords.reduce(sliceWords[0].startSec) { min($0, $1.startSec) }
+                    let partEnd = max(partStart, sliceWords.reduce(sliceWords[0].endSec) { max($0, $1.endSec) })
+                    output.append(TranscriptTurn(
+                        turnID: id, isFinal: turn.isFinal, startSec: partStart, endSec: partEnd,
+                        track: turn.track, speaker: turn.speaker, speakerSource: turn.speakerSource,
+                        text: text, speakerCluster: cluster, words: sliceWords
+                    ))
+                    partIndex += 1
+                    sliceStart = sliceEnd
+                }
+            } else {
+                let mappedStart = remapTimestamp(turn.startSec, segments: segments, isEnd: false)
+                let mappedEnd = remapTimestamp(turn.endSec, segments: segments, isEnd: true)
+                if mappedStart.segmentIndex == mappedEnd.segmentIndex {
+                    let startSec = mappedStart.time
+                    let endSec = max(startSec, mappedEnd.time)
+                    output.append(TranscriptTurn(
+                        turnID: turn.turnID, isFinal: turn.isFinal, startSec: startSec, endSec: endSec,
+                        track: turn.track, speaker: turn.speaker, speakerSource: turn.speakerSource,
+                        text: turn.text, speakerCluster: cluster, words: nil
+                    ))
+                } else if mappedEnd.segmentIndex < mappedStart.segmentIndex {
+                    output.append(TranscriptTurn(
+                        turnID: turn.turnID, isFinal: turn.isFinal,
+                        startSec: mappedStart.time, endSec: mappedStart.time,
+                        track: turn.track, speaker: turn.speaker, speakerSource: turn.speakerSource,
+                        text: turn.text, speakerCluster: cluster, words: nil
+                    ))
+                } else {
+                    // Wordless turn crossed one or more spliced gaps: split across overlapping segments
+                    // so no turn bridges removed silence.
+                    let overlaps: [(segIndex: Int, origStart: Double, origEnd: Double, duration: Double)] =
+                        (mappedStart.segmentIndex...mappedEnd.segmentIndex).compactMap { i in
+                        let seg = segments[i]
+                        let segEnd = (i + 1 < segments.count)
+                            ? segments[i + 1].compactStartSec
+                            : (seg.compactStartSec + seg.durationSec)
+                        let cStart = max(turn.startSec, seg.compactStartSec)
+                        let cEnd = min(turn.endSec, segEnd)
+                        let dur = cEnd - cStart
+                        guard dur > 0 else { return nil }
+                        let oStart = seg.originalStartSec + min(max(0, cStart - seg.compactStartSec), seg.durationSec)
+                        let oEnd = seg.originalStartSec + min(max(0, cEnd - seg.compactStartSec), seg.durationSec)
+                        return (segIndex: i, origStart: oStart, origEnd: max(oStart, oEnd), duration: dur)
+                    }
+                    let tokens = turn.text.split(whereSeparator: \.isWhitespace).map(String.init)
+                    if overlaps.count <= 1 || tokens.count <= 1 {
+                        let chosen = overlaps.max(by: { $0.duration < $1.duration })
+                        let startSec = chosen?.origStart ?? mappedStart.time
+                        let endSec = chosen?.origEnd ?? mappedStart.time
+                        output.append(TranscriptTurn(
+                            turnID: turn.turnID, isFinal: turn.isFinal, startSec: startSec, endSec: endSec,
+                            track: turn.track, speaker: turn.speaker, speakerSource: turn.speakerSource,
+                            text: turn.text, speakerCluster: cluster, words: nil
+                        ))
+                    } else {
+                        // When fewer tokens exist than overlapping segments, pick the most representative
+                        // overlaps by duration while preserving chronological order.
+                        let targetOverlaps: [(segIndex: Int, origStart: Double, origEnd: Double, duration: Double)]
+                        if tokens.count < overlaps.count {
+                            targetOverlaps = overlaps
+                                .sorted { lhs, rhs in
+                                    lhs.duration != rhs.duration ? lhs.duration > rhs.duration : lhs.segIndex < rhs.segIndex
+                                }
+                                .prefix(tokens.count)
+                                .sorted { $0.segIndex < $1.segIndex }
+                        } else {
+                            targetOverlaps = overlaps
+                        }
+                        let totalDuration = targetOverlaps.reduce(0.0) { $0 + $1.duration }
+                        var tokenCursor = 0
+                        var partIndex = 0
+                        for (idx, ov) in targetOverlaps.enumerated() {
+                            guard tokenCursor < tokens.count else { break }
+                            let remainingTokens = tokens.count - tokenCursor
+                            let remainingSegs = targetOverlaps.count - idx
+                            let count: Int
+                            if idx == targetOverlaps.count - 1 {
+                                count = remainingTokens
+                            } else {
+                                let proportional = Int((Double(tokens.count) * (ov.duration / totalDuration)).rounded())
+                                let maxAllowed = remainingTokens - max(0, remainingSegs - 1)
+                                count = min(max(1, proportional), max(1, maxAllowed))
+                            }
+                            let pieceText = TranscriptTextFormatter.normalize(
+                                tokens[tokenCursor..<(tokenCursor + count)].joined(separator: " ")
+                            )
+                            tokenCursor += count
+                            output.append(TranscriptTurn(
+                                turnID: nextSplitID(base: turn.turnID, partIndex: partIndex),
+                                isFinal: turn.isFinal, startSec: ov.origStart, endSec: ov.origEnd,
+                                track: turn.track, speaker: turn.speaker, speakerSource: turn.speakerSource,
+                                text: pieceText, speakerCluster: cluster, words: nil
+                            ))
+                            partIndex += 1
+                        }
+                    }
+                }
+            }
+        }
+        return output
     }
 }

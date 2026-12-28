@@ -92,6 +92,8 @@ struct SettingsView: View {
                                       prompt: Text("en, ru"))
                                 .help("Enter comma-separated language codes. An empty list uses Auto.")
                         }
+                        Toggle("AssemblyAI Keyterms Prompting", isOn: $settings.cloudKeytermsPrompting)
+                            .help("Send dictionary terms, attendees, and People names to AssemblyAI (+$0.05/hr add-on). Local dictionary replacements always run at no cost.")
                         credentialField("AssemblyAI API Key", saveTitle: "Save AssemblyAI Key",
                                         value: $draft.assemblyKey, account: "assemblyai",
                                         saved: settings.hasSavedAssemblyAIKey)

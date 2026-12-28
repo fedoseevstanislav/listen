@@ -48,6 +48,9 @@ final class AppSettings {
     var speechLanguageCodesCustom: String {
         didSet { defaults.set(speechLanguageCodesCustom, forKey: "speechLanguageCodesCustom") }
     }
+    var cloudKeytermsPrompting: Bool {
+        didSet { defaults.set(cloudKeytermsPrompting, forKey: "cloudKeytermsPrompting") }
+    }
     var resolvedSpeechLanguageCodes: [String] {
         switch speechLanguagePreset {
         case .auto: []
@@ -154,6 +157,7 @@ final class AppSettings {
         speechLanguagePreset = defaults.string(forKey: "speechLanguagePreset")
             .flatMap(TranscriptionLanguagePreset.init(rawValue:)) ?? .auto
         speechLanguageCodesCustom = defaults.string(forKey: "speechLanguageCodesCustom") ?? ""
+        cloudKeytermsPrompting = defaults.object(forKey: "cloudKeytermsPrompting") as? Bool ?? false
         notesEngine = defaults.string(forKey: "notesEngine").flatMap(NotesEngine.init(rawValue:)) ?? .codex
         autoEnhanceNotes = defaults.object(forKey: "autoEnhanceNotes") as? Bool ?? true
         defaultEnhanceTemplate = defaults.string(forKey: "defaultEnhanceTemplate").flatMap(EnhanceTemplate.init(rawValue:))

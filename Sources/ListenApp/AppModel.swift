@@ -765,9 +765,11 @@ final class AppModel: ObservableObject {
             guard let key = try settings.assemblyAIKey(), !key.isEmpty else {
                 throw DictationController.ConfigurationError.missingSpeechCredential
             }
+            let keyterms = settings.cloudKeytermsPrompting ? speechKeyterms() : []
             return STTDispatcher(provider: AssemblyAIProvider(apiKey: key, maxPollAttempts: 90,
-                                                               keytermsPrompt: speechKeyterms(),
-                                                               languageCodes: settings.resolvedSpeechLanguageCodes))
+                                                               keytermsPrompt: keyterms,
+                                                               languageCodes: settings.resolvedSpeechLanguageCodes,
+                                                               enableCloudDiarization: false))
         }
     }
 
@@ -1485,14 +1487,16 @@ final class AppModel: ObservableObject {
             startRecordingLevels(for: id, engine: engine)
             await startScreenshots(for: document, store: store)
             let dictionary = self.dictionary
-            let keyterms = key != nil ? speechKeyterms(attendees: document.attendeeNames) : []
+            let keyterms = (key != nil && settings.cloudKeytermsPrompting)
+                ? speechKeyterms(attendees: document.attendeeNames) : []
             let languageCodes = settings.resolvedSpeechLanguageCodes
             let transcriber = Task<ArchiveTranscriber, any Error> {
                 let provider: any STTProvider
                 if let key {
                     provider = AssemblyAIProvider(apiKey: key, maxPollAttempts: 90,
                                                   keytermsPrompt: keyterms,
-                                                  languageCodes: languageCodes)
+                                                  languageCodes: languageCodes,
+                                                  enableCloudDiarization: false)
                 } else {
                     provider = try await FluidAudioParakeetProvider(diarizeChunks: false,
                                                                    cachedModelsOnly: cachedModelsOnly)

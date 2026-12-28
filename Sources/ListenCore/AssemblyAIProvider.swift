@@ -48,17 +48,19 @@ public struct AssemblyAIProvider: STTProvider {
     private let maxPollAttempts: Int
     private let voiceprints: (any SpeakerVoiceprintMatching)?
     private let keytermsPrompt: [String]
+    private let enableCloudDiarization: Bool
 
     public init(apiKey: String, transport: any HTTPTransport = URLSessionHTTPTransport(),
                 pollInterval: Duration = .seconds(1), maxPollAttempts: Int = 900,
                 voiceprints: (any SpeakerVoiceprintMatching)? = nil, keytermsPrompt: [String] = [],
-                languageCodes: [String] = []) {
+                languageCodes: [String] = [], enableCloudDiarization: Bool = true) {
         self.apiKey = apiKey
         self.transport = transport
         self.pollInterval = pollInterval
         self.maxPollAttempts = max(1, maxPollAttempts)
         self.voiceprints = voiceprints
         self.keytermsPrompt = keytermsPrompt
+        self.enableCloudDiarization = enableCloudDiarization
         var seen: Set<String> = []
         self.languageCodes = languageCodes.compactMap { value in
             let code = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -109,7 +111,7 @@ public struct AssemblyAIProvider: STTProvider {
                                track: AudioTrack, captureMode: CaptureMode) async throws -> STTResult {
         var submit = request("transcript", method: "POST")
         submit.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let diarize = captureMode.needsDiarization(on: track)
+        let diarize = enableCloudDiarization && captureMode.needsDiarization(on: track)
         submit.httpBody = try JSONEncoder().encode(Submission(audio_url: uploadURL, speech_models: [id],
             keyterms_prompt: keytermsPrompt.isEmpty ? nil : keytermsPrompt, speaker_labels: diarize,
             language_detection: languageCodes.isEmpty ? true : nil,
@@ -165,10 +167,20 @@ public struct AssemblyAIProvider: STTProvider {
             let verifiedWords = !words.isEmpty && reconstructed == normalizedTranscription ? words : nil
             if !transcription.isEmpty {
                 let end = words.last?.endSec ?? result.audio_duration ?? fallbackDuration()
-                turns = [TranscriptTurn(startSec: words.first?.startSec ?? 0, endSec: end, track: track,
-                                        speaker: "Me", speakerSource: .trackDefault,
-                                        text: normalizedTranscription,
-                                        words: verifiedWords)]
+                if captureMode.needsDiarization(on: track), let verifiedWords {
+                    turns = ProvisionalTranscript.turns(
+                        words: verifiedWords,
+                        text: normalizedTranscription,
+                        track: track,
+                        duration: end
+                    )
+                } else {
+                    turns = [TranscriptTurn(startSec: words.first?.startSec ?? 0, endSec: end, track: track,
+                                            speaker: ProvisionalTranscript.speaker(for: track),
+                                            speakerSource: .trackDefault,
+                                            text: normalizedTranscription,
+                                            words: verifiedWords)]
+                }
             }
         }
         if diarize, let voiceprints, let wavURLForVoiceprints {
