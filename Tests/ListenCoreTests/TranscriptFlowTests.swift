@@ -590,4 +590,119 @@ struct TranscriptFlowTests {
         let repeatedLongResult = TranscriptParagraph.coalescing([shortSys, repeatedLongMic])
         #expect(repeatedLongResult.first { $0.id == "mic-u-long" }?.text == repeatedLongText)
     }
+
+    @Test
+    func fillerLoopFilterStripsThreePlusHumLoopsWhilePreservingShortAcknowledgmentsAndSpeech() {
+        // 1. Short 1x and 2x acknowledgments are preserved verbatim (both worded and wordless).
+        let shortTwo = [
+            TranscriptWord(startSec: 0.0, endSec: 0.3, text: "Mm"),
+            TranscriptWord(startSec: 0.3, endSec: 0.6, text: "hmm."),
+            TranscriptWord(startSec: 0.8, endSec: 1.1, text: "Uh-huh."),
+        ]
+        #expect(FillerLoopFilter.filterWords(shortTwo) == shortTwo)
+        #expect(FillerLoopFilter.filterText("Mm hmm. Uh-huh.") == "Mm hmm. Uh-huh.")
+
+        // 2. Real lexical Russian and English repetition ("Да, да, да, согласен") is untouched.
+        let russianYes = "Да, да, да, да, согласен."
+        #expect(FillerLoopFilter.filterText(russianYes) == russianYes)
+
+        // 3. Trailing >= 3x "mm hmm" hallucination loop is stripped while preserving real speech and timings.
+        let trailingLoop = [
+            TranscriptWord(startSec: 1.0, endSec: 1.4, text: "Нет"),
+            TranscriptWord(startSec: 1.4, endSec: 1.9, text: "смысла."),
+            TranscriptWord(startSec: 2.5, endSec: 2.8, text: "mm"),
+            TranscriptWord(startSec: 2.8, endSec: 3.1, text: "hmm"),
+            TranscriptWord(startSec: 3.2, endSec: 3.5, text: "mm"),
+            TranscriptWord(startSec: 3.5, endSec: 3.8, text: "hmm"),
+            TranscriptWord(startSec: 3.9, endSec: 4.2, text: "mm"),
+            TranscriptWord(startSec: 4.2, endSec: 4.5, text: "hmm"),
+        ]
+        let cleanedTrailing = FillerLoopFilter.filterWords(trailingLoop)
+        #expect(cleanedTrailing.map(\.text) == ["Нет", "смысла."])
+        #expect(cleanedTrailing.last?.endSec == 1.9)
+
+        // 4. Pure mixed "uh huh" + "mm hmm" loop drops to empty.
+        let pureLoop = [
+            TranscriptWord(startSec: 0.0, endSec: 0.2, text: "uh"),
+            TranscriptWord(startSec: 0.2, endSec: 0.4, text: "huh"),
+            TranscriptWord(startSec: 0.5, endSec: 0.7, text: "uh"),
+            TranscriptWord(startSec: 0.7, endSec: 0.9, text: "huh"),
+            TranscriptWord(startSec: 1.0, endSec: 1.2, text: "mm-hmm"),
+        ]
+        #expect(FillerLoopFilter.filterWords(pureLoop).isEmpty)
+        #expect(FillerLoopFilter.filterText("uh huh uh huh mm hmm mm hmm").isEmpty)
+
+        // 5. Mid-utterance loop between two real clauses removes only the loop.
+        let midText = "First point. Mm-hmm. Mm-hmm. Mm-hmm. Mm-hmm. Second point."
+        #expect(FillerLoopFilter.filterText(midText) == "First point. Second point.")
+
+        // 6. Multi-word single TranscriptWord tokens ("mm hmm") count as 1 unit each.
+        let compoundLoop = [
+            TranscriptWord(startSec: 0.0, endSec: 0.4, text: "mm hmm"),
+            TranscriptWord(startSec: 0.5, endSec: 0.9, text: "mm hmm"),
+            TranscriptWord(startSec: 1.0, endSec: 1.4, text: "mm hmm"),
+            TranscriptWord(startSec: 2.0, endSec: 2.5, text: "Продолжаем."),
+        ]
+        #expect(FillerLoopFilter.filterWords(compoundLoop).map(\.text) == ["Продолжаем."])
+
+        // 7. Overlapping prefix tokens ("uh uh huh mm-hmm", "mm mm hmm mm-hmm") resolve cleanly as 3 units.
+        let overlapWords = [
+            TranscriptWord(startSec: 0.0, endSec: 0.2, text: "uh"),
+            TranscriptWord(startSec: 0.2, endSec: 0.4, text: "uh"),
+            TranscriptWord(startSec: 0.4, endSec: 0.6, text: "huh"),
+            TranscriptWord(startSec: 0.7, endSec: 0.9, text: "mm-hmm"),
+            TranscriptWord(startSec: 1.2, endSec: 1.6, text: "Done."),
+        ]
+        #expect(FillerLoopFilter.filterWords(overlapWords).map(\.text) == ["Done."])
+        #expect(FillerLoopFilter.filterText("uh uh huh mm-hmm Done.") == "Done.")
+        let mmOverlapWords = [
+            TranscriptWord(startSec: 0.0, endSec: 0.2, text: "mm"),
+            TranscriptWord(startSec: 0.2, endSec: 0.4, text: "mm"),
+            TranscriptWord(startSec: 0.4, endSec: 0.6, text: "hmm"),
+            TranscriptWord(startSec: 0.7, endSec: 0.9, text: "mm-hmm"),
+            TranscriptWord(startSec: 1.2, endSec: 1.6, text: "Next."),
+        ]
+        #expect(FillerLoopFilter.filterWords(mmOverlapWords).map(\.text) == ["Next."])
+        #expect(FillerLoopFilter.filterText("mm mm hmm mm-hmm Next.") == "Next.")
+
+        // 8. Measurement units ("5 mm.") following numbers are never misclassified as nasal hums.
+        let measureWords = [
+            TranscriptWord(startSec: 0.0, endSec: 0.3, text: "Set"),
+            TranscriptWord(startSec: 0.3, endSec: 0.5, text: "it"),
+            TranscriptWord(startSec: 0.5, endSec: 0.7, text: "to"),
+            TranscriptWord(startSec: 0.7, endSec: 1.0, text: "5"),
+            TranscriptWord(startSec: 1.0, endSec: 1.3, text: "mm."),
+            TranscriptWord(startSec: 1.5, endSec: 1.7, text: "Uh,"),
+            TranscriptWord(startSec: 1.8, endSec: 2.0, text: "uh,"),
+            TranscriptWord(startSec: 2.1, endSec: 2.5, text: "continue."),
+        ]
+        #expect(FillerLoopFilter.filterWords(measureWords) == measureWords)
+        #expect(FillerLoopFilter.filterText("Set it to 5 mm. Uh, uh, continue.") == "Set it to 5 mm. Uh, uh, continue.")
+        #expect(FillerLoopFilter.filterText("Set it to 5 mm. Hmm, hmm, hmm. Next.") == "Set it to 5 mm. Next.")
+        let measureLoopWords = [
+            TranscriptWord(startSec: 0.0, endSec: 0.3, text: "Set"),
+            TranscriptWord(startSec: 0.3, endSec: 0.5, text: "it"),
+            TranscriptWord(startSec: 0.5, endSec: 0.7, text: "to"),
+            TranscriptWord(startSec: 0.7, endSec: 1.0, text: "5"),
+            TranscriptWord(startSec: 1.0, endSec: 1.3, text: "mm."),
+            TranscriptWord(startSec: 1.5, endSec: 1.7, text: "Hmm,"),
+            TranscriptWord(startSec: 1.8, endSec: 2.0, text: "hmm,"),
+            TranscriptWord(startSec: 2.1, endSec: 2.3, text: "hmm."),
+            TranscriptWord(startSec: 2.5, endSec: 2.9, text: "Next."),
+        ]
+        #expect(FillerLoopFilter.filterWords(measureLoopWords).map(\.text) == ["Set", "it", "to", "5", "mm.", "Next."])
+        let compoundMeasureKeep = [
+            TranscriptWord(startSec: 0.0, endSec: 0.3, text: "5"),
+            TranscriptWord(startSec: 0.3, endSec: 0.7, text: "mm hmm"),
+            TranscriptWord(startSec: 0.8, endSec: 1.0, text: "hmm"),
+            TranscriptWord(startSec: 1.1, endSec: 1.3, text: "hmm"),
+            TranscriptWord(startSec: 1.5, endSec: 1.9, text: "Next."),
+        ]
+        #expect(FillerLoopFilter.filterWords(compoundMeasureKeep) == compoundMeasureKeep)
+        let compoundMeasureStrip = compoundMeasureKeep.dropLast() + [
+            TranscriptWord(startSec: 1.4, endSec: 1.6, text: "hmm"),
+            TranscriptWord(startSec: 1.7, endSec: 2.0, text: "Next."),
+        ]
+        #expect(FillerLoopFilter.filterWords(Array(compoundMeasureStrip)).map(\.text) == ["5", "mm hmm", "Next."])
+    }
 }
