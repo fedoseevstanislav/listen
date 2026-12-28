@@ -191,4 +191,34 @@ import Testing
         TranscriptShareExport.removeTemporaryEntry(for: unrelated)
         #expect(FileManager.default.fileExists(atPath: unrelated.path))
     }
+
+    @Test func relaunchPruneSchedulesRemainingTTLForUnexpiredExports() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("listen-share-relaunch-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let paragraph = makeParagraph(speaker: "Me", text: "Survives relaunch briefly.", startSec: 0)
+        let fileURL = try TranscriptShareExport.writeTemporaryFile(
+            title: "Relaunch Share",
+            startedAt: Date(),
+            endedAt: nil,
+            participants: ["Me"],
+            paragraphs: [paragraph],
+            baseDirectory: root
+        )
+
+        let scheduled = TranscriptShareExport.pruneAndScheduleRemaining(
+            baseDirectory: root,
+            now: Date(),
+            maxAge: 0.08
+        )
+        #expect(scheduled.count == 1)
+        #expect(FileManager.default.fileExists(atPath: fileURL.path))
+
+        for task in scheduled {
+            await task.value
+        }
+        #expect(!FileManager.default.fileExists(atPath: fileURL.deletingLastPathComponent().path))
+    }
 }

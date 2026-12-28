@@ -788,7 +788,7 @@ final class AppModel: ObservableObject {
             }
             do { try AudioArchiveSweeper.sweepOrphanedTempAudio(in: initial) }
             catch { self.error = "Listen could not remove leftover dictation audio." }
-            Task.detached(priority: .utility) { TranscriptShareExport.pruneTemporaryFiles() }
+            Task.detached(priority: .utility) { _ = TranscriptShareExport.pruneAndScheduleRemaining() }
             await configureStorage(initial)
         } catch {
             self.error = "Listen could not open its meeting storage."

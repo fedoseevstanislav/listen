@@ -88,18 +88,49 @@ public enum TranscriptShareExport: Sendable {
             throw error
         }
 
-        pruneTemporaryFiles(in: shareRoot, keeping: bundleName, now: now)
+        _ = pruneTemporaryFiles(in: shareRoot, keeping: bundleName, now: now, maxAge: maxFileAgeSec)
         return fileURL
     }
 
     public static func pruneTemporaryFiles(
         baseDirectory: URL = FileManager.default.temporaryDirectory,
         keeping protectedName: String? = nil,
-        now: Date = Date()
+        now: Date = Date(),
+        maxAge: TimeInterval = maxFileAgeSec
     ) {
         let shareRoot = canonicalBaseDirectory(baseDirectory)
             .appendingPathComponent(temporaryFolderName, isDirectory: true)
-        pruneTemporaryFiles(in: shareRoot, keeping: protectedName, now: now)
+        _ = pruneTemporaryFiles(in: shareRoot, keeping: protectedName, now: now, maxAge: maxAge)
+    }
+
+    @discardableResult
+    public static func pruneAndScheduleRemaining(
+        baseDirectory: URL = FileManager.default.temporaryDirectory,
+        now: Date = Date(),
+        maxAge: TimeInterval = maxFileAgeSec
+    ) -> [Task<Void, Never>] {
+        let shareRoot = canonicalBaseDirectory(baseDirectory)
+            .appendingPathComponent(temporaryFolderName, isDirectory: true)
+        let surviving = pruneTemporaryFiles(in: shareRoot, keeping: nil, now: now, maxAge: maxAge)
+        return surviving.map { item in
+            let remaining = min(maxAge, max(0, item.remainingSec))
+            let target = item.url
+            let isDir = item.isDir
+            return Task.detached(priority: .background) {
+                if remaining > 0 {
+                    do {
+                        try await Task.sleep(for: .seconds(remaining))
+                    } catch {
+                        return
+                    }
+                }
+                if isDir {
+                    try? DurableFile.removeDirectory(at: target)
+                } else {
+                    _ = unlink(target.path)
+                }
+            }
+        }
     }
 
     public static func removeTemporaryEntry(for fileURL: URL) {
@@ -167,16 +198,21 @@ public enum TranscriptShareExport: Sendable {
         return shareRoot
     }
 
-    private static func pruneTemporaryFiles(in shareRoot: URL, keeping protectedName: String?, now: Date) {
+    private static func pruneTemporaryFiles(
+        in shareRoot: URL,
+        keeping protectedName: String?,
+        now: Date,
+        maxAge: TimeInterval
+    ) -> [(url: URL, remainingSec: TimeInterval, isDir: Bool)] {
         var rootInfo = stat()
         guard lstat(shareRoot.path, &rootInfo) == 0,
-              rootInfo.st_mode & S_IFMT == S_IFDIR else { return }
+              rootInfo.st_mode & S_IFMT == S_IFDIR else { return [] }
 
         guard let entries = try? FileManager.default.contentsOfDirectory(
             at: shareRoot,
             includingPropertiesForKeys: nil,
             options: []
-        ) else { return }
+        ) else { return [] }
 
         var candidates: [(url: URL, name: String, modifiedAt: Date, isDir: Bool)] = []
         for entry in entries {
@@ -185,26 +221,29 @@ public enum TranscriptShareExport: Sendable {
             var info = stat()
             guard lstat(entry.path, &info) == 0 else { continue }
             let isDir = (info.st_mode & S_IFMT) == S_IFDIR
+            let entryURL = shareRoot.appendingPathComponent(name, isDirectory: isDir)
             let modified = Date(timeIntervalSince1970: Double(info.st_mtimespec.tv_sec)
                                 + Double(info.st_mtimespec.tv_nsec) / 1_000_000_000)
-            candidates.append((entry, name, modified, isDir))
+            candidates.append((entryURL, name, modified, isDir))
         }
 
         candidates.sort { $0.modifiedAt > $1.modifiedAt }
         let allowedOthers = max(0, maxRetainedFiles - (protectedName == nil ? 0 : 1))
-        var kept = 0
+        var kept: [(url: URL, remainingSec: TimeInterval, isDir: Bool)] = []
         for item in candidates {
-            let expired = now.timeIntervalSince(item.modifiedAt) > maxFileAgeSec
-            if expired || kept >= allowedOthers {
+            let age = now.timeIntervalSince(item.modifiedAt)
+            let expired = age > maxAge
+            if expired || kept.count >= allowedOthers {
                 if item.isDir {
                     try? DurableFile.removeDirectory(at: item.url)
                 } else {
                     _ = unlink(item.url.path)
                 }
             } else {
-                kept += 1
+                kept.append((item.url, maxAge - max(0, age), item.isDir))
             }
         }
+        return kept
     }
 
     private static func sanitizeFilenameComponent(_ raw: String) -> String {
