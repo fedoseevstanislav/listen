@@ -655,6 +655,29 @@ struct TranscriptFlowTests {
         ]
         #expect(FillerLoopFilter.filterWords(overlapWords).map(\.text) == ["Done."])
         #expect(FillerLoopFilter.filterText("uh uh huh mm-hmm Done.") == "Done.")
+        let mmOverlapWords = [
+            TranscriptWord(startSec: 0.0, endSec: 0.2, text: "mm"),
+            TranscriptWord(startSec: 0.2, endSec: 0.4, text: "mm"),
+            TranscriptWord(startSec: 0.4, endSec: 0.6, text: "hmm"),
+            TranscriptWord(startSec: 0.7, endSec: 0.9, text: "mm-hmm"),
+            TranscriptWord(startSec: 1.2, endSec: 1.6, text: "Next."),
+        ]
+        #expect(FillerLoopFilter.filterWords(mmOverlapWords).map(\.text) == ["Next."])
         #expect(FillerLoopFilter.filterText("mm mm hmm mm-hmm Next.") == "Next.")
+
+        // 8. Measurement units ("5 mm.") following numbers are never misclassified as nasal hums.
+        let measureWords = [
+            TranscriptWord(startSec: 0.0, endSec: 0.3, text: "Set"),
+            TranscriptWord(startSec: 0.3, endSec: 0.5, text: "it"),
+            TranscriptWord(startSec: 0.5, endSec: 0.7, text: "to"),
+            TranscriptWord(startSec: 0.7, endSec: 1.0, text: "5"),
+            TranscriptWord(startSec: 1.0, endSec: 1.3, text: "mm."),
+            TranscriptWord(startSec: 1.5, endSec: 1.7, text: "Uh,"),
+            TranscriptWord(startSec: 1.8, endSec: 2.0, text: "uh,"),
+            TranscriptWord(startSec: 2.1, endSec: 2.5, text: "continue."),
+        ]
+        #expect(FillerLoopFilter.filterWords(measureWords) == measureWords)
+        #expect(FillerLoopFilter.filterText("Set it to 5 mm. Uh, uh, continue.") == "Set it to 5 mm. Uh, uh, continue.")
+        #expect(FillerLoopFilter.filterText("Set it to 5 mm. Hmm, hmm, hmm. Next.") == "Set it to 5 mm. Next.")
     }
 }

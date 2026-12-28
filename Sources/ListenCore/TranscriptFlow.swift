@@ -11,7 +11,7 @@ enum TranscriptTextFormatter {
 
 /// Strips consecutive (`>= 3` units) non-lexical nasal-hum decoding loops (e.g. `"mm hmm mm hmm mm hmm..."`,
 /// `"uh huh uh huh uh huh..."`) emitted by local transducer ASR models on quiet breaths/hums, while preserving
-/// normal 1–2x acknowledgments (`"Mm-hmm."`, `"Uh-huh, mm-hmm."`) and all lexical speech intact.
+/// normal 1–2x acknowledgments (`"Mm-hmm."`, `"Uh-huh, mm-hmm."`), numeric measurements (`"5 mm"`), and all lexical speech.
 public enum FillerLoopFilter {
     private static let minLoopUnits = 3
     private static let trimChars = CharacterSet.punctuationCharacters.union(.symbols)
@@ -29,21 +29,40 @@ public enum FillerLoopFilter {
     private static func normalize<S: StringProtocol>(_ raw: S) -> String {
         let trimmed = raw.trimmingCharacters(in: trimChars).lowercased()
         guard trimmed.contains(where: \.isWhitespace) else { return trimmed }
-        return trimmed.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        var collapsed = ""
+        collapsed.reserveCapacity(trimmed.count)
+        var inSpace = false
+        for ch in trimmed {
+            if ch.isWhitespace {
+                if !inSpace && !collapsed.isEmpty {
+                    collapsed.append(" ")
+                    inSpace = true
+                }
+            } else {
+                collapsed.append(ch)
+                inSpace = false
+            }
+        }
+        return collapsed
     }
 
-    /// True single-pass filter with 1-token lookahead: allocates no output buffer when no loop is found.
-    private static func filterItems<T, S: StringProtocol>(_ items: [T], text: (T) -> S) -> [T]? {
-        let count = items.count
-        guard count >= minLoopUnits else { return nil }
-        var kept: [T]?
+    private static func isNumericToken(_ normalized: String) -> Bool {
+        guard let last = normalized.last else { return false }
+        return last.isASCII && last.isNumber
+    }
+
+    public static func filterWords(_ words: [TranscriptWord]) -> [TranscriptWord] {
+        let count = words.count
+        guard count >= minLoopUnits else { return words }
+        var kept: [TranscriptWord]?
         var i = 0
         var cachedIndex = -1
         var cachedNorm = ""
+        var prevNumeric = false
 
         func normAt(_ idx: Int) -> String {
             if idx == cachedIndex { return cachedNorm }
-            let val = normalize(text(items[idx]))
+            let val = normalize(words[idx].text)
             cachedIndex = idx
             cachedNorm = val
             return val
@@ -52,44 +71,116 @@ public enum FillerLoopFilter {
         while i < count {
             let runStart = i
             var units = 0
+            var runPrevNumeric = prevNumeric
             while i < count {
                 let first = normAt(i)
+                if first == "mm" && runPrevNumeric {
+                    break
+                }
                 if i + 1 < count, (first == "mm" || first == "uh"), isBigram(first, normAt(i + 1)) {
                     units += 1
                     i += 2
+                    runPrevNumeric = false
                 } else if singleUnits.contains(first) {
                     units += 1
                     i += 1
+                    runPrevNumeric = false
                 } else {
                     break
                 }
             }
             if units >= minLoopUnits {
                 if kept == nil {
-                    var buf: [T] = []
+                    var buf: [TranscriptWord] = []
                     buf.reserveCapacity(count - (i - runStart))
-                    buf.append(contentsOf: items[0..<runStart])
+                    buf.append(contentsOf: words[0..<runStart])
                     kept = buf
                 }
+                prevNumeric = false
             } else {
                 let end = (i == runStart) ? (runStart + 1) : i
                 if kept != nil {
-                    kept!.append(contentsOf: items[runStart..<end])
+                    kept!.append(contentsOf: words[runStart..<end])
                 }
+                prevNumeric = isNumericToken(normAt(end - 1))
                 i = end
             }
         }
-        return kept
-    }
-
-    public static func filterWords(_ words: [TranscriptWord]) -> [TranscriptWord] {
-        filterItems(words, text: \.text) ?? words
+        return kept ?? words
     }
 
     public static func filterText(_ text: String) -> String {
-        let tokens = text.split(whereSeparator: \.isWhitespace)
-        guard let kept = filterItems(tokens, text: { $0 }) else { return text }
-        return kept.joined(separator: " ")
+        let endIdx = text.endIndex
+
+        func nextTokenRange(from start: String.Index) -> Range<String.Index>? {
+            var s = start
+            while s < endIdx && text[s].isWhitespace { s = text.index(after: s) }
+            guard s < endIdx else { return nil }
+            var e = s
+            while e < endIdx && !text[e].isWhitespace { e = text.index(after: e) }
+            return s..<e
+        }
+
+        var cursor = text.startIndex
+        var output: String?
+        var prevNumeric = false
+
+        while let firstRange = nextTokenRange(from: cursor) {
+            let runStart = firstRange.lowerBound
+            var scanCursor = firstRange.lowerBound
+            var runEnd = firstRange.lowerBound
+            var units = 0
+            var runPrevNumeric = prevNumeric
+            var lastConsumedNorm = ""
+
+            while let r1 = nextTokenRange(from: scanCursor) {
+                let t1 = normalize(text[r1])
+                if t1 == "mm" && runPrevNumeric {
+                    break
+                }
+                if (t1 == "mm" || t1 == "uh"),
+                   let r2 = nextTokenRange(from: r1.upperBound),
+                   isBigram(t1, normalize(text[r2])) {
+                    units += 1
+                    runEnd = r2.upperBound
+                    scanCursor = r2.upperBound
+                    runPrevNumeric = false
+                    lastConsumedNorm = ""
+                } else if singleUnits.contains(t1) {
+                    units += 1
+                    runEnd = r1.upperBound
+                    scanCursor = r1.upperBound
+                    runPrevNumeric = false
+                    lastConsumedNorm = t1
+                } else {
+                    if units == 0 { lastConsumedNorm = t1 }
+                    break
+                }
+            }
+
+            if units >= minLoopUnits {
+                if output == nil {
+                    var buf = String(text[text.startIndex..<runStart])
+                    while buf.last?.isWhitespace == true { buf.removeLast() }
+                    output = buf
+                }
+                cursor = runEnd
+                prevNumeric = false
+            } else {
+                let stepEnd = (units == 0) ? firstRange.upperBound : runEnd
+                if output != nil {
+                    var tokCursor = runStart
+                    while tokCursor < stepEnd, let r = nextTokenRange(from: tokCursor), r.upperBound <= stepEnd {
+                        if !output!.isEmpty { output!.append(" ") }
+                        output!.append(contentsOf: text[r])
+                        tokCursor = r.upperBound
+                    }
+                }
+                prevNumeric = (units == 0) && isNumericToken(lastConsumedNorm)
+                cursor = stepEnd
+            }
+        }
+        return output ?? text
     }
 }
 
