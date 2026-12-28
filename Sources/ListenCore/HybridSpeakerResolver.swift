@@ -468,11 +468,39 @@ public struct HybridSpeakerResolver: Sendable {
         return key
     }
 
-    /// Folds tiny unmatched phantom micro-clusters (<= 2 turns, < 2% of track speech) into a kept speaker
-    /// on longer recordings (>= 120 s of track speech):
-    /// - Shared-mic `mic` track: folds `< 15 s` clusters into a `>= 60%` dominant mic speaker.
-    /// - `system` track: folds `< 10 s` clusters into a single `>= 75%` dominant remote speaker (1-on-1 calls)
-    ///   or into the most similar kept remote cluster when embedding cosine similarity is `>= 0.55`.
+    private static let backchannelTokens: Set<String> = [
+        // Russian backchannels / acknowledgments
+        "угу", "ага", "да", "да-да", "да-да-да", "нет", "хм", "мгм", "мм", "ммм",
+        "ок", "окей", "понял", "понятно", "ясно", "прикольно", "согласен", "согласна",
+        "ладно", "хорошо", "точно", "верно", "супер", "круто", "классно",
+        // English backchannels / acknowledgments
+        "uh", "uh-huh", "mm", "mm-hmm", "mhm", "hmm", "hm", "yeah", "yes", "yep", "yup",
+        "no", "nope", "ok", "okay", "right", "sure", "cool", "gotcha", "agreed", "exactly",
+    ]
+
+    private static func analyzeBackchannelTurn(_ text: String) -> (isBackchannel: Bool, wordCount: Int) {
+        let trimChars = CharacterSet.punctuationCharacters.union(.symbols)
+        var count = 0
+        for raw in text.split(whereSeparator: \.isWhitespace) {
+            let token = raw.trimmingCharacters(in: trimChars)
+                .lowercased()
+                .replacingOccurrences(of: "ё", with: "е")
+            guard !token.isEmpty else { continue }
+            count += 1
+            if count > 4 || !backchannelTokens.contains(token) {
+                return (false, count)
+            }
+        }
+        return (count > 0, count)
+    }
+
+    /// Folds tiny unmatched phantom micro-clusters into a kept speaker on longer recordings (`>= 120 s` of track speech):
+    /// - Shared-mic `mic` track: folds `<= 2` turns, `< 15 s`, `< 2%` clusters into a `>= 60%` dominant mic speaker.
+    /// - `system` track:
+    ///   - Backchannel-only micro-clusters (`<= 6` turns, `<= 12` words all in `backchannelTokens`, `< 10 s`, `< 2%`)
+    ///     fold into a single `>= 85%` dominant remote speaker so short `"Угу"` hum clusters do not block 1-on-1 Calendar naming.
+    ///   - Other tiny unmatched clusters (`<= 2` turns, `< 10 s`, `< 2%`) fold into a kept remote cluster when
+    ///     embedding cosine similarity is `>= 0.55`, or (for single `>= 75%` dominant remote speaker) when unembedded and `< 2.0 s`.
     private static func prunedMicroClusters(
         track: AudioTrack,
         mode: CaptureMode,
@@ -487,6 +515,8 @@ public struct HybridSpeakerResolver: Sendable {
         struct ClusterStats {
             var durationSec: Double = 0
             var turnCount: Int = 0
+            var wordCount: Int = 0
+            var allTurnsBackchannel = true
             var hasManual = false
         }
         var statsByKey: [String: ClusterStats] = [:]
@@ -497,6 +527,11 @@ public struct HybridSpeakerResolver: Sendable {
                 var stat = statsByKey[key, default: ClusterStats()]
                 stat.durationSec += dur
                 stat.turnCount += 1
+                let bc = Self.analyzeBackchannelTurn(piece.text)
+                stat.wordCount += bc.wordCount
+                if !bc.isBackchannel {
+                    stat.allTurnsBackchannel = false
+                }
                 if piece.speakerSource == .manual && piece.speakerCluster != "mic:me" {
                     stat.hasManual = true
                 }
@@ -524,16 +559,25 @@ public struct HybridSpeakerResolver: Sendable {
             return remap
         }
 
-        // System track: separate tiny unmatched candidates from kept remote speakers.
+        // System track: separate tiny unmatched / backchannel candidates from kept remote speakers.
+        var tinyUnmatchedKeys: Set<String> = []
+        var backchannelKeys: Set<String> = []
         var candidateKeys: [String] = []
         var keptKeys: [String] = []
         for (key, stat) in statsByKey {
-            let isTinyUnmatched = !stat.hasManual
+            let eligibleBase = !stat.hasManual
                 && assignments[key]?.source != .voiceprint
-                && stat.turnCount <= 2
                 && stat.durationSec < 10.0
                 && stat.durationSec / totalTrackSec < 0.02
-            if isTinyUnmatched {
+            let isTinyUnmatched = eligibleBase && stat.turnCount <= 2
+            let isBackchannel = eligibleBase
+                && stat.turnCount <= 6
+                && stat.wordCount > 0
+                && stat.wordCount <= 12
+                && stat.allTurnsBackchannel
+            if isTinyUnmatched || isBackchannel {
+                if isTinyUnmatched { tinyUnmatchedKeys.insert(key) }
+                if isBackchannel { backchannelKeys.insert(key) }
                 candidateKeys.append(key)
             } else {
                 keptKeys.append(key)
@@ -542,25 +586,31 @@ public struct HybridSpeakerResolver: Sendable {
         guard !candidateKeys.isEmpty, !keptKeys.isEmpty else { return [:] }
         keptKeys.sort()
 
-        let singleDominantKey: String? = if keptKeys.count == 1,
+        let singleDominant: (key: String, share: Double)? = if keptKeys.count == 1,
             let only = keptKeys.first,
-            (statsByKey[only]?.durationSec ?? 0) / totalTrackSec >= 0.75 {
-            only
+            let domDur = statsByKey[only]?.durationSec,
+            domDur / totalTrackSec >= 0.75 {
+            (only, domDur / totalTrackSec)
         } else {
             nil
         }
 
         var remap: [String: String] = [:]
         for key in candidateKeys {
-            if let dominant = singleDominantKey {
+            if let dominant = singleDominant {
+                if backchannelKeys.contains(key), dominant.share >= 0.85 {
+                    remap[key] = dominant.key
+                    continue
+                }
                 if let candidateVec = embeddings[key]?.vector,
-                   let dominantVec = embeddings[dominant]?.vector {
+                   let dominantVec = embeddings[dominant.key]?.vector {
                     if let sim = Self.cosineSimilarity(candidateVec, dominantVec), sim >= 0.55 {
-                        remap[key] = dominant
+                        remap[key] = dominant.key
                     }
-                } else if (statsByKey[key]?.durationSec ?? .infinity) < VoiceprintStore.minSpeechDuration {
+                } else if tinyUnmatchedKeys.contains(key),
+                          (statsByKey[key]?.durationSec ?? .infinity) < VoiceprintStore.minSpeechDuration {
                     // Only sub-2s unembedded glitches on a single-speaker remote track fold into the dominant speaker.
-                    remap[key] = dominant
+                    remap[key] = dominant.key
                 }
                 continue
             }

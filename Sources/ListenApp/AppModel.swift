@@ -1499,7 +1499,8 @@ final class AppModel: ObservableObject {
                                                   enableCloudDiarization: false)
                 } else {
                     provider = try await FluidAudioParakeetProvider(diarizeChunks: false,
-                                                                   cachedModelsOnly: cachedModelsOnly)
+                                                                   cachedModelsOnly: cachedModelsOnly,
+                                                                   skipVAD: true)
                 }
                 return ArchiveTranscriber(paths: paths, meeting: manifest,
                     dispatcher: STTDispatcher(provider: provider), store: store, initialOffsets: initialOffsets,

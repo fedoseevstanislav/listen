@@ -18,17 +18,7 @@ struct ArchiveTranscriberTests {
             inputs.append(pcm)
             captureModes.append(captureMode)
             if isCloud { return [turn(track, 0.3, 0.4, "Cloud")] }
-            let start = pcm.withUnsafeBytes { Int($0.loadUnaligned(as: Int16.self)) - 1_000 }
-            let count = pcm.count / FlushedWAV.bytesPerSecond
-            switch (start, count) {
-            case (0, 8): return [turn(track, 0.5, 1, "Draft"), turn(track, 4, 5, "Obsolete")]
-            case (0, 16), (0, 32):
-                return [turn(track, 0.5, 1, "Revised"), turn(track, 10, 11, "Trailing")]
-            case (8, 26): return [turn(track, 2, 3, "Trailing revised"), turn(track, 25, 26, "Last")]
-            default:
-                Issue.record("Unexpected local audio range")
-                return []
-            }
+            return [turn(track, 0.3, 0.4, "Local-\(inputs.count)")]
         }
 
         private func turn(_ track: AudioTrack, _ start: Double, _ end: Double, _ text: String) -> TranscriptTurn {
@@ -43,13 +33,11 @@ struct ArchiveTranscriberTests {
 
         func transcribe(wavURL: URL, track: AudioTrack, captureMode: CaptureMode,
                         privacyMode: Bool) throws -> [TranscriptTurn] {
-            let pcmBytes = try Data(contentsOf: wavURL).count - WavChunkWriter.headerByteCount
-            let revised = pcmBytes == 16 * FlushedWAV.bytesPerSecond
             let words: [TranscriptWord] = [
                 .init(startSec: 0.5, endSec: 0.8, text: "Start"),
-                .init(startSec: 0.9, endSec: 1.2, text: revised ? "there." : "here."),
+                .init(startSec: 0.9, endSec: 1.2, text: "here."),
                 .init(startSec: 1.5, endSec: 1.8, text: "Sounds"),
-                .init(startSec: 1.9, endSec: 2.2, text: revised ? "great." : "good."),
+                .init(startSec: 1.9, endSec: 2.2, text: "good."),
             ]
             return [TranscriptTurn(startSec: 0.5, endSec: 2.2, track: track, speaker: "Me",
                                    speakerSource: .trackDefault, text: words.map(\.text).joined(separator: " "),
@@ -194,13 +182,14 @@ struct ArchiveTranscriberTests {
     }
 
     @Test(arguments: [false, true])
-    func localTailRevisesCommitsAndReplaysWithoutDuplicates(stopped: Bool) async throws {
+    func localSilenceValleyCommitsOnceAndRecoversWithoutDuplicates(stopped: Bool) async throws {
         let fixture = TestPaths()
         defer { fixture.remove() }
         let paths = try fixture.make()
         let id = MeetingID()
         let speech = Speech()
         let notes = "Keep the recording notes."
+        let sampleRate = WavChunkWriter.sampleRate
         var expected: [TranscriptTurn] = []
         do {
             let store = MeetingStore(paths: paths)
@@ -210,41 +199,55 @@ struct ArchiveTranscriberTests {
                                            dispatcher: STTDispatcher(provider: speech), store: store)
             let clock = ContinuousClock.now
             let writer = try WavChunkWriter(paths: paths, id: id, track: .mic, now: clock)
+
+            // 8 s is below the 12 s local threshold -> zero local STT calls (avoids 4 s rolling-tail churn).
             try append(seconds: 0..<8, to: writer, at: clock + .seconds(2))
-            _ = try await worker.transcribeAvailable()
-            let first = try #require(try await store.details(for: id, privacyMode: true))
-            #expect(first.turns.map(\.text) == ["Draft", "Obsolete"])
-            #expect(first.turns.allSatisfy { !$0.isFinal })
+            #expect(try await worker.transcribeAvailable().isEmpty)
+            #expect(await speech.inputs.isEmpty)
+
+            // Append speech up to 10 s, a 1 s pause (10..11 s), then speech (11..14 s).
+            // Local valley cut triggers at the pause (~10.5 s) and commits once without re-transcribing.
+            let chunk1: [Int16] = (8 * sampleRate..<(14 * sampleRate)).map { idx in
+                let sec = idx / sampleRate
+                return sec == 10 ? 0 : Int16(1_000 + sec)
+            }
+            try chunk1.withUnsafeBufferPointer { try writer.append($0, now: clock + .seconds(4)) }
+            let live1 = try await worker.transcribeAvailable()
+            #expect(live1.count == 1)
+            #expect(live1[0].isFinal)
+            #expect(await speech.inputs.count == 1)
             try await store.saveNotes(notes, for: id, privacyMode: true)
-            let group = try #require(first.turns.first?.speakerGroup)
+            let group = try #require(live1.first?.speakerGroup)
             _ = try await store.relabelSpeaker(in: id, privacyMode: true, clusterLabel: group, name: "Assigned")
 
-            try append(seconds: 8..<16, to: writer, at: clock + .seconds(4))
-            _ = try await worker.transcribeAvailable()
-            let revision = try #require(try await store.details(for: id, privacyMode: true))
-            #expect(revision.turns.map(\.text) == ["Revised", "Trailing"])
-            #expect(revision.turns.first?.turnID == first.turns.first?.turnID)
-            #expect(revision.turns.first?.speaker == "Assigned")
-            #expect(revision.turns.first?.speakerSource == .manual)
+            // Calling again with no new pause/threshold does not re-transcribe committed audio.
+            #expect(try await worker.transcribeAvailable().isEmpty)
+            #expect(await speech.inputs.count == 1)
 
-            try append(seconds: 16..<32, to: writer, at: clock + .seconds(6))
-            _ = try await worker.transcribeAvailable()
+            // Append continuous speech up to 44 s (exceeds 30 s forced cut from ~10.5 s) -> cuts at +30 s once.
+            try append(seconds: 14..<44, to: writer, at: clock + .seconds(6))
+            let live2 = try await worker.transcribeAvailable()
+            #expect(live2.count == 1)
+            #expect(live2[0].isFinal)
+            #expect(await speech.inputs.count == 2)
+            let secondInputBytes = try #require(await speech.inputs.last?.count)
+            #expect(secondInputBytes > 29 * FlushedWAV.bytesPerSecond)
+            #expect(secondInputBytes <= 30 * FlushedWAV.bytesPerSecond)
+
             let live = try #require(try await store.details(for: id, privacyMode: true))
-            #expect(live.turns.map { $0.isFinal } == [true, false])
-            #expect(live.turns.map(\.turnID) == revision.turns.map(\.turnID))
+            #expect(live.turns.first?.speaker == "Assigned")
+            #expect(live.turns.first?.speakerSource == .manual)
 
             if stopped {
-                try append(seconds: 32..<34, to: writer, at: clock + .seconds(8))
                 try writer.close()
                 expected = try await worker.transcribeAvailable(final: true)
-                #expect(expected.map(\.text) == ["Revised", "Trailing revised", "Last"])
-                #expect(expected.map(\.startSec) == [0.5, 10, 33])
-                #expect(expected.map { $0.words?.first?.startSec } == [0.5, 10, 33])
-                #expect(expected.map { $0.words?.first?.endSec } == [1, 11, 34])
+                #expect(expected.count == 3)
+                #expect(await speech.inputs.count == 3)
+                #expect(expected.allSatisfy { $0.isFinal })
                 _ = try await store.finalizeMeeting(id)
             } else {
                 try writer.close()
-                expected = live.turns.map { $0.withID($0.turnID, isFinal: true) }
+                expected = live.turns
                 let journal = paths.meetingDirectory(id: id, privacyMode: true).appendingPathComponent("live.jsonl")
                 let handle = try FileHandle(forWritingTo: journal)
                 try handle.seekToEnd()
@@ -262,8 +265,8 @@ struct ArchiveTranscriberTests {
         #expect(!FileManager.default.fileExists(atPath: paths.exportRoot.path))
     }
 
-    @Test(arguments: [false, true], [false, true])
-    func splitLiveDraftsReviseAndFinalizeWithoutDuplicates(revise: Bool, recover: Bool) async throws {
+    @Test(arguments: [false, true])
+    func splitLiveTurnsPreserveDiarizerSplitsAndFinalizeWithoutDuplicates(recover: Bool) async throws {
         let fixture = TestPaths()
         defer { fixture.remove() }
         let paths = try fixture.make()
@@ -278,11 +281,12 @@ struct ArchiveTranscriberTests {
                                            dispatcher: STTDispatcher(provider: speech), store: store)
             let clock = ContinuousClock.now
             let writer = try WavChunkWriter(paths: paths, id: id, track: .mic, now: clock)
-            try append(seconds: 0..<8, to: writer, at: clock + .seconds(2))
-            let drafts = try await worker.transcribeAvailable()
-            #expect(drafts.count == 1)
-            let draft = try #require(drafts.first)
-            #expect(!draft.isFinal)
+            // 30 s continuous speech triggers single-pass local cut cleanly.
+            try append(seconds: 0..<30, to: writer, at: clock + .seconds(2))
+            let committed = try await worker.transcribeAvailable()
+            #expect(committed.count == 1)
+            let firstTurn = try #require(committed.first)
+            #expect(firstTurn.isFinal)
 
             let resolver = HybridSpeakerResolver(diarizer: SplitDiarizer(), voiceprints: try VoiceprintStore(paths: paths),
                                                  meetings: store)
@@ -290,20 +294,15 @@ struct ArchiveTranscriberTests {
                 attendeeHints: [], zoomHints: [], threshold: VoiceprintStore.defaultMatchThreshold)).meeting.turns
             #expect(split.map(\.text) == ["Start here.", "Sounds good."])
             #expect(split.map(\.speaker) == ["Speaker A", "Speaker B"])
-            #expect(split.allSatisfy { !$0.isFinal })
-            #expect(split.first?.turnID == draft.turnID)
+            #expect(split.allSatisfy { $0.isFinal })
+            #expect(split.first?.turnID == firstTurn.turnID)
             #expect(Set(split.map(\.turnID)).count == 2)
 
-            if revise {
-                try append(seconds: 8..<16, to: writer, at: clock + .seconds(4))
-                _ = try await worker.transcribeAvailable()
-            }
             let live = try #require(try await store.details(for: id, privacyMode: true))
-            let expectedTexts = revise ? ["Start there.", "Sounds great."] : ["Start here.", "Sounds good."]
-            #expect(live.turns.map(\.text) == expectedTexts)
+            #expect(live.turns.map(\.text) == ["Start here.", "Sounds good."])
             #expect(live.turns.map(\.speaker) == ["Speaker A", "Speaker B"])
             #expect(live.turns.map(\.turnID) == split.map(\.turnID))
-            expected = live.turns.map { $0.withID($0.turnID, isFinal: true) }
+            expected = live.turns
 
             try writer.close()
             if !recover { try await store.finalizeMeeting(id) }

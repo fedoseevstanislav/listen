@@ -341,4 +341,76 @@ struct SpeakerAttributionAndCleanupTests {
         #expect(byID["m3"] == "system:cluster:S2")
         #expect(byID["m4"] == "system:cluster:S4")
     }
+
+    @Test("Backchannel-only system micro-clusters fold into dominant 1-on-1 speaker and unlock Calendar naming")
+    func backchannelMicroClustersFoldAndUnlockCalendarNaming() async throws {
+        let fixture = TestPaths()
+        defer { fixture.remove() }
+        let paths = try fixture.make()
+        let voiceprints = try VoiceprintStore(paths: paths)
+        let meetings = MeetingStore(paths: paths)
+        let dummyWav = paths.privateRoot.appendingPathComponent("dummy.wav")
+        try FileManager.default.createDirectory(at: paths.privateRoot, withIntermediateDirectories: true)
+        try Data().write(to: dummyWav)
+
+        // 1-on-1 call: S1 dominates (>= 85%, 800 s). S2 (1 turn, 1.5 s) and S3 (4 backchannel turns, 7 s)
+        // contain pure RU/EN backchannels and fold into S1 so Calendar names the single remote speaker.
+        let oneOnOneResult = DiarizationResult(
+            segments: [
+                DiarizedSegment(startSec: 0, endSec: 800, clusterLabel: "S1"),
+                DiarizedSegment(startSec: 805, endSec: 806.5, clusterLabel: "S2"),
+                DiarizedSegment(startSec: 810, endSec: 811.5, clusterLabel: "S3"),
+                DiarizedSegment(startSec: 820, endSec: 822.0, clusterLabel: "S3"),
+                DiarizedSegment(startSec: 830, endSec: 831.5, clusterLabel: "S3"),
+                DiarizedSegment(startSec: 840, endSec: 842.0, clusterLabel: "S3"),
+            ],
+            clusterEmbeddings: [
+                "S1": (Self.basis(0), 800),
+                "S2": (Self.basis(1), 1.5),
+                "S3": (Self.basis(2), 7.0),
+            ]
+        )
+        let resolver = HybridSpeakerResolver(
+            diarizer: StaticDiarizer(result: oneOnOneResult), voiceprints: voiceprints, meetings: meetings
+        )
+        let turns = [
+            TranscriptTurn(turnID: "b1", startSec: 0, endSec: 800, track: .system,
+                           speaker: "Remote", speakerSource: .trackDefault, text: "Main discussion."),
+            TranscriptTurn(turnID: "b2", startSec: 805, endSec: 806.5, track: .system,
+                           speaker: "Remote", speakerSource: .trackDefault, text: "Да-да-да, согласен."),
+            TranscriptTurn(turnID: "b3a", startSec: 810, endSec: 811.5, track: .system,
+                           speaker: "Remote", speakerSource: .trackDefault, text: "Угу. Угу."),
+            TranscriptTurn(turnID: "b3b", startSec: 820, endSec: 822.0, track: .system,
+                           speaker: "Remote", speakerSource: .trackDefault, text: "Угу. Прикольно."),
+            TranscriptTurn(turnID: "b3c", startSec: 830, endSec: 831.5, track: .system,
+                           speaker: "Remote", speakerSource: .trackDefault, text: "Хм. Угу."),
+            TranscriptTurn(turnID: "b3d", startSec: 840, endSec: 842.0, track: .system,
+                           speaker: "Remote", speakerSource: .trackDefault, text: "Okay, sure."),
+        ]
+        let resolved = try await resolver.resolve(
+            mode: .onlineSolo, tracks: [.system: dummyWav], turns: turns, attendeeHints: ["Alex Rivera"]
+        )
+        #expect(resolved.turns.allSatisfy { $0.speakerCluster == "system:cluster:S1" })
+        #expect(resolved.turns.allSatisfy { $0.speaker == "Alex Rivera" && $0.speakerSource == .calendarAttendee })
+
+        // Substantive 4-turn guest (non-backchannel words) must NOT be folded even at < 2% duration.
+        let guestTurns = [
+            TranscriptTurn(turnID: "g1", startSec: 0, endSec: 800, track: .system,
+                           speaker: "Remote", speakerSource: .trackDefault, text: "Main discussion."),
+            TranscriptTurn(turnID: "g2a", startSec: 810, endSec: 811.5, track: .system,
+                           speaker: "Remote", speakerSource: .trackDefault, text: "Wait."),
+            TranscriptTurn(turnID: "g2b", startSec: 820, endSec: 822.0, track: .system,
+                           speaker: "Remote", speakerSource: .trackDefault, text: "I disagree."),
+            TranscriptTurn(turnID: "g2c", startSec: 830, endSec: 831.5, track: .system,
+                           speaker: "Remote", speakerSource: .trackDefault, text: "Check budget."),
+            TranscriptTurn(turnID: "g2d", startSec: 840, endSec: 842.0, track: .system,
+                           speaker: "Remote", speakerSource: .trackDefault, text: "Let's pause."),
+        ]
+        let guestResolved = try await resolver.resolve(
+            mode: .onlineSolo, tracks: [.system: dummyWav], turns: guestTurns, attendeeHints: ["Alex Rivera"]
+        )
+        let guestByID = Dictionary(uniqueKeysWithValues: guestResolved.turns.map { ($0.turnID, $0.speakerCluster) })
+        #expect(guestByID["g1"] == "system:cluster:S1")
+        #expect(guestByID["g2b"] == "system:cluster:S3")
+    }
 }
