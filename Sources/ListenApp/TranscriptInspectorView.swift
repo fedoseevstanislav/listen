@@ -1309,6 +1309,12 @@ private struct TranscriptSpeakerPopoverView: View {
         let selection = MeetingAudioSelection(track: paragraph.track, startSec: paragraph.startSec,
                                               endSec: paragraph.endSec)
         let canAddSample = hasAudio && paragraph.endSec - paragraph.startSec >= VoiceprintStore.minSpeechDuration
+        let matchedSampleTarget = SpeakerPickerFilter.resolvedSampleTarget(for: paragraph.speaker, in: model.people)
+        let initialAudioTarget: VoiceSampleTarget = switch matchedSampleTarget {
+        case .me: .me
+        case .person(let profile): .person(profile.id)
+        case nil: .me
+        }
 
         return VStack(alignment: .leading, spacing: 8) {
             if pickerState.savingSampleMode {
@@ -1427,14 +1433,32 @@ private struct TranscriptSpeakerPopoverView: View {
                         actionRow("Open in Audio & Voice Samples…", symbol: "waveform",
                                   enabled: model.canUseMeetingAudio(in: document)) {
                             dismiss()
-                            model.openAudioSamples(in: document, selection: selection)
+                            model.openAudioSamples(in: document, selection: selection, initialTarget: initialAudioTarget)
                         }
                         if canAddSample {
-                            actionRow("Add Turn as Voice Sample", symbol: "person.wave.2",
-                                      trailingChevron: true,
-                                      enabled: model.canSaveMeetingSample(in: document)) {
-                                pickerState.query = ""
-                                pickerState.savingSampleMode = true
+                            if let matchedSampleTarget {
+                                actionRow("Add Voice Sample for \(matchedSampleTarget.displayName)",
+                                          symbol: "person.wave.2",
+                                          enabled: model.canSaveMeetingSample(in: document)) {
+                                    dismiss()
+                                    Task {
+                                        await model.saveMeetingSample(selection, target: initialAudioTarget, in: document)
+                                    }
+                                }
+                                actionRow("Add Voice Sample for Another Person…",
+                                          symbol: "person.badge.plus",
+                                          trailingChevron: true,
+                                          enabled: model.canSaveMeetingSample(in: document)) {
+                                    pickerState.query = ""
+                                    pickerState.savingSampleMode = true
+                                }
+                            } else {
+                                actionRow("Add Turn as Voice Sample", symbol: "person.wave.2",
+                                          trailingChevron: true,
+                                          enabled: model.canSaveMeetingSample(in: document)) {
+                                    pickerState.query = ""
+                                    pickerState.savingSampleMode = true
+                                }
                             }
                         }
                     }
