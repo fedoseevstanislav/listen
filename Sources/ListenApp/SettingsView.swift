@@ -14,6 +14,11 @@ struct SettingsView: View {
         TabView(selection: $draft.selectedTab) {
             Form {
                 Section {
+                    Picker("Appearance", selection: $settings.appAppearance) {
+                        ForEach(AppAppearance.allCases) { Text($0.displayName).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                    .help("Choose System, Light, or Dark appearance for Listen")
                     Toggle("Default to Privacy Mode", isOn: $settings.defaultPrivacy)
                         .help("Turn on Privacy Mode automatically when Listen launches")
                     Button("Manage People…", systemImage: "person.2") {

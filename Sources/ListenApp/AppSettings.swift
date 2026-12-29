@@ -38,6 +38,12 @@ final class AppSettings {
     private let credentials = KeychainCredentials(service: "org.listen.app.engines")
     @ObservationIgnored private var changedCredentials: Set<String> = []
 
+    var appAppearance: AppAppearance {
+        didSet {
+            defaults.set(appAppearance.rawValue, forKey: AppAppearance.defaultsKey)
+            appAppearance.applyToApplication()
+        }
+    }
     var speechEngine: SpeechEngine { didSet { defaults.set(speechEngine.rawValue, forKey: "speechEngine") } }
     var dictationSpeechEngine: SpeechEngine {
         didSet { defaults.set(dictationSpeechEngine.rawValue, forKey: "dictationSpeechEngine") }
@@ -151,9 +157,9 @@ final class AppSettings {
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        speechEngine = defaults.string(forKey: "speechEngine").flatMap(SpeechEngine.init(rawValue:)) ?? .assemblyAI
-        dictationSpeechEngine = defaults.string(forKey: "dictationSpeechEngine")
-            .flatMap(SpeechEngine.init(rawValue:)) ?? .parakeet
+        appAppearance = AppAppearance.resolve(from: defaults.string(forKey: AppAppearance.defaultsKey))
+        speechEngine = SpeechEngine.resolve(from: defaults.string(forKey: "speechEngine"))
+        dictationSpeechEngine = SpeechEngine.resolve(from: defaults.string(forKey: "dictationSpeechEngine"))
         speechLanguagePreset = defaults.string(forKey: "speechLanguagePreset")
             .flatMap(TranscriptionLanguagePreset.init(rawValue:)) ?? .auto
         speechLanguageCodesCustom = defaults.string(forKey: "speechLanguageCodesCustom") ?? ""

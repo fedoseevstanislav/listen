@@ -75,6 +75,16 @@ struct ListenApp: App {
                 Button("Show Chat", action: model.showChatInspector)
                 .keyboardShortcut("j")
                 .disabled(model.currentDocument == nil)
+
+                Divider()
+                Picker("Appearance", selection: Binding(
+                    get: { model.settings.appAppearance },
+                    set: { model.settings.appAppearance = $0 }
+                )) {
+                    ForEach(AppAppearance.allCases) { appearance in
+                        Text(appearance.displayName).tag(appearance)
+                    }
+                }
             }
         }
 
@@ -181,6 +191,35 @@ private struct ListenMenuBarLabel: View {
 private final class ListenAppDelegate: NSObject, NSApplicationDelegate {
     weak var model: AppModel?
     private var quitRequest: UUID?
+    nonisolated(unsafe) private var accessibilityObserver: NSObjectProtocol?
+
+    deinit {
+        if let accessibilityObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(accessibilityObserver)
+        }
+    }
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        applyConfiguredAppearance()
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        applyConfiguredAppearance()
+        guard accessibilityObserver == nil else { return }
+        accessibilityObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.applyConfiguredAppearance() }
+        }
+    }
+
+    private func applyConfiguredAppearance() {
+        let appearance = model?.settings.appAppearance
+            ?? AppAppearance.resolve(from: UserDefaults.standard.string(forKey: AppAppearance.defaultsKey))
+        appearance.applyToApplication()
+    }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         // Recording and dictation controls remain available after closing the workspace.
