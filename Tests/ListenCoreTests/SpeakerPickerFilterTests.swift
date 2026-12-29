@@ -52,4 +52,21 @@ struct SpeakerPickerFilterTests {
         #expect(!SpeakerPickerFilter.canQuickCreate(query: "alex morgan", people: people))
         #expect(SpeakerPickerFilter.canQuickCreate(query: "Jordan Lee", people: people))
     }
+
+    @Test("resolves already-labeled speakers directly to Me or matching People profile")
+    func resolvedSampleTargetLookup() {
+        let host = Self.profile("me", "Host", isSelf: true)
+        let member = Self.profile("p1", "Participant One")
+        let genericCollision = Self.profile("g1", "Speaker S1")
+        let people = [host, member, genericCollision]
+
+        #expect(SpeakerPickerFilter.resolvedSampleTarget(for: "Me", in: people) == .me(displayName: "Host"))
+        #expect(SpeakerPickerFilter.resolvedSampleTarget(for: "me", in: []) == .me(displayName: "Me"))
+        #expect(SpeakerPickerFilter.resolvedSampleTarget(for: "  host ", in: people) == .me(displayName: "Host"))
+        #expect(SpeakerPickerFilter.resolvedSampleTarget(for: "participant one", in: people) == .person(member))
+        #expect(SpeakerPickerFilter.resolvedSampleTarget(for: "Speaker S1", in: people) == nil)
+        #expect(SpeakerPickerFilter.resolvedSampleTarget(for: "Remote", in: [Self.profile("g2", "Remote")]) == nil)
+        #expect(SpeakerPickerFilter.resolvedSampleTarget(for: "Mic Speaker S2", in: [Self.profile("g3", "Mic Speaker S2")]) == nil)
+        #expect(SpeakerPickerFilter.resolvedSampleTarget(for: "   ", in: people) == nil)
+    }
 }

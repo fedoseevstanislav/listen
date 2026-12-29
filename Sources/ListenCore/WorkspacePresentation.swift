@@ -86,7 +86,48 @@ public enum CaptureSurface: Equatable, Sendable {
     }
 }
 
+public enum ResolvedVoiceSampleTarget: Equatable, Sendable {
+    case me(displayName: String)
+    case person(SpeakerProfile)
+
+    public var displayName: String {
+        switch self {
+        case .me(let displayName): displayName
+        case .person(let profile): profile.displayName
+        }
+    }
+}
+
 public enum SpeakerPickerFilter {
+    /// Resolves an already-labeled speaker name to an existing People target (`.me` or `.person`)
+    /// so adding a voice sample from a labeled turn can be a 1-click action without re-searching.
+    public static func resolvedSampleTarget(
+        for speaker: String,
+        in people: [SpeakerProfile]
+    ) -> ResolvedVoiceSampleTarget? {
+        let key = VoiceprintStore.nameKey(speaker)
+        guard !key.isEmpty else { return nil }
+        if key == VoiceprintStore.nameKey("Me") {
+            let selfName = people.first(where: \.isSelf)?.displayName ?? "Me"
+            return .me(displayName: selfName)
+        }
+        guard !isGenericNonSelfLabel(key) else { return nil }
+        if let match = people.first(where: { VoiceprintStore.nameKey($0.displayName) == key }) {
+            return match.isSelf ? .me(displayName: match.displayName) : .person(match)
+        }
+        return nil
+    }
+
+    private static func isGenericNonSelfLabel(_ key: String) -> Bool {
+        switch key {
+        case "remote", "unknown", "you", "speaker":
+            return true
+        default:
+            return key.hasPrefix("speaker ")
+                || key.hasPrefix("mic speaker ")
+                || key.hasPrefix("system speaker ")
+        }
+    }
     /// Filters and ranks non-self profiles for speaker assignment and voice-sample picking.
     /// Prefix matches rank before substring matches while preserving existing relative order within each bucket.
     public static func filter(
