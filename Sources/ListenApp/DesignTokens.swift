@@ -4,6 +4,23 @@ import Observation
 import QuartzCore
 import SwiftUI
 
+extension AppAppearance {
+    func nsAppearanceName(highContrast: Bool) -> NSAppearance.Name? {
+        switch self {
+        case .system: nil
+        case .light: highContrast ? .accessibilityHighContrastAqua : .aqua
+        case .dark: highContrast ? .accessibilityHighContrastDarkAqua : .darkAqua
+        }
+    }
+
+    @MainActor
+    func applyToApplication() {
+        guard let app = NSApp else { return }
+        let highContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+        app.appearance = nsAppearanceName(highContrast: highContrast).flatMap(NSAppearance.init(named:))
+    }
+}
+
 @MainActor
 enum ListenTokens {
     static let canvas = adaptive(0xF9F8F6, 0x151517, systemCanvasAtHighContrast: true)
@@ -11,7 +28,7 @@ enum ListenTokens {
     static let well = adaptive(0x000000, 0xFFFFFF, lightOpacity: 0.038, darkOpacity: 0.055)
     static let inkPrimary = adaptive(0x1A1A1D, 0xF3F3F5)
     static let inkSecondary = adaptive(0x63636A, 0x9A9AA3)
-    static let inkTertiary = adaptive(0x8E8E96, 0x6E6E77)
+    static let inkTertiary = adaptive(0x8E8E96, 0x82828C)
     static let recordCoral = adaptive(0xE0352B, 0xFF453A)
     static let recordDot = adaptive(0xFF3B30, 0xFF453A)
     static let recordCoralSoft = adaptive(0xFF3B30, 0xFF453A, lightOpacity: 0.10, darkOpacity: 0.16)
@@ -31,6 +48,7 @@ enum ListenTokens {
     static let cardShadow = adaptive(0x000000, 0x000000, lightOpacity: 0.04, darkOpacity: 0.24)
     static let filterSelection = adaptive(0xFFFFFF, 0x2C2C32)
     static let glassHairline = adaptive(0x000000, 0xFFFFFF, lightOpacity: 0.09, darkOpacity: 0.12)
+    static let overlayHoverRim = adaptive(0x000000, 0xFFFFFF, lightOpacity: 0.14, darkOpacity: 0.18)
     static let glassVeil = adaptive(0xFFFFFF, 0x1C1C20, lightOpacity: 0.32, darkOpacity: 0.36)
     static let ambientShadow = adaptive(0x000000, 0x000000, lightOpacity: 0.11, darkOpacity: 0.42)
     static let contactShadow = adaptive(0x000000, 0x000000, lightOpacity: 0.05, darkOpacity: 0.22)
@@ -236,6 +254,11 @@ private struct BreathingDotLayerView: NSViewRepresentable {
             syncDotLayer()
         }
 
+        override func viewDidChangeEffectiveAppearance() {
+            super.viewDidChangeEffectiveAppearance()
+            syncDotLayer()
+        }
+
         func configure(diameter: CGFloat, paused: Bool, reduceMotion: Bool) {
             dotDiameter = diameter
             isPaused = paused
@@ -245,8 +268,12 @@ private struct BreathingDotLayerView: NSViewRepresentable {
 
         private func syncDotLayer() {
             guard let layer else { return }
-            let color = isPaused ? NSColor.secondaryLabelColor : NSColor(ListenTokens.recordDot)
-            layer.backgroundColor = color.cgColor
+            var resolvedCGColor = NSColor.labelColor.cgColor
+            effectiveAppearance.performAsCurrentDrawingAppearance {
+                let color = isPaused ? NSColor.secondaryLabelColor : NSColor(ListenTokens.recordDot)
+                resolvedCGColor = color.cgColor
+            }
+            layer.backgroundColor = resolvedCGColor
             layer.cornerRadius = dotDiameter / 2
             let windowVisible = window?.occlusionState.contains(.visible) ?? true
             let shouldPulse = windowVisible && !isPaused && !reduceMotion && !ProcessInfo.processInfo.isLowPowerModeEnabled
@@ -312,49 +339,70 @@ private struct WaveformLayerView: NSViewRepresentable {
 
     final class ContainerView: NSView {
         var barLayers: [CALayer] = []
+        private var lastSamples: [Double] = []
+        private var lastColor: Color = ListenTokens.recordCoral
+        private var lastBarWidth: CGFloat = 2.5
+        private var lastSpacing: CGFloat = 2.5
+
+        override func viewDidChangeEffectiveAppearance() {
+            super.viewDidChangeEffectiveAppearance()
+            guard !lastSamples.isEmpty else { return }
+            applyBars(samples: lastSamples, color: lastColor, barWidth: lastBarWidth,
+                      spacing: lastSpacing, animate: false)
+        }
+
+        func applyBars(samples: [Double], color: Color, barWidth: CGFloat, spacing: CGFloat, animate: Bool) {
+            lastSamples = samples
+            lastColor = color
+            lastBarWidth = barWidth
+            lastSpacing = spacing
+            guard let root = layer else { return }
+            if barLayers.count != samples.count {
+                barLayers.forEach { $0.removeFromSuperlayer() }
+                barLayers = (0..<samples.count).map { _ in
+                    let barLayer = CALayer()
+                    barLayer.cornerRadius = barWidth / 2
+                    root.addSublayer(barLayer)
+                    return barLayer
+                }
+            }
+            var activeCGColor = NSColor.labelColor.cgColor
+            var idleCGColor = NSColor.labelColor.cgColor
+            effectiveAppearance.performAsCurrentDrawingAppearance {
+                let resolved = NSColor(color)
+                activeCGColor = resolved.withAlphaComponent(0.88).cgColor
+                idleCGColor = resolved.withAlphaComponent(0.28).cgColor
+            }
+            let containerHeight: CGFloat = 15
+            CATransaction.begin()
+            if animate {
+                CATransaction.setAnimationDuration(0.14)
+                CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
+            } else {
+                CATransaction.setDisableActions(true)
+            }
+            for (index, sample) in samples.enumerated() {
+                let barLayer = barLayers[index]
+                let height = max(3, min(15, 3 + 12 * CGFloat(sample)))
+                let x = CGFloat(index) * (barWidth + spacing) + barWidth / 2
+                barLayer.position = CGPoint(x: x, y: containerHeight / 2)
+                barLayer.bounds = CGRect(x: 0, y: 0, width: barWidth, height: height)
+                barLayer.cornerRadius = barWidth / 2
+                barLayer.backgroundColor = sample >= 0.02 ? activeCGColor : idleCGColor
+            }
+            CATransaction.commit()
+        }
     }
 
     func makeNSView(context: Context) -> ContainerView {
         let view = ContainerView(frame: NSRect(x: 0, y: 0, width: 18, height: 15))
         view.wantsLayer = true
-        updateBars(in: view, animate: false)
+        view.applyBars(samples: samples, color: color, barWidth: barWidth, spacing: spacing, animate: false)
         return view
     }
 
     func updateNSView(_ nsView: ContainerView, context: Context) {
-        updateBars(in: nsView, animate: animate)
-    }
-
-    private func updateBars(in view: ContainerView, animate: Bool) {
-        guard let root = view.layer else { return }
-        if view.barLayers.count != samples.count {
-            view.barLayers.forEach { $0.removeFromSuperlayer() }
-            view.barLayers = (0..<samples.count).map { _ in
-                let layer = CALayer()
-                layer.cornerRadius = barWidth / 2
-                root.addSublayer(layer)
-                return layer
-            }
-        }
-        let baseColor = NSColor(color)
-        let containerHeight: CGFloat = 15
-        CATransaction.begin()
-        if animate {
-            CATransaction.setAnimationDuration(0.14)
-            CATransaction.setAnimationTimingFunction(CAMediaTimingFunction(name: .easeOut))
-        } else {
-            CATransaction.setDisableActions(true)
-        }
-        for (index, sample) in samples.enumerated() {
-            let layer = view.barLayers[index]
-            let height = max(3, min(15, 3 + 12 * CGFloat(sample)))
-            let x = CGFloat(index) * (barWidth + spacing) + barWidth / 2
-            layer.position = CGPoint(x: x, y: containerHeight / 2)
-            layer.bounds = CGRect(x: 0, y: 0, width: barWidth, height: height)
-            layer.cornerRadius = barWidth / 2
-            layer.backgroundColor = baseColor.withAlphaComponent(sample >= 0.02 ? 0.88 : 0.28).cgColor
-        }
-        CATransaction.commit()
+        nsView.applyBars(samples: samples, color: color, barWidth: barWidth, spacing: spacing, animate: animate)
     }
 }
 

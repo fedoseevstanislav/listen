@@ -314,7 +314,7 @@ struct NotesTextEditor: NSViewRepresentable {
         scrollView.drawsBackground = false
         scrollView.hasVerticalScroller = true
 
-        let textView = NSTextView(frame: .zero)
+        let textView = NotesNSTextView(frame: .zero)
         textView.delegate = context.coordinator
         textView.drawsBackground = false
         textView.isRichText = false
@@ -333,13 +333,13 @@ struct NotesTextEditor: NSViewRepresentable {
         paragraph.lineSpacing = ListenTokens.notesLineSpacing
         textView.defaultParagraphStyle = paragraph
         textView.font = .systemFont(ofSize: ListenTokens.notesFontSize)
-        textView.textColor = NSColor(ListenTokens.inkPrimary)
         textView.string = text
         textView.typingAttributes = [
             .font: NSFont.systemFont(ofSize: ListenTokens.notesFontSize),
             .foregroundColor: NSColor(ListenTokens.inkPrimary),
             .paragraphStyle: paragraph,
         ]
+        textView.refreshAppearanceColors()
         textView.setAccessibilityLabel("Meeting notes")
         scrollView.documentView = textView
 
@@ -353,9 +353,10 @@ struct NotesTextEditor: NSViewRepresentable {
 
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
         context.coordinator.editor = self
-        guard let textView = scrollView.documentView as? NSTextView, textView.string != text else { return }
+        guard let textView = scrollView.documentView as? NotesNSTextView, textView.string != text else { return }
         let selection = textView.selectedRange()
         textView.string = text
+        textView.refreshAppearanceColors()
         let length = text.utf16.count
         let location = min(selection.location, length)
         textView.setSelectedRange(NSRange(location: location, length: min(selection.length, length - location)))
@@ -364,6 +365,25 @@ struct NotesTextEditor: NSViewRepresentable {
     static func dismantleNSView(_ scrollView: NSScrollView, coordinator: Coordinator) {
         (scrollView.documentView as? NSTextView)?.delegate = nil
         coordinator.stopWatchingOutsideClicks()
+    }
+
+    private final class NotesNSTextView: NSTextView {
+        override func viewDidChangeEffectiveAppearance() {
+            super.viewDidChangeEffectiveAppearance()
+            refreshAppearanceColors()
+        }
+
+        func refreshAppearanceColors() {
+            effectiveAppearance.performAsCurrentDrawingAppearance {
+                let ink = NSColor(ListenTokens.inkPrimary)
+                textColor = ink
+                insertionPointColor = NSColor(cgColor: ink.cgColor) ?? ink
+                var attrs = typingAttributes
+                attrs[.foregroundColor] = ink
+                typingAttributes = attrs
+            }
+            needsDisplay = true
+        }
     }
 
     @MainActor

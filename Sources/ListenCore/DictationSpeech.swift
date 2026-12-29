@@ -2,8 +2,14 @@ public enum SpeechEngine: String, CaseIterable, Identifiable, Sendable {
     case assemblyAI = "AssemblyAI"
     case parakeet = "Parakeet Ultra"
 
+    public static let defaultEngine: SpeechEngine = .parakeet
+
     public var id: Self { self }
     public var displayName: String { self == .parakeet ? "Parakeet Ultra (On-Device)" : rawValue }
+
+    public static func resolve(from rawValue: String?) -> SpeechEngine {
+        rawValue.flatMap(SpeechEngine.init(rawValue:)) ?? defaultEngine
+    }
 }
 
 public enum DictationSpeechRoute: Equatable, Sendable {

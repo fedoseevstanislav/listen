@@ -446,7 +446,7 @@ private struct MeetingOverlayView: View {
                 .overlay {
                     shape.strokeBorder(
                         isPaused ? ListenTokens.statusWarn.opacity(0.32)
-                            : .white.opacity(!isExpanded && presentation.recordingHovered ? 0.18 : 0),
+                            : ListenTokens.overlayHoverRim.opacity(!isExpanded && presentation.recordingHovered ? 1 : 0),
                         lineWidth: 1
                     )
                 }

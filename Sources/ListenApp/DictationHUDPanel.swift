@@ -110,6 +110,10 @@ final class DictationHUDController {
             self.panel = panel
         }
 
+        let highContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+        panel.appearance = AppAppearance.dark.nsAppearanceName(highContrast: highContrast)
+            .flatMap(NSAppearance.init(named:))
+
         if !panel.isVisible,
            let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main {
             panel.setFrameOrigin(Self.frame(in: screen.visibleFrame).origin)

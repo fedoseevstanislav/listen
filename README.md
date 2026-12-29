@@ -41,17 +41,17 @@ Open **Settings** from the Listen workspace dock or menu bar icon (`⌘,`).
 
 Go to **Settings → Engines → Speech Engine**:
 
-- **AssemblyAI (Cloud — best accuracy for multilingual / Russian + English calls):**
+- **Parakeet Ultra (On-Device Apple Neural Engine — default, free & offline):**
+  1. **Parakeet Ultra** is the default for both meetings (**Settings → Engines → Speech Engine**) and dictation (**Settings → Dictation**), and is always used in **Privacy Mode**.
+  2. **Model installation is automatic:** On the first Standard-mode meeting, Listen downloads and caches the CoreML Parakeet ASR and CAM++ speaker diarization weights automatically via `FluidAudio` (no Python or manual setup required); a Standard-mode dictation run caches Parakeet ASR weights.
+  3. **Tip for offline / Privacy Mode:** Run a Standard-mode Parakeet meeting with at least a few seconds of diarized speech while online so both Parakeet ASR and CAM++ diarization weights are cached on disk; Privacy Mode strictly requires pre-cached weights and blocks cloud transcription and cloud AI requests (verified loopback `127.0.0.1` / `[::1]` AI requests are permitted when **Use Local AI in Privacy Mode** is enabled).
+
+- **AssemblyAI (Optional Cloud STT):**
   1. Create an API key at [assemblyai.com](https://www.assemblyai.com/).
   2. Set **Speech to Text** to **AssemblyAI**.
   3. Choose **AssemblyAI Languages** (`Auto`, `English & Russian`, `English only`, or `Custom` comma-separated codes such as `en, ru`).
   4. Paste your key into **AssemblyAI API Key** and click **Save AssemblyAI Key** (stored securely in macOS Keychain).
   - For `ListenCLI` in Standard Mode, export `ASSEMBLYAI_API_KEY` in your shell environment.
-
-- **Parakeet Ultra (On-Device Apple Neural Engine — free & offline):**
-  1. Set **Speech to Text** to **Parakeet Ultra** (for meetings) and/or select **Parakeet Ultra** in **Settings → Dictation** (default for dictation; always used in **Privacy Mode**).
-  2. **Model installation is automatic:** On the first Standard-mode meeting, Listen downloads and caches the CoreML Parakeet ASR and CAM++ speaker diarization weights automatically via `FluidAudio` (no Python or manual setup required); a Standard-mode dictation run caches Parakeet ASR weights.
-  3. **Tip for offline / Privacy Mode:** Run a Standard-mode Parakeet meeting with at least a few seconds of diarized speech while online so both Parakeet ASR and CAM++ diarization weights are cached on disk; Privacy Mode strictly requires pre-cached weights and blocks cloud transcription and cloud AI requests (verified loopback `127.0.0.1` / `[::1]` AI requests are permitted when **Use Local AI in Privacy Mode** is enabled).
 
 ### 2. AI Notes & Transcript Chat (Ollama / Local AI, Codex CLI, or OpenAI-Compatible API)
 
