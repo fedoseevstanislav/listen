@@ -189,13 +189,16 @@ public actor MeetingStore {
     }
 
     private let paths: StoragePaths
+    private let onLifecycleEvent: (@Sendable (MeetingLifecycleEvent) -> Void)?
     private var active: [MeetingID: Meeting] = [:]
     private var searchCache: [MeetingID: (revision: Int, privacyMode: Bool, text: String)] = [:]
     private var searchCacheOrder: [MeetingID] = []
     private static let maxSearchCacheEntries = 64
 
-    public init(paths: StoragePaths) {
+    public init(paths: StoragePaths,
+                onLifecycleEvent: (@Sendable (MeetingLifecycleEvent) -> Void)? = nil) {
         self.paths = paths
+        self.onLifecycleEvent = onLifecycleEvent
     }
 
     @discardableResult
@@ -625,6 +628,7 @@ public actor MeetingStore {
         try DurableFile.replace(meeting.markdownURL, with: markdown)
         try writeManifest(meeting)
         if unlink(meeting.pendingTitleURL.path) != 0, errno != ENOENT { throw DurableFile.error() }
+        emitLifecycleEvent(.titled, for: meeting.manifest)
     }
 
     private func markdownRenaming(_ meeting: Meeting, to title: String) throws -> Data {
@@ -717,6 +721,7 @@ public actor MeetingStore {
             try writeMarkdown(meeting, notes: notes)
             meeting.manifest.revision += 1
             try writeManifest(meeting)
+            emitLifecycleEvent(.updated, for: meeting.manifest)
             return meeting.manifest
         }
     }
@@ -863,6 +868,7 @@ public actor MeetingStore {
         meeting.manifest.speakerRevisionThrough = meeting.journal.seq
         try writeMarkdown(meeting, notes: notes)
         try writeManifest(meeting)
+        emitLifecycleEvent(.updated, for: meeting.manifest)
     }
 
     private func updateParticipants(_ meeting: inout Meeting) {
@@ -1012,7 +1018,21 @@ public actor MeetingStore {
         if let draft = try? draftURL(meeting.manifest.meetingID) {
             try? FileManager.default.removeItem(at: draft)
         }
+        emitLifecycleEvent(.finalized, for: meeting.manifest, at: end.endedAt)
         return meeting.manifest
+    }
+
+    private func emitLifecycleEvent(_ kind: MeetingLifecycleEvent.Kind, for manifest: MeetingManifest,
+                                    at date: Date = Date()) {
+        guard !manifest.privacyMode, manifest.status == .final else { return }
+        onLifecycleEvent?(MeetingLifecycleEvent(
+            kind: kind,
+            meetingID: manifest.meetingID,
+            status: manifest.status,
+            revision: manifest.revision,
+            titleSource: manifest.titleSource,
+            timestamp: date
+        ))
     }
 
     func isRecording(_ id: MeetingID) -> Bool {

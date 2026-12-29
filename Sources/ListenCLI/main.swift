@@ -63,7 +63,7 @@ private func transcribe(_ options: Options) async throws {
     let wav = URL(fileURLWithPath: input)
     guard FileManager.default.isReadableFile(atPath: wav.path) else { throw CLIError.missingWAV }
     let privacy = mode == "privacy"
-    let store = MeetingStore(paths: paths)
+    let store = MeetingStore(paths: paths, onLifecycleEvent: DistributedMeetingEventPublisher.publish)
     try await store.recoverInterruptedMeetings(privateOnly: privacy)
     let provider: any STTProvider
     if privacy {
