@@ -870,7 +870,7 @@ final class AppModel: ObservableObject {
         searchedMeetings = nil
         self.paths = paths
         await loadLanguageSettings(paths)
-        let store = MeetingStore(paths: paths)
+        let store = MeetingStore(paths: paths, onLifecycleEvent: DistributedMeetingEventPublisher.publish)
         self.store = store
         if let engine { await engine.configureStorage(paths) }
         else { engine = AudioCaptureEngine(paths: paths) }

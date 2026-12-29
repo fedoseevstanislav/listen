@@ -109,6 +109,14 @@ Grant each macOS permission when you use the corresponding feature; unused featu
 
 Standard meetings write `manifest.json`, `live.jsonl`, `meeting.md`, and any `screenshots/` under `meetings/<id>/` in the Meetings Folder. Raw audio and voiceprints stay in Listen’s private application support store in both modes, and raw audio follows the configured retention TTL. See the [architecture overview](ARCHITECTURE.md) and [file and privacy contracts](docs/CONTRACTS.md).
 
+### Automation & Lifecycle Events
+
+For Standard Mode meetings only (`privacy_mode == false`, `status == "final"`), Listen posts a macOS `DistributedNotificationCenter` notification named `org.listen.app.meetingLifecycle` after durable disk writes complete (`manifest.json` and `meeting.md` are already in place).
+
+- `object`: meeting UUID string
+- `userInfo`: `schemaVersion` (`1`), `kind` (`"finalized"`, `"titled"`, or `"updated"`), `meetingID`, `status` (`"final"`), `revision`, `timestamp` (ISO-8601), and optional `titleSource`
+- **Privacy guarantee:** Privacy Mode meetings never emit system-wide notifications, and no transcript text, notes, or raw titles are placed in the broadcast payload. External sync tools can subscribe to `org.listen.app.meetingLifecycle` and read finalized files directly from the configured Meetings Folder.
+
 ## License
 
 [MIT](LICENSE)
