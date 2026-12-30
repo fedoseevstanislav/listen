@@ -14,11 +14,9 @@ struct SettingsView: View {
         TabView(selection: $draft.selectedTab) {
             Form {
                 Section {
-                    Picker("Appearance", selection: $settings.appAppearance) {
-                        ForEach(AppAppearance.allCases) { Text($0.displayName).tag($0) }
+                    LabeledContent("Appearance") {
+                        AppearanceSegmentedControl(selection: $settings.appAppearance)
                     }
-                    .pickerStyle(.segmented)
-                    .help("Choose System, Light, or Dark appearance for Listen")
                     Toggle("Default to Privacy Mode", isOn: $settings.defaultPrivacy)
                         .help("Turn on Privacy Mode automatically when Listen launches")
                     Button("Manage People…", systemImage: "person.2") {
@@ -802,6 +800,90 @@ private struct ChatRecipeSettings: View {
         draft.recipeSlash = ""
         draft.recipeTitle = ""
         draft.recipePrompt = ""
+    }
+}
+
+private struct AppearanceSegmentedControl: View {
+    @Binding var selection: AppAppearance
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var selectionGeometry
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(AppAppearance.allCases) { appearance in
+                optionButton(for: appearance)
+            }
+        }
+        .background {
+            if !reduceMotion {
+                selectionPill
+                    .matchedGeometryEffect(id: "appearanceSelection", in: selectionGeometry, isSource: false)
+                    .allowsHitTesting(false)
+            }
+        }
+        .animation(reduceMotion ? nil : ListenMotion.glide, value: selection)
+        .padding(ListenTokens.wellInset)
+        .background(ListenTokens.well, in: Capsule(style: .continuous))
+        .overlay {
+            Capsule(style: .continuous)
+                .strokeBorder(ListenTokens.hairline, lineWidth: 0.5)
+                .allowsHitTesting(false)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Appearance")
+    }
+
+    private func optionButton(for appearance: AppAppearance) -> some View {
+        let selected = selection == appearance
+        return Button {
+            guard selection != appearance else { return }
+            selection = appearance
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: selected ? appearance.selectedSymbolName : appearance.symbolName)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(iconColor(for: appearance, selected: selected))
+                Text(appearance.displayName)
+                    .font(.subheadline.weight(selected ? .medium : .regular))
+                    .foregroundStyle(selected ? ListenTokens.inkPrimary : ListenTokens.inkSecondary)
+            }
+            .fixedSize()
+            .padding(.horizontal, 10)
+            .frame(height: 24)
+            .background {
+                if selected {
+                    if reduceMotion {
+                        selectionPill
+                    } else {
+                        Color.clear.matchedGeometryEffect(id: "appearanceSelection", in: selectionGeometry)
+                    }
+                }
+            }
+            .contentShape(Capsule(style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(appearance.displayName)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .help(appearance.helpText)
+    }
+
+    private func iconColor(for appearance: AppAppearance, selected: Bool) -> Color {
+        guard selected else { return ListenTokens.inkSecondary }
+        return switch appearance {
+        case .system: ListenTokens.inkPrimary
+        case .light: ListenTokens.statusWarn
+        case .dark: ListenTokens.privacyIndigo
+        }
+    }
+
+    private var selectionPill: some View {
+        Capsule(style: .continuous)
+            .fill(ListenTokens.filterSelection)
+            .overlay {
+                Capsule(style: .continuous)
+                    .strokeBorder(ListenTokens.cardHairline, lineWidth: 0.5)
+            }
+            .shadow(color: ListenTokens.cardShadow, radius: 2, y: 1)
     }
 }
 

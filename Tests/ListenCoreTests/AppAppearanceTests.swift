@@ -22,6 +22,21 @@ struct AppAppearanceTests {
         #expect(AppAppearance.dark.displayName == "Dark")
     }
 
+    @Test("all appearance modes provide valid SF Symbol names and tooltips")
+    func symbolNamesAndHelpText() {
+        for mode in AppAppearance.allCases {
+            #expect(!mode.symbolName.isEmpty)
+            #expect(!mode.selectedSymbolName.isEmpty)
+            #expect(!mode.helpText.isEmpty)
+        }
+        #expect(AppAppearance.system.symbolName == "circle.lefthalf.filled")
+        #expect(AppAppearance.system.selectedSymbolName == "circle.lefthalf.filled")
+        #expect(AppAppearance.light.symbolName == "sun.max")
+        #expect(AppAppearance.light.selectedSymbolName == "sun.max.fill")
+        #expect(AppAppearance.dark.symbolName == "moon")
+        #expect(AppAppearance.dark.selectedSymbolName == "moon.fill")
+    }
+
     @Test("SpeechEngine.resolve defaults to Parakeet Ultra and preserves stored choices")
     func defaultSpeechEngineResolution() {
         #expect(SpeechEngine.defaultEngine == .parakeet)
